@@ -251,7 +251,8 @@ struct DiskCareCard: View {
         return parts.joined(separator: " · ")
     }
 
-    static func age(_ s: Int) -> String {
+    // Чистая функция: зовётся и из неизолированного DestructiveAction (Swift 6 / Xcode 16).
+    nonisolated static func age(_ s: Int) -> String {
         if s < 3600 { return "\(s / 60) мин" }
         if s < 2 * 86400 { return "\(s / 3600) ч" }
         return "\(s / 86400) дн."
