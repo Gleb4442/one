@@ -1,0 +1,8 @@
+{
+  "notify": true,
+  "protect": ["~/Library/Caches/my-important-cache", "~/Projects/archive"],
+  "spm_store": "~/Library/Caches/my-spm-store",
+  "agent_sim_prefix": "myapp-",
+  "erase_idle_simulators": false,
+  "hotspots": [["My big folder", "~/Movies/Raw"]]
+}

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Last gate before anything leaves this Mac: every file plus commit emails.
+exec python3 "$(git rev-parse --show-toplevel)/scripts/privacy_check.py" --authors

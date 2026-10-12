@@ -1,0 +1,335 @@
+import SwiftUI
+import AppKit
+import Carbon
+
+final class FloatingPanel: NSPanel {
+    var onResignKey: (() -> Void)?
+    
+    init(contentRect: NSRect) {
+        super.init(
+            contentRect: contentRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        self.isFloatingPanel = true
+        self.level = .floating
+        self.isMovableByWindowBackground = true
+        self.backgroundColor = .clear
+        self.isOpaque = false
+        self.hasShadow = true
+        self.animationBehavior = .utilityWindow
+        self.isReleasedWhenClosed = false
+        // Avoid hidesOnDeactivate leaving isVisible == true behind the scenes
+        self.hidesOnDeactivate = false
+    }
+    
+    override var canBecomeKey: Bool {
+        return true
+    }
+    
+    override var canBecomeMain: Bool {
+        return true
+    }
+    
+    override func resignKey() {
+        super.resignKey()
+        onResignKey?()
+    }
+    
+    override func cancelOperation(_ sender: Any?) {
+        self.orderOut(sender)
+        onResignKey?()
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem?
+    private var panel: FloatingPanel?
+    let monitor = DiskMonitor()
+    private var updateTask: Task<Void, Never>?
+    private var activity: NSObjectProtocol?
+    private var hotKeyRef: EventHotKeyRef?
+    private var eventHandlerRef: EventHandlerRef?
+    private var lastCloseTimestamp: TimeInterval = 0
+    
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Не восстанавливать окно настроек, открытое в прошлый запуск: DiskPulse живёт панелью.
+        UserDefaults.standard.set(false, forKey: "NSQuitAlwaysKeepsWindows")
+    }
+    
+    func applicationShouldSaveApplicationState(_ app: NSApplication) -> Bool { false }
+    func applicationShouldRestoreApplicationState(_ app: NSApplication) -> Bool { false }
+    
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Проверка вида без запуска в меню-баре: DISKPULSE_SNAPSHOT=/путь.png
+        if let out = ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] {
+            renderSnapshot(to: out)
+            return
+        }
+        let showInDock = UserDefaults.standard.bool(forKey: "showInDock")
+        NSApp.setActivationPolicy(showInDock ? .regular : .accessory)
+        
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep],
+            reason: "Persistent Disk and Swap monitoring"
+        )
+        
+        setupPanel()
+        setupStatusItem()
+        setupGlobalHotKey()
+        startStatusUpdates()
+        
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppDidResignActive),
+            name: NSApplication.didResignActiveNotification,
+            object: nil
+        )
+    }
+    
+    private func renderSnapshot(to path: String) {
+        let care = monitor.care
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            @MainActor func save<V: View>(_ view: V, _ target: String) {
+                let r = ImageRenderer(content: view)
+                r.scale = 2
+                if let img = r.nsImage, let tiff = img.tiffRepresentation,
+                   let rep = NSBitmapImageRep(data: tiff),
+                   let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: target))
+                }
+            }
+            for dark in [false, true] {
+                let scheme: ColorScheme = dark ? .dark : .light
+                let suffix = dark ? "-dark.png" : ".png"
+                save(DiskCareCard(care: care, onAction: { _ in })
+                        .frame(width: 418)
+                        .padding(16)
+                        .background(Color(NSColor.windowBackgroundColor))
+                        .environment(\.colorScheme, scheme),
+                     path.replacingOccurrences(of: ".png", with: suffix))
+                save(SettingsView(care: care).environment(\.colorScheme, scheme),
+                     path.replacingOccurrences(of: ".png", with: "-settings" + suffix))
+                // Окно подтверждения поверх затемнённой панели.
+                for (name, action) in [("all", DestructiveAction.cleanAll), ("deep", .cleanDeep)] {
+                    save(ConfirmSheet(action: action, activity: care.status?.activity,
+                                      onCancel: {}, onConfirm: {})
+                            .padding(40)
+                            .background(Color(NSColor.windowBackgroundColor).overlay(Color.black.opacity(0.32)))
+                            .environment(\.colorScheme, scheme),
+                         path.replacingOccurrences(of: ".png", with: "-sheet-\(name)" + suffix))
+                }
+            }
+            NSApp.terminate(nil)
+        }
+    }
+    
+    @objc private func handleAppDidResignActive() {
+        closePanel()
+    }
+    
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showCentered()
+        // false: иначе SwiftUI при повторном запуске открывает ещё и окно настроек.
+        return false
+    }
+    
+    func applicationWillTerminate(_ notification: Notification) {
+        if let activity = activity {
+            ProcessInfo.processInfo.endActivity(activity)
+        }
+        updateTask?.cancel()
+        if let hotKey = hotKeyRef {
+            UnregisterEventHotKey(hotKey)
+        }
+    }
+    
+    private func setupPanel() {
+        let p = FloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 450, height: 610))
+        let hosting = NSHostingController(rootView: ContentView(monitor: monitor, onClose: { [weak self] in
+            self?.closePanel()
+        }))
+        p.contentViewController = hosting
+        p.onResignKey = { [weak self] in
+            guard let self = self else { return }
+            if !self.isMouseOverStatusButton() {
+                self.closePanel()
+            }
+        }
+        self.panel = p
+    }
+    
+    private func isMouseOverStatusButton() -> Bool {
+        guard let button = statusItem?.button, let window = button.window else { return false }
+        let mouseLocation = NSEvent.mouseLocation
+        let buttonRect = button.convert(button.bounds, to: nil)
+        let screenRect = window.convertToScreen(buttonRect)
+        return screenRect.insetBy(dx: -4, dy: -4).contains(mouseLocation)
+    }
+    
+    private func setupStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem?.autosaveName = "com.local.diskpulse.permanent_status_item"
+        statusItem?.behavior = [.removalAllowed]
+        
+        if let button = statusItem?.button {
+            button.target = self
+            button.action = #selector(statusBarButtonClicked(_:))
+            // React instantly on mouse down like native macOS menu extras
+            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+            updateButtonVisuals()
+        }
+    }
+    
+    private func setupGlobalHotKey() {
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        let ptr = Unmanaged.passUnretained(self).toOpaque()
+        
+        InstallEventHandler(
+            GetApplicationEventTarget(),
+            { (nextHandler, theEvent, userData) -> OSStatus in
+                guard let userData = userData else { return noErr }
+                let delegate = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
+                Task { @MainActor in
+                    delegate.toggleDashboard()
+                }
+                return noErr
+            },
+            1,
+            &eventType,
+            ptr,
+            &eventHandlerRef
+        )
+        
+        let hotKeyID = EventHotKeyID(signature: OSType(0x4450554C), id: 1) // 'DPUL'
+        // Register Control + Option + D (kVK_ANSI_D = 2)
+        RegisterEventHotKey(
+            UInt32(kVK_ANSI_D),
+            UInt32(controlKey | optionKey),
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRef
+        )
+    }
+    
+    private func startStatusUpdates() {
+        updateTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000) // 2s
+                guard let self = self else { break }
+                self.updateButtonVisuals()
+            }
+        }
+    }
+    
+    private func updateButtonVisuals() {
+        guard let button = statusItem?.button else { return }
+        
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        if let img = NSImage(systemSymbolName: monitor.statusIcon, accessibilityDescription: "DiskPulse")?.withSymbolConfiguration(config) {
+            img.isTemplate = true
+            button.image = img
+            button.imagePosition = .imageLeading
+        }
+        
+        button.title = " " + monitor.statusTitle
+        let care = monitor.care.status?.headline ?? ""
+        button.toolTip = "DiskPulse: \(monitor.statusTitle) free\n\(care)\nHotkey: Control + Option + D"
+    }
+    
+    public func closePanel() {
+        guard let panel = panel, panel.isVisible else { return }
+        lastCloseTimestamp = ProcessInfo.processInfo.systemUptime
+        panel.orderOut(nil)
+    }
+    
+    public func toggleDashboard() {
+        guard let panel = panel else { return }
+        if panel.isVisible {
+            closePanel()
+        } else {
+            showCentered()
+        }
+    }
+    
+    public func showCentered() {
+        guard let panel = panel else { return }
+        monitor.care.refresh()
+        monitor.refreshQuickStats()
+        monitor.refreshFullScan()
+        panel.center()
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    
+    public func showNearButton(_ sender: NSStatusBarButton) {
+        guard let panel = panel else { return }
+        monitor.care.refresh()
+        monitor.refreshQuickStats()
+        monitor.refreshFullScan()
+        
+        if let window = sender.window {
+            let buttonRect = sender.convert(sender.bounds, to: nil)
+            let screenRect = window.convertToScreen(buttonRect)
+            let panelSize = panel.frame.size
+            
+            var origin = NSPoint(
+                x: screenRect.midX - panelSize.width / 2,
+                y: screenRect.minY - panelSize.height - 4
+            )
+            
+            if let screen = window.screen ?? NSScreen.main {
+                let screenFrame = screen.visibleFrame
+                if origin.x + panelSize.width > screenFrame.maxX {
+                    origin.x = screenFrame.maxX - panelSize.width - 8
+                }
+                if origin.x < screenFrame.minX {
+                    origin.x = screenFrame.minX + 8
+                }
+            }
+            
+            panel.setFrameOrigin(origin)
+        } else {
+            panel.center()
+        }
+        
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    
+    @objc private func statusBarButtonClicked(_ sender: NSStatusBarButton) {
+        guard let panel = panel else { return }
+        
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastCloseTimestamp < 0.25 {
+            return
+        }
+        
+        if panel.isVisible {
+            closePanel()
+        } else {
+            showNearButton(sender)
+        }
+    }
+}
+
+@main
+struct DiskPulseApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    
+    var body: some Scene {
+        Settings {
+            SettingsView(care: appDelegate.monitor.care)
+        }
+        .windowResizability(.contentSize)
+        // Иначе SwiftUI открывает единственную сцену (настройки) при каждом запуске.
+        .defaultLaunchBehavior(.suppressed)
+    }
+}

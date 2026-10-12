@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Privacy check (paths, emails, tokens, images, network APIs, commit emails)
+        run: python3 scripts/privacy_check.py --authors
+
+      - name: Engine safety tests
+        run: |
+          python3 Engine/tests/test_safety.py
+          python3 Engine/tests/test_watch.py
+
+      - name: Engine dry run on a clean Mac
+        run: |
+          python3 Engine/diskcare.py plan --deep
+          python3 Engine/diskcare.py status
+
+      - name: Build and test the app
+        run: |
+          swift build -c release
+          swift test
+
+      - name: Package the app
+        run: ./build_app.sh

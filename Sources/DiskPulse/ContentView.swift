@@ -1,0 +1,775 @@
+import SwiftUI
+import AppKit
+
+enum DestructiveAction: Identifiable {
+    case closeTab(WebTabItem)
+    case cleanApp(AppResourceItem)
+    case cleanDev(DeveloperCacheItem)
+    case cleanAll
+    case cleanDeep
+    case killOrphan(DiskCareStatus.Orphan)
+    
+    var id: String {
+        switch self {
+        case .closeTab(let tab): return "tab-\(tab.id)"
+        case .cleanApp(let app): return "app-\(app.id)"
+        case .cleanDev(let dev): return "dev-\(dev.id)"
+        case .cleanAll: return "all"
+        case .cleanDeep: return "deep"
+        case .killOrphan(let o): return "orphan-\(o.pid)"
+        }
+    }
+    
+    var title: String {
+        switch self {
+        case .closeTab:
+            return "Закрыть вкладку?"
+        case .cleanApp(let app):
+            return "Очистить кэш «\(app.name)»?"
+        case .cleanDev(let dev):
+            return "Очистить кэш «\(dev.name)»?"
+        case .cleanAll:
+            return "Почистить безопасно?"
+        case .cleanDeep:
+            return "Почистить глубже?"
+        case .killOrphan(let o):
+            return "Завершить процесс \(o.pid)?"
+        }
+    }
+    
+    var message: String {
+        switch self {
+        case .closeTab(let tab):
+            return "Вкладка «\(tab.title)» будет закрыта в \(tab.browserName).\n\nОсвободит ~\(tab.memoryFormatted) оперативной памяти. Несохраненные данные на странице могут быть потеряны."
+        case .cleanApp(let app):
+            return "Будет безопасно удалено \(app.cacheFormatted) временных файлов. Приложение продолжит работать и при необходимости создаст свежий кэш."
+        case .cleanDev(let dev):
+            if dev.cleanedByEngine {
+                return "Уйдут только сборки удалённых и давно неактивных воркtree, старый PIFCache и ModuleCache. Сборки, которые идут или нужны живым сессиям, останутся."
+            }
+            return "Будет удалено \(dev.sizeFormatted) временных файлов. Исходный код останется в полной безопасности."
+        case .cleanAll:
+            return "Только мусор по белому списку: tmp завершённых задач Claude, сборки удалённых воркtree, старые кэши Xcode, npm, Docker, мёртвые процессы карантинных копий.\n\nЖивые сборки, сессии и память агентов, склады SPM и личные файлы не трогаются."
+        case .cleanDeep:
+            return "Плюс сборки воркtree без активности сутки, симуляторы завершённых задач, .build и node_modules неактивных воркtree. Следующая сборка там будет полной — дольше обычного."
+        case .killOrphan(let o):
+            return "Сирота (родитель умер) работает \(DiskCareCard.age(o.age_s)):\n\(o.cmd)\n\nЗавершайте, только если это не чужая живая задача."
+        }
+    }
+    
+    var confirmButtonText: String {
+        switch self {
+        case .closeTab: return "Закрыть вкладку"
+        case .cleanApp: return "Очистить файлы"
+        case .cleanDev: return "Очистить кэш"
+        case .cleanAll: return "Почистить"
+        case .cleanDeep: return "Почистить глубже"
+        case .killOrphan: return "Завершить"
+        }
+    }
+    
+    /// Строка под заголовком окна.
+    var subtitle: String? {
+        switch self {
+        case .cleanAll: return "Только мусор по белому списку — пересоздаётся сам"
+        case .cleanDeep: return "Безопасная уборка плюс то, что давно не трогали"
+        case .cleanDev(let dev) where dev.cleanedByEngine: return "Через движок автоуборки, мимо живых сборок"
+        default: return nil
+        }
+    }
+
+    /// Разделы «Уйдёт / Не тронется». Пусто — окно покажет `message`.
+    var removes: [String] {
+        switch self {
+        case .cleanAll:
+            return ["tmp закрытых задач Claude (процесса нет 2+ часа)",
+                    "Сборки удалённых воркtree",
+                    "Старые кэши Xcode, npm, VS Code, Docker",
+                    "Зависшие копии приложений из Загрузок"]
+        case .cleanDeep:
+            return ["Всё из безопасной уборки",
+                    "Сборки и .build/node_modules воркtree без активности сутки",
+                    "Выключенные симуляторы завершённых задач",
+                    "Дубли пакетов SPM → ссылка на общий склад"]
+        case .cleanDev(let dev) where dev.cleanedByEngine:
+            return ["Сборки удалённых и неактивных воркtree",
+                    "PIFCache старше суток, ModuleCache старше 2 дней"]
+        default:
+            return []
+        }
+    }
+
+    var keeps: [String] {
+        switch self {
+        case .cleanAll, .cleanDeep, .cleanDev:
+            return ["Открытые сессии, даже ждущие ответа: история, память, tmp",
+                    "Идущие сборки и запущенные симуляторы",
+                    "Склады SPM, код и твои файлы"]
+        default:
+            return []
+        }
+    }
+
+    var note: String? {
+        switch self {
+        case .cleanDeep: return "В неактивных воркtree следующая сборка будет полной, а в стёртых общих симуляторах приложение придётся поставить заново."
+        default: return nil
+        }
+    }
+
+    var showsLiveWork: Bool { !removes.isEmpty }
+
+    var iconName: String {
+        switch self {
+        case .closeTab: return "xmark.circle.fill"
+        case .cleanApp: return "trash.fill"
+        case .cleanDev: return "hammer.fill"
+        case .cleanAll: return "sparkles"
+        case .cleanDeep: return "sparkles"
+        case .killOrphan: return "xmark.octagon.fill"
+        }
+    }
+}
+
+public struct ContentView: View {
+    @ObservedObject var monitor: DiskMonitor
+    @ObservedObject var care: DiskCareBridge
+    var onClose: () -> Void = {}
+    
+    @AppStorage("showInDock") private var showInDock: Bool = false
+    @AppStorage("confirmActions") private var confirmActions: Bool = true
+    
+    @State private var selectedTab: Int = 0 // 0: Вкладки, 1: Приложения, 2: Кэши сборок
+    @State private var pendingAction: DestructiveAction? = nil
+    @Environment(\.colorScheme) private var scheme
+    
+    public init(monitor: DiskMonitor, onClose: @escaping () -> Void = {}) {
+        self.monitor = monitor
+        self.care = monitor.care
+        self.onClose = onClose
+    }
+    
+    public var body: some View {
+        ZStack {
+            // MARK: - Главный интерфейс
+            VStack(spacing: 12) {
+                // 1. Верхний бар окна
+                topWindowBar
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                
+                // 2. Цельная карточка памяти (Hero Card)
+                storageHeroCard
+                    .padding(.horizontal, 16)
+                
+                // 3. Автоуборка (движок diskcare.py)
+                DiskCareCard(care: care, onAction: triggerAction)
+                    .padding(.horizontal, 16)
+                
+                // 4. Переключатель разделов
+                sectionTabs
+                    .padding(.horizontal, 16)
+                
+                // 5. Основной список
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(spacing: 7) {
+                        if selectedTab == 0 {
+                            heavyWebTabsList
+                        } else if selectedTab == 1 {
+                            activeAppsList
+                        } else {
+                            developerCachesList
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 2)
+                }
+                .frame(height: 240)
+                
+                // Статус тост (если есть)
+                if let msg = monitor.statusMessage ?? care.lastMessage {
+                    HStack(spacing: 7) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundColor(.dpInk)
+                        Text(msg)
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(2)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .pulseSurface(radius: 10)
+                    .padding(.horizontal, 16)
+                }
+                
+                // 6. Нижний футер
+                footerSection
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+            }
+            .frame(width: 450)
+            .background(Color.dpWindow)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            
+            // MARK: - Всплывающее окно подтверждения (In-Window Confirmation Modal)
+            if let action = pendingAction {
+                Color.black.opacity(0.32)
+                    .edgesIgnoringSafeArea(.all)
+                    .transition(.opacity)
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            pendingAction = nil
+                        }
+                    }
+                
+                ConfirmSheet(
+                    action: action,
+                    activity: care.status?.activity,
+                    onCancel: {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            pendingAction = nil
+                        }
+                    },
+                    onConfirm: {
+                        let toRun = action
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            pendingAction = nil
+                        }
+                        executeAction(toRun)
+                    }
+                )
+                .transition(.scale(scale: 0.96).combined(with: .opacity))
+            }
+        }
+        .onExitCommand {
+            if pendingAction != nil {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    pendingAction = nil
+                }
+            } else {
+                onClose()
+            }
+        }
+    }
+    
+    // MARK: - Выполнение действий после подтверждения
+    private func executeAction(_ action: DestructiveAction) {
+        switch action {
+        case .closeTab(let tab):
+            monitor.closeWebTab(tab: tab)
+        case .cleanApp(let app):
+            monitor.cleanAppCache(app: app)
+        case .cleanDev(let dev):
+            monitor.cleanDevCache(item: dev)
+        case .cleanAll:
+            monitor.cleanAllSafe()
+        case .cleanDeep:
+            monitor.cleanAllSafe(deep: true)
+        case .killOrphan(let o):
+            monitor.terminateProcess(pid: Int32(o.pid), name: "pid \(o.pid)")
+            care.refresh()
+        }
+    }
+    
+    private func triggerAction(_ action: DestructiveAction) {
+        if confirmActions {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                pendingAction = action
+            }
+        } else {
+            executeAction(action)
+        }
+    }
+    
+    // MARK: - 1. Верхний бар окна
+    private var topWindowBar: some View {
+        HStack(alignment: .center, spacing: 9) {
+            PulseBadge(systemName: "internaldrive.fill", size: 24)
+            Text("DiskPulse")
+                .font(.system(size: 13, weight: .semibold))
+            
+            Spacer()
+            
+            StatusChip(text: healthText, attention: monitor.health.freeGB < 15)
+            
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(PulseIconButtonStyle(size: 24))
+            .help("Закрыть окно (Esc или клик снаружи)")
+        }
+    }
+    
+    private var healthText: String {
+        let free = monitor.health.freeGB
+        return free >= 30 ? "Места достаточно" : free >= 15 ? "Места мало" : "Критически мало места"
+    }
+    
+    // MARK: - 2. Цельная карточка памяти
+    private var storageHeroCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .lastTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(monitor.diskInfo.freeFormatted)
+                        .font(.system(size: 30, weight: .semibold, design: .rounded))
+                        .foregroundColor(.primary)
+                    Text("СВОБОДНО ПРЯМО СЕЙЧАС")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .tracking(0.6)
+                        .foregroundColor(.secondary)
+                }
+                
+                Spacer()
+                
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("\(monitor.diskInfo.usedFormatted) / \(monitor.diskInfo.totalFormatted)")
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundColor(.primary.opacity(0.85))
+                    Text("занято \(Int(monitor.diskInfo.usedPercentage * 100))%")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(.secondary)
+                }
+            }
+            
+            GeometryReader { geo in
+                let used = CGFloat(min(1.0, max(0.0, monitor.diskInfo.usedPercentage)))
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.dpRaised)
+                    Capsule()
+                        .fill(Color.dpInk)
+                        .frame(width: max(8, geo.size.width * used))
+                }
+            }
+            .frame(height: 6)
+            
+            HStack(alignment: .center) {
+                Text("Норма для macOS: от 25–30 GB свободно")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                
+                Spacer()
+                
+                if monitor.diskInfo.purgeableBytes > 0 {
+                    HStack(spacing: 3) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 9))
+                        Text("+\(monitor.diskInfo.purgeableFormatted) очищаемо")
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    }
+                    .foregroundColor(.primary.opacity(0.8))
+                }
+            }
+        }
+        .padding(14)
+        .pulseSurface()
+    }
+    
+    // MARK: - 3. Переключатель разделов
+    private var sectionTabs: some View {
+        HStack(spacing: 3) {
+            sectionTab(0, "flame", "Вкладки", monitor.webTabs.count)
+            sectionTab(1, "square.grid.2x2", "Приложения", monitor.apps.count)
+            sectionTab(2, "hammer", "Сборки кода", monitor.devCaches.count)
+        }
+        .padding(3)
+        .pulseSurface(radius: 11)
+    }
+    
+    private func sectionTab(_ tag: Int, _ icon: String, _ title: String, _ count: Int) -> some View {
+        let on = selectedTab == tag
+        return Button {
+            withAnimation(.easeOut(duration: 0.15)) { selectedTab = tag }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                Text("\(count)")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .foregroundColor(.secondary)
+            }
+            .foregroundColor(on ? .primary : .secondary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.dpRaised)
+                    .opacity(on ? 1 : 0)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+    
+    // MARK: - 4. Список Вкладок
+    private var heavyWebTabsList: some View {
+        VStack(spacing: 6) {
+            if monitor.webTabs.isEmpty {
+                VStack(spacing: 8) {
+                    ProgressView()
+                    Text("Сканирование открытых вкладок...")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 40)
+            } else {
+                ForEach(monitor.webTabs) { tab in
+                    HStack(spacing: 10) {
+                        ZStack(alignment: .bottomTrailing) {
+                            FaviconView(domain: tab.domain)
+                                .frame(width: 28, height: 28)
+                                .background(Color.white)
+                                .cornerRadius(6)
+                                .shadow(color: .black.opacity(0.12), radius: 2)
+                            
+                            browserBadgeView(bundleId: tab.browserBundleId)
+                                .frame(width: 12, height: 12)
+                                .background(Color.white)
+                                .clipShape(Circle())
+                                .offset(x: 3, y: 3)
+                                .shadow(color: .black.opacity(0.2), radius: 1)
+                        }
+                        .frame(width: 32, height: 32)
+                        
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(tab.title)
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                            
+                            HStack(spacing: 5) {
+                                Image(systemName: "globe")
+                                    .font(.system(size: 9))
+                                    .foregroundColor(.secondary)
+                                Text(tab.domain)
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                
+                                Text("•")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.secondary)
+                                
+                                Text(tab.browserName)
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        
+                        Spacer()
+                        
+                        Text(tab.memoryFormatted)
+                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.dpRaised)
+                            .foregroundColor(tab.memoryBytes > 180_000_000 ? .dpSignal : .primary.opacity(0.85))
+                            .clipShape(Capsule())
+                        
+                        Button {
+                            triggerAction(.closeTab(tab))
+                        } label: {
+                            Image(systemName: "xmark")
+                        }
+                        .buttonStyle(PulseIconButtonStyle(size: 22))
+                        .help("Закрыть вкладку")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .pulseSurface(radius: 10)
+                }
+            }
+        }
+    }
+    
+    // MARK: - 5. Список Приложений
+    private var activeAppsList: some View {
+        VStack(spacing: 6) {
+            if monitor.apps.isEmpty {
+                VStack(spacing: 8) {
+                    ProgressView()
+                    Text("Сканирование запущенных программ...")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 40)
+            } else {
+                ForEach(monitor.apps) { app in
+                    HStack(spacing: 10) {
+                        appIconView(app: app)
+                        
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(app.name)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .lineLimit(1)
+                                
+                                if app.tabCount > 1 {
+                                    Text("\(app.tabCount) вкладок/проц.")
+                                        .font(.system(size: 9, weight: .medium))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.dpRaised)
+                                        .foregroundColor(.secondary)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                            
+                            HStack(spacing: 6) {
+                                if app.memoryBytes > 0 {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "memorychip")
+                                            .font(.system(size: 9))
+                                        Text(app.memoryFormatted)
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .foregroundColor(app.memoryBytes > 2_000_000_000 ? .dpSignal : .secondary)
+                                }
+                                
+                                if app.cacheBytes > 0 {
+                                    Text("•")
+                                        .font(.system(size: 10))
+                                        .foregroundColor(.secondary)
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "internaldrive")
+                                            .font(.system(size: 9))
+                                        Text("Кэш: \(app.cacheFormatted)")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .foregroundColor(.primary)
+                                }
+                            }
+                        }
+                        
+                        Spacer()
+                        
+                        HStack(spacing: 6) {
+                            if !app.cachePaths.isEmpty {
+                                Button {
+                                    if let first = app.cachePaths.first {
+                                        monitor.revealInFinder(path: first)
+                                    }
+                                } label: {
+                                    Image(systemName: "magnifyingglass")
+                                }
+                                .buttonStyle(PulseIconButtonStyle(size: 22))
+                                .help("Показать в Finder")
+                                
+                                if app.cacheBytes > 5_000_000 {
+                                    Button {
+                                        triggerAction(.cleanApp(app))
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(PulseIconButtonStyle(size: 22))
+                                    .help("Очистить кэш")
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .pulseSurface(radius: 10)
+                }
+            }
+        }
+    }
+    
+    // MARK: - 6. Список Кэшей Сборок
+    private var developerCachesList: some View {
+        VStack(spacing: 6) {
+            if monitor.devCaches.isEmpty {
+                Text("Крупных кэшей не найдено")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .padding(.vertical, 40)
+            } else {
+                ForEach(monitor.devCaches) { item in
+                    HStack(spacing: 10) {
+                        Image(systemName: item.iconName)
+                            .font(.system(size: 15))
+                            .foregroundColor(.secondary)
+                            .frame(width: 26, height: 26)
+                        
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.name)
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(item.description)
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary)
+                        }
+                        
+                        Spacer()
+                        
+                        Text(item.sizeFormatted)
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundColor(.primary)
+                        
+                        HStack(spacing: 6) {
+                            Button {
+                                monitor.revealInFinder(path: item.path)
+                            } label: {
+                                Image(systemName: "magnifyingglass")
+                            }
+                            .buttonStyle(PulseIconButtonStyle(size: 22))
+                            .help("Показать в Finder")
+                            
+                            if item.isProtected {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                                    .help("Защищён: общий склад пакетов живых сборок, снос = перекачка гигабайт")
+                            } else {
+                                Button {
+                                    triggerAction(.cleanDev(item))
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(PulseIconButtonStyle(size: 22))
+                                .disabled(item.cleanedByEngine && care.isBusy)
+                                .help(item.cleanedByEngine ? "Убрать мусор сборок через автоуборку" : "Очистить кэш")
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .pulseSurface(radius: 10)
+                }
+            }
+        }
+    }
+    
+    // MARK: - Helpers
+    @ViewBuilder
+    private func browserBadgeView(bundleId: String) -> some View {
+        if let appUrl = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+            let icon = NSWorkspace.shared.icon(forFile: appUrl.path)
+            Image(nsImage: icon)
+                .resizable()
+                .scaledToFit()
+        } else {
+            Image(systemName: "globe")
+                .resizable()
+                .scaledToFit()
+                .foregroundColor(.secondary)
+        }
+    }
+    
+    @ViewBuilder
+    private func appIconView(app: AppResourceItem) -> some View {
+        if let runningApp = NSWorkspace.shared.runningApplications.first(where: { $0.processIdentifier == app.pid }),
+           let icon = runningApp.icon {
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 28, height: 28)
+                .shadow(color: .black.opacity(0.1), radius: 1, y: 1)
+        } else if let appUrl = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleId) {
+            let icon = NSWorkspace.shared.icon(forFile: appUrl.path)
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 28, height: 28)
+                .shadow(color: .black.opacity(0.1), radius: 1, y: 1)
+        } else {
+            Image(systemName: "app.fill")
+                .resizable()
+                .scaledToFit()
+                .frame(width: 28, height: 28)
+                .foregroundColor(.secondary)
+        }
+    }
+    
+    // MARK: - 7. Footer
+    private var footerSection: some View {
+        HStack(spacing: 14) {
+            if monitor.isScanning {
+                HStack(spacing: 5) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("Обновление…")
+                }
+                .font(.system(size: 10.5))
+                .foregroundColor(.secondary)
+            } else {
+                Button {
+                    monitor.refreshFullScan()
+                } label: {
+                    Label("Обновить", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(.primary.opacity(0.8))
+            }
+            
+            Toggle(isOn: $confirmActions) {
+                Text("Подтверждать")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+            }
+            .toggleStyle(PulseSwitchStyle(compact: true))
+            .help("Запрашивать подтверждение перед закрытием вкладки или очисткой")
+            
+            Toggle(isOn: $showInDock) {
+                Text("В Dock")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+            }
+            .toggleStyle(PulseSwitchStyle(compact: true))
+            .onChange(of: showInDock) { _, newValue in
+                NSApp.setActivationPolicy(newValue ? .regular : .accessory)
+            }
+            
+            Spacer()
+            
+            Button("Выход") {
+                NSApplication.shared.terminate(nil)
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 10.5))
+            .foregroundColor(.secondary)
+        }
+    }
+}
+
+// MARK: - Visual Effect View
+struct VisualEffectView: NSViewRepresentable {
+    let material: NSVisualEffectView.Material
+    let blendingMode: NSVisualEffectView.BlendingMode
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let visualEffectView = NSVisualEffectView()
+        visualEffectView.material = material
+        visualEffectView.blendingMode = blendingMode
+        visualEffectView.state = .active
+        return visualEffectView
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = blendingMode
+    }
+}
+
+// MARK: - Favicon Loader
+struct FaviconView: View {
+    let domain: String
+    
+    // Значок сайта не загружается из сети: запрос к сервису фавиконок выдал бы
+    // ему список открытых вкладок. DiskPulse работает только локально.
+    var body: some View {
+        fallbackView
+    }
+    
+    private var fallbackView: some View {
+        ZStack {
+            Color.dpRaised
+            Image(systemName: "safari")
+                .font(.system(size: 12))
+                .foregroundColor(.secondary)
+        }
+    }
+}

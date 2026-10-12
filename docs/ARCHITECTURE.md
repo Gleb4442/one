@@ -1,0 +1,53 @@
+# Architecture
+
+DiskPulse has three layers. The split exists so that the look of the app can change freely without any risk to what gets deleted.
+
+```
+┌───────────────────────────── Frontend (look & feel) ─────────────────────────────┐
+│ PulseTheme.swift · ContentView.swift · DiskCareCard.swift · ConfirmSheet.swift    │
+│ SettingsView.swift · AppIcon.icns                                                 │
+└──────────────────────────────────────┬────────────────────────────────────────────┘
+                                       │ reads @Published state, calls actions
+┌──────────────────────────────── Core (behavior) ──────────────────────────────────┐
+│ DiskPulseApp.swift  menu-bar item, panel, hotkey                                  │
+│ DiskMonitor.swift   state for the UI + actions (clean cache, end process, …)       │
+│ DiskScanner.swift   disk/app/tab scanning; isCleanableCache() guard               │
+│ Models.swift        data types                                                    │
+│ DiskCare.swift      bridge to the engine + EngineConfig (paths, protected list)   │
+└──────────────────────────────────────┬────────────────────────────────────────────┘
+                                       │ runs /usr/bin/python3, reads status.json
+┌──────────────────────────────── Engine (Python) ──────────────────────────────────┐
+│ Engine/diskcare.py   decides and deletes (allow-list, protection, live checks)    │
+│ Engine/schedule.sh   installs/removes the 5-minute LaunchAgent                    │
+└───────────────────────────────────────────────────────────────────────────────────┘
+```
+
+## Rules for changing the frontend
+
+You can restyle, rearrange and reword anything in the frontend files. Keep these four rules and nothing else can break:
+
+1. **No deleting from views.** Views never call `FileManager.removeItem`, `Process`, `kill` or the engine directly. They call `DiskMonitor` / `DiskCareBridge` actions, which carry the guards.
+2. **No network.** No `AsyncImage(url:)`, `URLSession` or web links that load content. The app is local-only by promise.
+3. **No personal data.** No real paths, names, project names or screenshots of your own Mac in strings, previews or docs. The pre-commit privacy check blocks most of it.
+4. **Keep confirmation for destructive actions** (`ConfirmSheet`) wherever something is deleted or a process ends.
+
+`swift build && swift test` must pass. The tests check the engine contract and the cache guard, not the visuals.
+
+## The contract between app and engine
+
+| App → engine | Meaning |
+|---|---|
+| `diskcare.py status --json` | Fresh status (≈0.3 s) |
+| `diskcare.py clean --trigger app --json [--deep] [--only a,b]` | Clean now, returns status |
+| `schedule.sh install / uninstall` | Automatic cleanup on/off |
+| `schedule.sh notify on / off` | Notifications on/off |
+
+Engine → app: `~/Library/Application Support/diskcare/status.json`, decoded by `DiskCareStatus` in `DiskCare.swift`. Adding a field is fine; renaming or removing one breaks the app, and `swift test` catches it.
+
+## Where the engine lives at runtime
+
+`build_app.sh` copies `Engine/` into `DiskPulse.app/Contents/Resources/engine/`, and the app and the LaunchAgent run it from there. For development, point the app at your checkout: `DISKPULSE_ENGINE=$PWD/Engine .build/release/DiskPulse`.
+
+## Snapshot mode
+
+`DISKPULSE_SNAPSHOT=/tmp/card.png .build/release/DiskPulse` renders the cards and sheets to PNG (light and dark) and quits. Use it to check visuals without the menu bar. Don't commit those PNGs: they contain your real data.
