@@ -1,0 +1,21 @@
+# macOS
+.DS_Store
+
+# SwiftPM / Xcode
+/.build
+/Packages
+/build
+xcuserdata/
+DerivedData/
+.swiftpm/
+.netrc
+
+# Python
+__pycache__/
+*.pyc
+
+# Local only — never published
+/.backup-*/
+/*.png
+/snap*
+/.privacy-denylist
