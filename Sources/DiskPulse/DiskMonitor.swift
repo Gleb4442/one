@@ -38,11 +38,11 @@ public final class DiskMonitor: ObservableObject {
     
     public let care = DiskCareBridge()
     
+    public var dashboardVisible = false
     private var pollTask: Task<Void, Never>?
     
     public init() {
         refreshQuickStats()
-        refreshFullScan()
         startPolling()
     }
     
@@ -58,9 +58,9 @@ public final class DiskMonitor: ObservableObject {
                 guard let self = self else { break }
                 self.refreshQuickStats()
                 counter += 1
-                if counter % 5 == 0 { // Every 15 seconds
-                    self.refreshFullScan()
-                }
+                // Expensive scans only while visible; low space gets a shorter interval.
+                let interval = self.diskInfo.freeBytes < 20 * 1024 * 1024 * 1024 ? 10 : 20
+                if self.dashboardVisible && counter % interval == 0 { self.refreshFullScan() }
             }
         }
     }
@@ -104,10 +104,12 @@ public final class DiskMonitor: ObservableObject {
     // MARK: - Health & Benchmarks
     public var health: DiskHealthInfo {
         let freeGB = Double(diskInfo.freeBytes) / (1024 * 1024 * 1024)
-        if freeGB >= 30.0 {
+        if diskInfo.totalBytes == 0 {
+            return DiskHealthInfo(title: "Нет данных о диске", subtitle: "Не удалось прочитать ёмкость тома. Повторите обновление.", color: .secondary, icon: "questionmark.circle", freeGB: 0)
+        } else if freeGB >= 30.0 {
             return DiskHealthInfo(
                 title: "Диск в порядке",
-                subtitle: "Система работает быстро. Свободно достаточно места.",
+                subtitle: "Свободно достаточно места для обычной работы.",
                 color: .green,
                 icon: "checkmark.circle.fill",
                 freeGB: freeGB
@@ -115,7 +117,7 @@ public final class DiskMonitor: ObservableObject {
         } else if freeGB >= 15.0 {
             return DiskHealthInfo(
                 title: "Память поджимает",
-                subtitle: "Места мало. Рекомендуется иметь от 25 ГБ для быстрой работы.",
+                subtitle: "Запас места уменьшается. Для крупных сборок потребуется больше.",
                 color: .orange,
                 icon: "exclamationmark.triangle.fill",
                 freeGB: freeGB
@@ -123,7 +125,7 @@ public final class DiskMonitor: ObservableObject {
         } else {
             return DiskHealthInfo(
                 title: "Критически мало места!",
-                subtitle: "SSD переполнен! Для нормальной работы macOS нужно от 25 ГБ.",
+                subtitle: "Запас мал. Проверьте план очистки и текущие сборки.",
                 color: .red,
                 icon: "exclamationmark.octagon.fill",
                 freeGB: freeGB
@@ -131,90 +133,15 @@ public final class DiskMonitor: ObservableObject {
         }
     }
     
-    // Total safe reclaimable bytes
-    public var safeReclaimableBytes: Int64 {
-        var total: Int64 = 0
-        for dev in devCaches {
-            total += dev.sizeBytes
-        }
-        for app in apps where app.name.contains("Telegram") || app.bundleId.contains("Telegram") {
-            total += app.cacheBytes
-        }
-        if swapInfo.usedBytes > 1_000_000_000 {
-            total += (swapInfo.usedBytes / 2) // estimated reclaimable swap
-        }
-        return total
+    public var safeReclaimableBytes: Int64? {
+        guard let plan = care.plan, plan.isFresh else { return nil }
+        return plan.safe_bytes
     }
-    
+
     public var safeReclaimableFormatted: String {
-        ByteCountFormatter.string(fromByteCount: safeReclaimableBytes, countStyle: .file)
+        safeReclaimableBytes.map { "≈" + DiskCareBridge.bytes($0) } ?? "Нужен свежий план"
     }
-    
-    // Top 3 Culprits for instant visibility
-    public var top3Culprits: [UnifiedCulpritItem] {
-        var list: [UnifiedCulpritItem] = []
-        
-        // 1. Dev Caches (Xcode, SPM)
-        if let heaviestDev = devCaches.first {
-            list.append(UnifiedCulpritItem(
-                title: heaviestDev.name,
-                subtitle: heaviestDev.description,
-                sizeFormatted: heaviestDev.sizeFormatted,
-                sizeBytes: heaviestDev.sizeBytes,
-                iconName: heaviestDev.iconName,
-                iconColor: .blue,
-                actionLabel: "Очистить",
-                isDevCache: true,
-                targetPath: heaviestDev.path
-            ))
-        }
-        
-        // 2. Telegram or heavy app cache
-        if let telegram = apps.first(where: { $0.name.contains("Telegram") }), telegram.cacheBytes > 100_000_000 {
-            list.append(UnifiedCulpritItem(
-                title: "Кэш Telegram",
-                subtitle: "Скачанные медиафайлы, видео и голосовые",
-                sizeFormatted: telegram.cacheFormatted,
-                sizeBytes: telegram.cacheBytes,
-                iconName: "paperplane.fill",
-                iconColor: .cyan,
-                actionLabel: "Очистить",
-                isDevCache: false,
-                targetPath: telegram.cachePaths.first
-            ))
-        }
-        
-        // 3. Swap / Browser tabs pressure
-        if swapInfo.usedBytes > 1_500_000_000 {
-            list.append(UnifiedCulpritItem(
-                title: "Сброшенные вкладки (Swap)",
-                subtitle: "Память браузеров, вытесненная на SSD",
-                sizeFormatted: swapInfo.usedFormatted,
-                sizeBytes: swapInfo.usedBytes,
-                iconName: "memorychip.fill",
-                iconColor: .orange,
-                actionLabel: "Сбросить",
-                isDevCache: false,
-                targetPath: nil
-            ))
-        } else if devCaches.count > 1 {
-            let secondDev = devCaches[1]
-            list.append(UnifiedCulpritItem(
-                title: secondDev.name,
-                subtitle: secondDev.description,
-                sizeFormatted: secondDev.sizeFormatted,
-                sizeBytes: secondDev.sizeBytes,
-                iconName: secondDev.iconName,
-                iconColor: .purple,
-                actionLabel: "Очистить",
-                isDevCache: true,
-                targetPath: secondDev.path
-            ))
-        }
-        
-        return list.sorted { $0.sizeBytes > $1.sizeBytes }
-    }
-    
+
     // MARK: - Safe 1-Click Clean All
     // Раньше здесь стиралось содержимое всего DerivedData, складов SPM и медиа
     // Telegram — в том числе под идущими сборками параллельных сессий. Теперь
@@ -260,60 +187,49 @@ public final class DiskMonitor: ObservableObject {
     }
     
     public func cleanAppCache(app: AppResourceItem) {
-        for path in app.cachePaths {
-            _ = DiskScanner.shared.cleanDirectoryContents(at: path)
-        }
-        showStatus("Очищен кэш \(app.name)")
-        refreshFullScan()
+        let paths = supportedCachePaths(app.cachePaths)
+        guard !paths.isEmpty else { showStatus("Очистка через настройки приложения"); return }
+        care.clean(cachePaths: paths)
     }
-    
+
+    public func supportedCachePaths(_ roots: [String]) -> [String] {
+        // Cache discovery is broader than deletion authority.
+        let home = NSHomeDirectory()
+        var paths = roots.filter(DiskScanner.isCleanableCache)
+        let patterns = [home + "/Library/Caches/Google/Chrome",
+                        home + "/Library/Caches/BraveSoftware/Brave-Browser"]
+        for root in patterns where roots.contains(where: { root == $0 || root.hasPrefix($0 + "/") }) {
+            if let profiles = try? FileManager.default.contentsOfDirectory(atPath: root) {
+                for profile in profiles {
+                    let path = root + "/" + profile + "/Cache"
+                    if DiskScanner.isCleanableCache(path) { paths.append(path) }
+                }
+            }
+        }
+        return DiskScanner.uniqueRoots(paths)
+    }
+
     public func cleanDevCache(item: DeveloperCacheItem) {
-        if item.isProtected { return }
+        guard !item.isProtected else { return }
         if item.cleanedByEngine {
-            care.clean(deep: true, only: ["derived_orphans", "derived_idle", "pif", "module_cache"])
-            return
-        }
-        _ = DiskScanner.shared.cleanDirectoryContents(at: item.path)
-        showStatus("Очищен \(item.name)")
-        refreshFullScan()
+            care.clean(only: ["derived_orphans", "pif", "module_cache"])
+        } else if DiskScanner.isCleanableCache(item.path) {
+            care.clean(cachePaths: [item.path])
+        } else if item.path == NSHomeDirectory() + "/.npm" {
+            care.clean(only: ["tool_caches"])
+        } else { showStatus("Этот каталог доступен только для просмотра") }
     }
-    
-    public func cleanByPath(path: String, name: String) {
-        _ = DiskScanner.shared.cleanDirectoryContents(at: path)
-        showStatus("Очищен \(name)")
-        refreshFullScan()
-    }
-    
+
     public func closeWebTab(tab: WebTabItem) {
-        DiskScanner.shared.closeWebTab(tab: tab)
-        showStatus("Закрыта вкладка \(tab.title)")
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            self?.refreshFullScan()
-        }
-    }
-    
-    public func terminateProcess(pid: Int32, name: String) {
-        kill(pid, SIGTERM)
-        showStatus("Завершен процесс \(name)")
-        refreshFullScan()
-    }
-    
-    public func purgeSystemMemory() {
-        showStatus("Сброс неактивной памяти...")
-        Task.detached(priority: .userInitiated) {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/sbin/purge")
-            try? proc.run()
-            proc.waitUntilExit()
-            
+        Task.detached(priority: .utility) {
+            let closed = DiskScanner.shared.closeWebTab(tab: tab)
             await MainActor.run {
-                self.showStatus("Сброс памяти выполнен")
+                self.showStatus(closed ? "Закрыта вкладка \(tab.title)" : "Вкладка изменилась, неоднозначна или браузер не ответил")
                 self.refreshFullScan()
             }
         }
     }
-    
+
     private func showStatus(_ msg: String) {
         self.statusMessage = msg
         Task { @MainActor [weak self] in

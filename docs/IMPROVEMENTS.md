@@ -1,0 +1,38 @@
+# Cleanup improvements: decisions and verification
+
+| Recommendation | Decision | Reason / implementation |
+|---|---|---|
+| One deletion policy | Implemented | Swift no longer deletes caches. Reviewed cache subdirectories use the engine, shared lock, protection and activity checks. |
+| Unknown checks must retain files | Implemented | Incomplete/denied/timed-out freshness scans return unknown; malformed protection configuration and failed locks block cleanup. Partial lsof output is not treated as complete. |
+| Recheck object identity and links | Implemented | Plans record device/inode/type. Deletion opens parent components without following links, checks identity again, stays on the same device, and rejects nested git repositories. |
+| Emergency must not expand authority | Implemented | Emergency changes order and timing, never implicitly enables deep cleanup. |
+| Explicit deep cleanup | Implemented | Disabled by default; separate opt-in setting enables automatic deep cleanup below 20 GiB. The preview shows rebuild cost. |
+| Exact per-tab memory | Removed unreliable estimates | Process values were assigned to unrelated tabs. Unknown memory is displayed honestly. No new browser debugging permission or network connection. |
+| Correct directory size | Implemented with limits | Allocated and logical bytes are measured separately; hardlinks deduplicated within a traversal, overlapping roots excluded. Partial measurements are labelled as lower bounds. APFS shared blocks are still estimates. |
+| Accurate reclaimable / result totals | Implemented | Candidates come from a recent engine preview; swap and protected stores are excluded. Results distinguish completed-item estimates from the observed change in free space. |
+| Preview and revalidation | Implemented | Two-minute, single-use approval ID; configuration and request must match; new candidates and replacement objects are skipped. CLI manual cleanup and previously enabled background cleanup keep their explicit category authority. |
+| Kill processes separately | Implemented | No signals during cleanup. Explicit termination requires owner, kernel start time in microseconds, parent and full command identity; old/recycled PIDs are refused. |
+| Error visibility | Implemented | Native failures and file errors are counted. Incomplete removal is reported as possibly partial, rather than success. |
+| Better recommendations | Implemented | Safe candidates first, then rebuild-heavy candidates; estimates and rebuild costs shown alongside reasons for skipped objects. Unknown caches remain view-only. |
+| Lower scanning overhead | Implemented | Background disk polling stays cheap; resource scans run only while panel is visible, at 30/60-second intervals; directory measurements cached for five minutes and invalidated after cleanup. Time/node limits and a shared process snapshot bound work. |
+| Blind SPM relinking | Disabled | Equivalence of versions and dirty states is not established; replacing checkouts with a shared store can change future builds. |
+| Continuous filesystem watching | Deferred | A whole-home FSEvents watcher adds complexity and privacy/performance costs; bounded caching already removes the repeated full traversal. |
+| Automatic trash/quarantine for everything | Deferred | Moving files to Trash does not free disk space and can exhaust a nearly full disk. This release limits deletion to reviewed rebuildable data and uses explicit previews. |
+| Fully accurate APFS reclaimability | Deferred | Logical/allocated size cannot guarantee exclusive blocks. Use observed free-space changes; snapshots, clones and concurrent writers can change the result. |
+
+## Safety limits
+
+No cleanup tool can make concurrent filesystem writes transactional with unrelated applications. This engine uses conservative activity/freshness checks, anchored file operations and identity checks, but does not claim an absolute guarantee against a malicious process running as the same user. Every partial or failed operation is surfaced; failed groups do not contribute to the completed estimate.
+
+Native simulator and package-manager cleanup uses their own tools; it is not described as going through the file-removal function. The engine validates protection, activity and command results separately for these operations. Supported direct application caches are deliberately narrow. Unknown app caches, Telegram media and Docker volumes are not deleted through generic cache buttons.
+
+## Checks
+
+- `swift build`, `swift test`, release packaging and ad-hoc signature verification.
+- `python3 Engine/tests/test_safety.py`
+- `python3 Engine/tests/test_watch.py`
+- `python3 Engine/tests/test_regressions.py`
+- `python3 scripts/privacy_check.py`
+- Read-only previews and rendered light/dark confirmation sheets using fictional fixture data.
+
+Tests remove only their own disposable fixtures. No real user cleanup is used to validate this change.

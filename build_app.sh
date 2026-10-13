@@ -5,10 +5,12 @@ DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
 cd "$DIR"
 
 echo "🔨 Building DiskPulse (Release)..."
-swift build -c release
+BUILD_DIR="${DISKPULSE_BUILD_DIR:-$DIR/.build}"
+swift build -c release --scratch-path "$BUILD_DIR"
+BIN_DIR="$(swift build -c release --scratch-path "$BUILD_DIR" --show-bin-path)"
 
 APP_NAME="DiskPulse.app"
-APP_DIR="$DIR/build/$APP_NAME"
+APP_DIR="${DISKPULSE_PACKAGE_DIR:-$DIR/build}/$APP_NAME"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
@@ -19,7 +21,7 @@ mkdir -p "$MACOS_DIR"
 mkdir -p "$RESOURCES_DIR"
 
 # Copy binary
-cp "$DIR/.build/release/DiskPulse" "$MACOS_DIR/DiskPulse"
+cp "$BIN_DIR/DiskPulse" "$MACOS_DIR/DiskPulse"
 
 # Copy Icon if exists
 if [ -f "$DIR/AppIcon.icns" ]; then
@@ -44,9 +46,9 @@ cat <<EOF > "$CONTENTS_DIR/Info.plist"
     <key>CFBundleIdentifier</key>
     <string>com.local.diskpulse</string>
     <key>CFBundleVersion</key>
-    <string>1.0.0</string>
+    <string>1.1.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.1.0</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>
@@ -58,7 +60,7 @@ cat <<EOF > "$CONTENTS_DIR/Info.plist"
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>DiskPulse reads the titles of open browser tabs to show which ones use memory. Nothing leaves your Mac.</string>
+    <string>DiskPulse reads browser tab titles and URLs to list open tabs. Per-tab memory is not measured. Nothing leaves your Mac.</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
 </dict>
@@ -66,6 +68,7 @@ cat <<EOF > "$CONTENTS_DIR/Info.plist"
 EOF
 
 echo "🔏 Ad-hoc code signing..."
+xattr -cr "$APP_DIR"
 codesign --force --deep -s - "$APP_DIR"
 
 echo "✅ Successfully built $APP_DIR"

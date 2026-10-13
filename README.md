@@ -8,7 +8,7 @@ DiskPulse is built for developer Macs where Xcode, simulators, npm and AI coding
 
 - 🔒 **100 % local.** No network, no accounts, no analytics. Read [PRIVACY.md](docs/PRIVACY.md).
 - 🧹 **Safe automatic cleanup** every 5 minutes (off until you turn it on). Only an allow-list of caches; never your files. Read [SAFETY.md](docs/SAFETY.md).
-- 🧠 **Swap and memory:** which apps and browser tabs are pushing your Mac into swap.
+- 🧠 **Swap and memory:** app memory and swap usage, plus real browser tab titles. Per-tab RAM is shown as unknown until it can be measured reliably.
 - ⌨️ Open with **Control + Option + D**, the menu-bar item, or Spotlight.
 
 > The interface is currently in Russian. English localization is very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -37,7 +37,7 @@ cd diskpulse
 
 Only things that rebuild themselves, and only when nobody is using them:
 
-| Always ("safe") | Only when space is low or you press «Глубже…» ("deep") |
+| Always ("safe") | Only with deep opt-in or «Глубже…» ("deep") |
 |---|---|
 | Xcode build data of deleted projects/worktrees, old `ModuleCache`, `PIFCache` | Xcode build data of projects not opened for 7 days, or of agent worktrees idle for a day |
 | `tmp` of finished Claude Code background jobs (2 h after the session ends) | Simulators created for finished agent jobs |
@@ -62,7 +62,7 @@ Create `~/Library/Application Support/diskcare/config.json` to add personal rule
 
 - The app (Swift/SwiftUI) shows things and asks; the engine (`Engine/diskcare.py`, Python standard library only) decides and deletes. See [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - The engine also works from the terminal: `python3 Engine/diskcare.py audit` (what takes space), `plan` (what would be cleaned — dry run), `clean`, `status`.
-- Tests: `swift test` and `python3 Engine/tests/test_safety.py && python3 Engine/tests/test_watch.py`.
+- Tests: `swift test` and `python3 Engine/tests/test_safety.py && python3 Engine/tests/test_watch.py && python3 Engine/tests/test_regressions.py`.
 
 ## License
 

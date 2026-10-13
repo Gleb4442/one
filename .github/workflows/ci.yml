@@ -23,6 +23,7 @@ jobs:
         run: |
           python3 Engine/tests/test_safety.py
           python3 Engine/tests/test_watch.py
+          python3 Engine/tests/test_regressions.py
 
       - name: Engine dry run on a clean Mac
         run: |

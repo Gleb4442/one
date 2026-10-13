@@ -47,27 +47,74 @@ public final class DiskScanner: @unchecked Sendable {
         return SwapMemoryInfo(totalBytes: 0, usedBytes: 0, freeBytes: 0)
     }
     
-    // MARK: - Fast Folder Size using POSIX fts
-    public func calculateFolderSize(at path: String) -> Int64 {
-        guard FileManager.default.fileExists(atPath: path) else { return 0 }
-        var total: Int64 = 0
+    // Allocated bytes are an estimate: APFS clones/snapshots can retain blocks.
+    private let sizeLock = NSLock()
+    private var sizeCache: [String: FolderMeasurement] = [:]
+
+    public func invalidateFolderMeasurements() {
+        sizeLock.lock(); defer { sizeLock.unlock() }
+        sizeCache.removeAll()
+    }
+
+    public static func uniqueRoots(_ paths: [String]) -> [String] {
+        let roots = Set(paths.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardized.path })
+        return roots.sorted().filter { p in !roots.contains { p != $0 && p.hasPrefix($0 + "/") } }
+    }
+
+    public func measureFolder(at path: String, useCache: Bool = true) -> FolderMeasurement {
+        sizeLock.lock()
+        let cached = sizeCache[path]
+        sizeLock.unlock()
+        if useCache, let cached, Date().timeIntervalSince(cached.measuredAt) < 300 { return cached }
+        var logical: Int64 = 0, allocated: Int64 = 0
+        var complete = true, count = 0
+        var seen = Set<String>()
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
         path.withCString { cStr in
             var pArray: [UnsafeMutablePointer<CChar>?] = [UnsafeMutablePointer(mutating: cStr), nil]
             pArray.withUnsafeMutableBufferPointer { ptr in
-                guard let fts = fts_open(ptr.baseAddress, FTS_PHYSICAL | FTS_NOCHDIR, nil) else { return }
+                guard let fts = fts_open(ptr.baseAddress, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else {
+                    complete = false; return
+                }
                 defer { fts_close(fts) }
-                while let node = fts_read(fts) {
-                    if node.pointee.fts_info == FTS_F {
-                        total += node.pointee.fts_statp.pointee.st_size
+                while true {
+                    errno = 0
+                    guard let node = fts_read(fts) else {
+                        if errno != 0 { complete = false }
+                        break
+                    }
+                    count += 1
+                    if count > 100_000 || ProcessInfo.processInfo.systemUptime >= deadline {
+                        complete = false; break
+                    }
+                    switch Int32(node.pointee.fts_info) {
+                    case FTS_F:
+                        guard let ptr = node.pointee.fts_statp else { complete = false; continue }
+                        let st = ptr.pointee
+                        let key = "\(st.st_dev):\(st.st_ino)"
+                        if seen.insert(key).inserted {
+                            logical += st.st_size
+                            allocated += Int64(st.st_blocks) * 512
+                        }
+                    case FTS_ERR, FTS_DNR, FTS_NS:
+                        complete = false
+                    default: break
                     }
                 }
             }
         }
-        return total
+        let result = FolderMeasurement(logicalBytes: logical, allocatedBytes: allocated,
+                                       complete: complete, measuredAt: Date())
+        sizeLock.lock(); sizeCache[path] = result; sizeLock.unlock()
+        return result
     }
-    
+
+    public func calculateFolderSize(at path: String) -> Int64 {
+        measureFolder(at: path).allocatedBytes
+    }
+
     // MARK: - All System Processes Snapshot
-    private func getAllRunningProcesses() -> [(pid: pid_t, name: String, rss: UInt64)] {
+    private func getAllRunningProcesses() -> [(pid: pid_t, name: String, rss: UInt64, executable: String)] {
         let numPids = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
         guard numPids > 0 else { return [] }
         
@@ -75,7 +122,7 @@ public final class DiskScanner: @unchecked Sendable {
         let bytesRead = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids, Int32(MemoryLayout<pid_t>.size * pids.count))
         guard bytesRead > 0 else { return [] }
         
-        var list: [(pid: pid_t, name: String, rss: UInt64)] = []
+        var list: [(pid: pid_t, name: String, rss: UInt64, executable: String)] = []
         var nameBuffer = [CChar](repeating: 0, count: 1024)
         
         for pid in pids where pid > 0 {
@@ -87,204 +134,114 @@ public final class DiskScanner: @unchecked Sendable {
                 var info = proc_taskinfo()
                 let size = Int32(MemoryLayout<proc_taskinfo>.size)
                 if proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, size) == size {
-                    list.append((pid: pid, name: procName, rss: info.pti_resident_size))
+                    var pathBuffer = [CChar](repeating: 0, count: 4096)
+                    let len = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+                    let executable = len > 0 ? pathBuffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) } : ""
+                    list.append((pid: pid, name: procName, rss: info.pti_resident_size, executable: executable))
                 }
             }
         }
         return list
     }
     
+    private var cachedProcesses: (Date, [(pid: pid_t, name: String, rss: UInt64, executable: String)])?
+    private func processSnapshot() -> [(pid: pid_t, name: String, rss: UInt64, executable: String)] {
+        sizeLock.lock(); let cached = cachedProcesses; sizeLock.unlock()
+        if let cached, Date().timeIntervalSince(cached.0) < 2 { return cached.1 }
+        let processes = getAllRunningProcesses()
+        sizeLock.lock(); cachedProcesses = (Date(), processes); sizeLock.unlock()
+        return processes
+    }
+
     // MARK: - Real Browser Tabs Discovery
     public func scanWebTabs() -> [WebTabItem] {
-        let runningApps = NSWorkspace.shared.runningApplications
-        var allWebTabs: [WebTabItem] = []
-        let allProcs = getAllRunningProcesses()
-        
-        // 1. Google Chrome
-        if runningApps.contains(where: { $0.bundleIdentifier == "com.google.Chrome" }) {
-            let chromeRenderers = allProcs
-                .filter { $0.name.contains("Chrome Helper") || $0.name.contains("Google Chrome") }
-                .sorted { $0.rss > $1.rss }
-            
+        let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        let browsers = [("com.google.Chrome", "Google Chrome", "title"),
+                        ("com.apple.Safari", "Safari", "name"),
+                        ("com.brave.Browser", "Brave Browser", "title")]
+        var tabs: [WebTabItem] = []
+        for (bundle, browser, titleProperty) in browsers where running.contains(bundle) {
+            // JSON preserves arbitrary page titles and URLs without ad-hoc separators.
             let script = """
-            tell application "Google Chrome"
-                set res to ""
-                repeat with w in windows
-                    repeat with t in tabs of w
-                        set res to res & (title of t) & "|||" & (URL of t) & "###"
-                    end repeat
-                end repeat
-                return res
-            end tell
+            const rows = [];
+            Application("\(browser)").windows().forEach(w => {
+                w.tabs().forEach(t => rows.push({title: t.\(titleProperty)(), url: t.url()}));
+            });
+            JSON.stringify(rows);
             """
-            let rawTabs = executeAppleScript(script)
-            var index = 0
-            for raw in rawTabs {
-                let rendererMem = (index < chromeRenderers.count) ? chromeRenderers[index].rss : 150_000_000
-                allWebTabs.append(WebTabItem(
-                    title: raw.title,
-                    url: raw.url,
-                    domain: raw.domain,
-                    browserName: "Google Chrome",
-                    browserBundleId: "com.google.Chrome",
-                    memoryBytes: rendererMem
-                ))
-                index += 1
-            }
-        }
-        
-        // 2. Safari
-        if runningApps.contains(where: { $0.bundleIdentifier == "com.apple.Safari" }) {
-            let safariRenderers = allProcs
-                .filter { $0.name.contains("com.apple.WebKit.WebContent") || $0.name.contains("Safari") }
-                .sorted { $0.rss > $1.rss }
-            
-            let script = """
-            tell application "Safari"
-                set res to ""
-                repeat with w in windows
-                    repeat with t in tabs of w
-                        set res to res & (name of t) & "|||" & (URL of t) & "###"
-                    end repeat
-                end repeat
-                return res
-            end tell
-            """
-            let rawTabs = executeAppleScript(script)
-            var index = 0
-            for raw in rawTabs {
-                let rendererMem = (index < safariRenderers.count) ? safariRenderers[index].rss : 140_000_000
-                allWebTabs.append(WebTabItem(
-                    title: raw.title,
-                    url: raw.url,
-                    domain: raw.domain,
-                    browserName: "Safari",
-                    browserBundleId: "com.apple.Safari",
-                    memoryBytes: rendererMem
-                ))
-                index += 1
-            }
-        }
-        
-        // 3. Brave Browser
-        if runningApps.contains(where: { $0.bundleIdentifier == "com.brave.Browser" }) {
-            let braveRenderers = allProcs
-                .filter { $0.name.contains("Brave") }
-                .sorted { $0.rss > $1.rss }
-            
-            let script = """
-            tell application "Brave Browser"
-                set res to ""
-                repeat with w in windows
-                    repeat with t in tabs of w
-                        set res to res & (title of t) & "|||" & (URL of t) & "###"
-                    end repeat
-                end repeat
-                return res
-            end tell
-            """
-            let rawTabs = executeAppleScript(script)
-            var index = 0
-            for raw in rawTabs {
-                let rendererMem = (index < braveRenderers.count) ? braveRenderers[index].rss : 150_000_000
-                allWebTabs.append(WebTabItem(
-                    title: raw.title,
-                    url: raw.url,
-                    domain: raw.domain,
-                    browserName: "Brave",
-                    browserBundleId: "com.brave.Browser",
-                    memoryBytes: rendererMem
-                ))
-                index += 1
-            }
-        }
-        
-        return allWebTabs.sorted { $0.memoryBytes > $1.memoryBytes }
-    }
-    
-    private func executeAppleScript(_ scriptText: String) -> [(title: String, url: String, domain: String)] {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", scriptText]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        
-        do {
-            try proc.run()
-            proc.waitUntilExit()
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-l", "JavaScript", "-e", script]
+            let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+            do { try p.run() } catch { continue }
+            let timeout = DispatchWorkItem { if p.isRunning { p.terminate() } }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 15, execute: timeout)
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            guard let str = String(data: data, encoding: .utf8) else { return [] }
-            
-            var items: [(title: String, url: String, domain: String)] = []
-            let chunks = str.components(separatedBy: "###")
-            for chunk in chunks where !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let parts = chunk.components(separatedBy: "|||")
-                if parts.count >= 2 {
-                    let title = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
-                    let url = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                    var domain = ""
-                    if let u = URL(string: url), let host = u.host {
-                        domain = host.replacingOccurrences(of: "www.", with: "")
-                    }
-                    if !title.isEmpty && !url.isEmpty {
-                        items.append((title: title, url: url, domain: domain))
-                    }
-                }
-            }
-            return items
-        } catch {
-            return []
+            p.waitUntilExit(); timeout.cancel()
+            guard p.terminationStatus == 0,
+                  let rows = try? JSONDecoder().decode([BrowserTabRecord].self, from: data) else { continue }
+            tabs += Self.tabItems(records: rows, browser: browser, bundle: bundle)
+        }
+        return tabs
+    }
+
+    public struct BrowserTabRecord: Decodable, Sendable {
+        public let title: String
+        public let url: String
+    }
+
+    public static func tabItems(records: [BrowserTabRecord], browser: String, bundle: String) -> [WebTabItem] {
+        records.map { row in
+            WebTabItem(title: row.title, url: row.url,
+                       domain: URL(string: row.url)?.host ?? "", browserName: browser,
+                       browserBundleId: bundle, memoryBytes: nil)
         }
     }
-    
-    public func closeWebTab(tab: WebTabItem) {
-        let escapedURL = tab.url.replacingOccurrences(of: "\"", with: "\\\"")
-        let script: String
-        if tab.browserBundleId.contains("Chrome") {
-            script = """
-            tell application "Google Chrome"
+
+    public func closeWebTab(tab: WebTabItem) -> Bool {
+        let names = ["com.google.Chrome": "Google Chrome", "com.apple.Safari": "Safari", "com.brave.Browser": "Brave Browser"]
+        guard let browser = names[tab.browserBundleId] else { return false }
+        let titleProperty = tab.browserBundleId == "com.apple.Safari" ? "name" : "title"
+        // Page-controlled strings are argv data, never interpolated script code.
+        // Duplicate URLs/titles are ambiguous: refuse rather than close the wrong tab.
+        let script = """
+        on run argv
+            set hits to 0
+            tell application "\(browser)"
                 repeat with w in windows
                     repeat with t in tabs of w
-                        if URL of t is "\(escapedURL)" then
-                            close t
-                            return
+                        if (URL of t is item 1 of argv) and (\(titleProperty) of t is item 2 of argv) then
+                            set hits to hits + 1
+                            set targetTab to t
                         end if
                     end repeat
                 end repeat
+                if hits is 1 then
+                    close targetTab
+                    return "closed"
+                end if
             end tell
-            """
-        } else if tab.browserBundleId.contains("Safari") {
-            script = """
-            tell application "Safari"
-                repeat with w in windows
-                    repeat with t in tabs of w
-                        if URL of t is "\(escapedURL)" then
-                            close t
-                            return
-                        end if
-                    end repeat
-                end repeat
-            end tell
-            """
-        } else {
-            script = ""
-        }
-        
-        if !script.isEmpty {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-e", script]
-            try? proc.run()
-            proc.waitUntilExit()
-        }
+            return "ambiguous"
+        end run
+        """
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", script, tab.url, tab.title]
+        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return false }
+        let timeout = DispatchWorkItem { if p.isRunning { p.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 15, execute: timeout)
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit(); timeout.cancel()
+        return p.terminationStatus == 0 && String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) == "closed"
     }
-    
+
     // MARK: - Running Apps & Caches Scan
     public func scanApps() -> [AppResourceItem] {
         let home = NSHomeDirectory()
         let fm = FileManager.default
         let runningApps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
-        let allProcs = getAllRunningProcesses()
+        let allProcs = processSnapshot()
         
         var results: [AppResourceItem] = []
         var processedBundleIds = Set<String>()
@@ -295,16 +252,12 @@ public final class DiskScanner: @unchecked Sendable {
             if !bundleId.isEmpty && processedBundleIds.contains(bundleId) { continue }
             if !bundleId.isEmpty { processedBundleIds.insert(bundleId) }
             
-            let cleanName = name.replacingOccurrences(of: " Browser", with: "")
-            
+            let appRoot = app.bundleURL?.resolvingSymlinksInPath().path
             let matchingProcs = allProcs.filter { proc in
                 proc.pid == app.processIdentifier ||
-                proc.name.localizedCaseInsensitiveContains(cleanName) ||
-                (bundleId.contains("Chrome") && proc.name.localizedCaseInsensitiveContains("Chrome")) ||
-                (bundleId.contains("Aside") && proc.name.localizedCaseInsensitiveContains("Aside")) ||
-                (bundleId.contains("Telegram") && proc.name.localizedCaseInsensitiveContains("Telegram"))
+                (appRoot.map { !proc.executable.isEmpty && proc.executable.hasPrefix($0 + "/") } ?? false)
             }
-            
+
             let totalMemory = matchingProcs.reduce(0) { $0 + $1.rss }
             let sortedTabs = matchingProcs
                 .sorted { $0.rss > $1.rss }
@@ -354,9 +307,15 @@ public final class DiskScanner: @unchecked Sendable {
                 }
             }
             
+            cacheDirs = Self.uniqueRoots(cacheDirs)
             var totalCacheSize: Int64 = 0
+            var totalLogicalSize: Int64 = 0
+            var cacheComplete = true
             for dir in cacheDirs {
-                totalCacheSize += calculateFolderSize(at: dir)
+                let measurement = measureFolder(at: dir)
+                totalCacheSize += measurement.allocatedBytes
+                totalLogicalSize += measurement.logicalBytes
+                cacheComplete = cacheComplete && measurement.complete
             }
             
             results.append(AppResourceItem(
@@ -368,16 +327,18 @@ public final class DiskScanner: @unchecked Sendable {
                 tabCount: matchingProcs.count,
                 topTabs: Array(sortedTabs.prefix(6)),
                 cacheBytes: totalCacheSize,
-                cachePaths: cacheDirs
+                cachePaths: cacheDirs,
+                cacheMeasurementComplete: cacheComplete,
+                logicalCacheBytes: totalLogicalSize
             ))
         }
         
-        return results.sorted { $0.totalImpactBytes > $1.totalImpactBytes }
+        return results.sorted { $0.memoryBytes > $1.memoryBytes }
     }
     
     // MARK: - Top Heavy Individual Processes (Non-Tab Daemons & Apps)
     public func scanTopHeavyProcesses() -> [ProcessTabItem] {
-        let allProcs = getAllRunningProcesses()
+        let allProcs = processSnapshot()
         return allProcs
             .filter { $0.rss > 80_000_000 }
             .sorted { $0.rss > $1.rss }
@@ -411,14 +372,17 @@ public final class DiskScanner: @unchecked Sendable {
         var list: [DeveloperCacheItem] = []
         for c in candidates {
             if fm.fileExists(atPath: c.path) {
-                let size = calculateFolderSize(at: c.path)
+                let measurement = measureFolder(at: c.path)
+                let size = measurement.allocatedBytes
                 if size > 1_000_000 {
                     list.append(DeveloperCacheItem(
                         name: c.name,
                         path: c.path,
                         description: c.desc,
                         sizeBytes: size,
-                        iconName: c.icon
+                        iconName: c.icon,
+                        measurementComplete: measurement.complete,
+                        logicalBytes: measurement.logicalBytes
                     ))
                 }
             }
@@ -432,35 +396,21 @@ public final class DiskScanner: @unchecked Sendable {
     /// приложения пересоздают сами. Group Containers, Application Support,
     /// DerivedData и всё под защитой движка — никогда.
     public static func isCleanableCache(_ path: String) -> Bool {
-        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
+        let home = NSHomeDirectory()
         let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardized.path
-        if EngineConfig.isProtected(real) { return false }
-        let caches = home + "/Library/Caches/"
-        if real.hasPrefix(caches), real.count > caches.count { return true }
-        if real == home + "/.npm" { return true }
-        // ~/Library/Containers/<id>/Data/Library/Caches — кэш песочницы приложения.
-        let containers = home + "/Library/Containers/"
-        if real.hasPrefix(containers) {
-            let rest = real.dropFirst(containers.count).split(separator: "/")
-            return rest.count >= 4 && rest[1] == "Data" && rest[2] == "Library" && rest[3] == "Caches"
+        guard real == path, !EngineConfig.isProtected(real) else { return false }
+        if real == home + "/Library/Caches/go-build" { return true }
+        let prefixes = [home + "/Library/Caches/Google/Chrome/",
+                        home + "/Library/Caches/BraveSoftware/Brave-Browser/"]
+        for prefix in prefixes where real.hasPrefix(prefix) {
+            let parts = real.dropFirst(prefix.count).split(separator: "/")
+            if parts.count == 2 && (parts[0] == "Default" || parts[0].hasPrefix("Profile ")) && parts[1] == "Cache" { return true }
+        }
+        let firefox = home + "/Library/Caches/Firefox/Profiles/"
+        if real.hasPrefix(firefox) {
+            let parts = real.dropFirst(firefox.count).split(separator: "/")
+            return parts.count == 2 && parts[1] == "cache2"
         }
         return false
-    }
-
-    public func cleanDirectoryContents(at path: String) -> (success: Bool, error: String?) {
-        let fm = FileManager.default
-        guard Self.isCleanableCache(path) else { return (false, "Не кэш — DiskPulse это не удаляет") }
-        guard fm.fileExists(atPath: path) else { return (true, nil) }
-        
-        do {
-            let items = try fm.contentsOfDirectory(atPath: path)
-            for item in items {
-                let itemPath = "\(path)/\(item)"
-                try? fm.removeItem(atPath: itemPath)
-            }
-            return (true, nil)
-        } catch {
-            return (false, error.localizedDescription)
-        }
     }
 }

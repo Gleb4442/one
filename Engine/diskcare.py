@@ -23,8 +23,8 @@
   safe — мусор и кэши, которые пересоздаются сами и которыми никто не пользуется
          прямо сейчас. Идут всегда.
   deep — кэши, пересоздание которых стоит времени (полная пересборка,
-         симулятор без приложения, pnpm install). Включаются сами при
-         свободном < THRESHOLD_GB, флагом --deep или в --emergency.
+         симулятор без приложения, pnpm install). Только --deep или явное
+         разрешение auto_deep при свободном < THRESHOLD_GB. Авария прав не расширяет.
   ask  — данные человека и чужих программ. Скрипт их НИКОГДА не удаляет, только
          показывает в audit — решает человек.
 
@@ -38,11 +38,14 @@ import argparse
 import bisect
 import datetime as dt
 import glob
+import hashlib
+import uuid
 import json
 import os
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -103,19 +106,37 @@ def load_config():
       agent_sim_prefix        str   имена симуляторов, которые создают агенты
                                     (например "myapp-"); без него удаляются только
                                     симуляторы с id завершённой задачи Claude в имени
+      auto_deep               bool  глубокая автоочистка при <20 ГБ (false)
       erase_idle_simulators   bool  стирать крупные простаивающие общие симуляторы (false)
       hotspots                [[подпись, путь]] ещё места для отчёта audit
       orphan_patterns         [str] ещё куски команд долгоживущих dev-процессов,
                                     которые показывать как сирот (например "run-ui.sh")
     """
-    cfg = {"notify": True}
+    cfg = {"notify": True, "auto_deep": False}
     try:
         with open(CONFIG, encoding="utf-8") as fh:
             data = json.load(fh)
-        if isinstance(data, dict):
-            cfg.update(data)
-    except (OSError, ValueError):
-        pass
+        if not isinstance(data, dict):
+            raise ValueError("config must be an object")
+        for key in ("notify", "auto_deep", "erase_idle_simulators"):
+            if key in data and not isinstance(data[key], bool):
+                raise ValueError("invalid boolean")
+        for key in ("protect", "orphan_patterns"):
+            if key in data and (not isinstance(data[key], list) or
+                                not all(isinstance(p, str) and p.strip() for p in data[key])):
+                raise ValueError("invalid list")
+        for p in data.get("protect", []) + ([data["spm_store"]] if "spm_store" in data else []):
+            if not isinstance(p, str) or not os.path.isabs(os.path.expanduser(p)):
+                raise ValueError("protection needs absolute paths")
+        if "agent_sim_prefix" in data and not isinstance(data["agent_sim_prefix"], str):
+            raise ValueError("invalid prefix")
+        if "hotspots" in data and not isinstance(data["hotspots"], list):
+            raise ValueError("invalid hotspots")
+        cfg.update(data)
+    except FileNotFoundError:
+        pass  # optional config; an unreadable or malformed existing one is different
+    except (OSError, ValueError, TypeError):
+        cfg["invalid"] = True
     return cfg
 
 
@@ -141,7 +162,7 @@ DOCKER_UPDATES = os.path.join(TMPDIR, "DockerDesktopUpdates")
 DATA_VOLUME = "/System/Volumes/Data"
 LOG = H("Library/Logs/diskcare.jsonl")
 
-THRESHOLD_GB = 20      # ниже — включается deep
+THRESHOLD_GB = 20      # deep below this only after explicit opt-in
 EMERGENCY_GB = 3       # ниже — audit советует --emergency
 
 TERMINAL_STATES = {
@@ -272,9 +293,124 @@ def permitted(path):
 
 
 DRY_RUN = True
+MEASURED_IDENTITIES = {}
+APPROVED_IDENTITIES = None
+MEASURE_DEADLINE = None
+
+# Reviewed disposable subdirectories only. App data, whole browser profiles,
+# generic Library/Caches folders and installed Playwright browsers are excluded.
+CACHE_RULES = [
+    ("Chrome", H("Library/Caches/Google/Chrome/Default/Cache"), r"Google Chrome|Chrome Helper"),
+    ("Chrome", H("Library/Caches/Google/Chrome/Profile */Cache"), r"Google Chrome|Chrome Helper"),
+    ("Brave", H("Library/Caches/BraveSoftware/Brave-Browser/Default/Cache"), r"Brave"),
+    ("Brave", H("Library/Caches/BraveSoftware/Brave-Browser/Profile */Cache"), r"Brave"),
+    ("Firefox", H("Library/Caches/Firefox/Profiles/*/cache2"), r"firefox|Firefox"),
+    ("Go build", H("Library/Caches/go-build"), r"(^|/)(go|compile|link)(\s|$)"),
+]
+for _label, _pattern, _process in CACHE_RULES:
+    ALLOWED.extend([_glob_re(_pattern), _glob_re(_pattern + "/**")])
 
 
-def remove(path):
+def cache_rule(path):
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return None
+    path = os.path.normpath(path)
+    if os.path.realpath(path) != path or not permitted(path) or not second_key(path):
+        return None
+    return next((r for r in CACHE_RULES if _glob_re(r[1]).match(path)), None)
+
+
+def cache_items(ctx, paths=None):
+    if not ctx.live.ps_ok or not ctx.live.lsof_ok:
+        ctx.failed.append("Не удалось полностью проверить процессы и открытые файлы")
+        return
+    candidates = paths if paths is not None else [p for _, pattern, _ in CACHE_RULES for p in glob.glob(pattern)]
+    for path in sorted(set(candidates)):
+        rule = cache_rule(path)
+        if rule is None:
+            if paths is not None:
+                ctx.skipped.append("Неподдерживаемый или защищённый кэш")
+            continue
+        if not os.path.isdir(path):
+            continue
+        if ctx.live.cmd_matches(rule[2]) or ctx.live.busy(path):
+            ctx.skipped.append(rule[0] + ": используется — сначала закройте приложение")
+            continue
+        recent = recently_written(path)
+        if recent is not False:
+            ctx.skipped.append(rule[0] + ": свежие записи или неполная проверка")
+            continue
+        size = du(path, timeout=10)
+        if size <= 0:
+            continue
+
+        def clean_cache(p=path, pattern=rule[2]):
+            if guard_live().cmd_matches(pattern):
+                raise Skipped("Приложение снова запущено")
+            remove(p)
+        yield Item("app_caches", "safe", rule[0] + ": пересоздаваемый кэш " + short(path), size, clean_cache)
+
+
+def identity(st):
+    return (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
+
+
+def assert_config():
+    current = load_config()
+    if current.get("invalid") or current != CFG:
+        raise Refused("Настройки повреждены или изменились — обновите план")
+
+
+def _open_directory(path):
+    """Anchor every path component; never follow a parent symlink."""
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.strip("/").split("/"):
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _remove_at(parent, name, expected, device, empty_only=False):
+    current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if identity(current) != expected or current.st_dev != device:
+        raise Skipped("Объект заменён или находится на другом томе")
+    if current.st_uid != os.getuid() or current.st_mtime > time.time() - RECENT_WRITE:
+        raise Skipped("Владелец изменился или появилась свежая запись")
+    if stat.S_ISDIR(current.st_mode):
+        if empty_only:
+            os.rmdir(name, dir_fd=parent)
+            return
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            if identity(os.fstat(fd)) != expected:
+                raise Skipped("Каталог заменён")
+            children = os.listdir(fd)
+            if ".git" in children:
+                raise Skipped("Внутри найден репозиторий")
+            for child in children:
+                st = os.stat(child, dir_fd=fd, follow_symlinks=False)
+                if st.st_uid != os.getuid():
+                    raise Skipped("Объект принадлежит другому пользователю")
+                # A writer resumed after last_look; retain the remaining tree.
+                if st.st_mtime > time.time() - RECENT_WRITE:
+                    raise Skipped("Во время удаления появилась свежая запись")
+                _remove_at(fd, child, identity(st), device)
+        finally:
+            os.close(fd)
+        if identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != expected:
+            raise Skipped("Каталог заменён перед удалением")
+        os.rmdir(name, dir_fd=parent)
+    else:
+        # unlink does not dereference a final symlink.
+        os.unlink(name, dir_fd=parent)
+
+
+def remove(path, empty_only=False):
     """Единственная функция удаления файлов. Всё мимо белого списка — отказ."""
     if not isinstance(path, str) or not path.startswith("/"):
         raise Refused(str(path))
@@ -282,15 +418,26 @@ def remove(path):
         raise Refused(path)
     if DRY_RUN:
         return
+    assert_config()
+    path = canonical(path)
+    before = os.lstat(path)
+    if before.st_uid != os.getuid():
+        raise Skipped("Объект принадлежит другому пользователю")
+    if APPROVED_IDENTITIES is not None and path not in APPROVED_IDENTITIES:
+        raise Skipped("Объект отсутствует в подтверждённом плане")
+    planned = MEASURED_IDENTITIES.get(path)
+    if planned is not None and planned != identity(before):
+        raise Skipped("Объект изменился после планирования")
     last_look(path)
-    if os.path.islink(path) or not os.path.isdir(path):
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-    else:
-        # rmtree не ходит по симлинкам внутри — удаляет сами ссылки.
-        shutil.rmtree(path, ignore_errors=True)
+    if not permitted(path) or not second_key(path):
+        raise Refused(path)
+    fd = _open_directory(os.path.dirname(path))
+    try:
+        if os.fstat(fd).st_dev != before.st_dev:
+            raise Skipped("Точка монтирования — удаление запрещено")
+        _remove_at(fd, os.path.basename(path), identity(before), before.st_dev, empty_only=empty_only)
+    finally:
+        os.close(fd)
 
 
 # --- Второй ключ и последний взгляд ------------------------------------------
@@ -348,45 +495,65 @@ def second_key(path):
 
 
 def recently_written(path, window=RECENT_WRITE, limit=RECENT_SCAN_LIMIT):
-    """Есть ли внутри запись моложе window. Обход ограничен: в огромном дереве
-    смотрим первые limit записей — свежая сборка пишет везде, её видно сразу."""
+    """True = fresh, False = fully checked, None = unknown. Unknown stays."""
     cutoff = time.time() - window
     try:
         st = os.lstat(path)
     except OSError:
-        return False
+        return None
     if st.st_mtime >= cutoff:
         return True
     if os.path.islink(path) or not os.path.isdir(path):
         return False
     stack, seen = [path], 0
-    while stack and seen < limit:
+    deadline = time.monotonic() + 3
+    device = st.st_dev
+    while stack:
         try:
             with os.scandir(stack.pop()) as it:
                 for e in it:
+                    if seen >= limit or time.monotonic() >= deadline:
+                        return None
                     seen += 1
                     try:
                         est = e.stat(follow_symlinks=False)
                     except OSError:
-                        continue
+                        return None
+                    if est.st_dev != device or e.name == ".git":
+                        return None
                     if est.st_mtime >= cutoff:
                         return True
                     if e.is_dir(follow_symlinks=False):
                         stack.append(e.path)
         except OSError:
-            continue
+            return None
     return False
 
 
 def last_look(path):
     """Прямо перед удалением: никто не держит, не упоминает, не пишет."""
+    key = canonical(path)
+    if APPROVED_IDENTITIES is not None and key not in APPROVED_IDENTITIES:
+        raise Skipped("Объект отсутствует в подтверждённом плане")
+    planned = MEASURED_IDENTITIES.get(key)
+    if planned is not None:
+        try:
+            if identity(os.lstat(path)) != planned:
+                raise Skipped("Объект заменён после планирования")
+        except OSError as exc:
+            raise Skipped("Не удалось проверить объект") from exc
     live = guard_live()
     if live.busy(path):
         raise Skipped("открыт живым процессом")
     if os.path.isdir(path) and not os.path.islink(path) \
             and live.cmd_mentions(os.path.realpath(path)):
         raise Skipped("упомянут в команде живого процесса")
-    if recently_written(path):
+    recent = recently_written(path)
+    if recent is None:
+        raise Skipped("Не удалось полностью проверить свежие записи")
+    if path.startswith(H(".npm") + "/") and live.cmd_matches(r"(^|/)(npm|npx)(\s|$)|npm-cli\.js"):
+        raise Skipped("npm или npx сейчас работает")
+    if recent:
         raise Skipped("внутри что-то менялось за последние 15 мин")
 
 
@@ -450,13 +617,18 @@ def du(path, timeout=300):
     """Байты на диске. НИКОГДА не звать на $TMPDIR и /private/var/folders:
     там миллионы пустых NSIRD_* и du висит десятками минут."""
     try:
+        MEASURED_IDENTITIES[canonical(path)] = identity(os.lstat(path))
         if os.path.islink(path):
             return 0
         if not os.path.isdir(path):
             return os.lstat(path).st_blocks * 512
     except OSError:
         return 0
-    out = run(["du", "-skx", path], timeout=timeout, any_code=True)
+    if MEASURE_DEADLINE is not None:
+        remaining = MEASURE_DEADLINE - time.time()
+        if remaining <= 0: return 0
+        timeout = min(timeout, max(0.1, remaining))
+    out = run(["du", "-skx", path], timeout=timeout)
     try:
         return int(out.split()[0]) * 1024 if out else 0
     except (IndexError, ValueError):
@@ -538,8 +710,13 @@ class Live:
         # этом полный, поэтому any_code. Наблюдатели (fsmonitor, Spotlight)
         # держат корень каждого воркtree сутками и работой не являются.
         watchers = {p[0] for p in self.procs if WATCHER_RX.search(p[3])}
-        out = run(["lsof", "-n", "-w", "-Fpn"], timeout=120, any_code=True)
-        self.lsof_ok = bool(out)
+        try:
+            result = subprocess.run(["lsof", "-n", "-Fpn", "-u", str(os.getuid())],
+                                    capture_output=True, text=True, timeout=30)
+            out = result.stdout
+            self.lsof_ok = result.returncode == 0 and bool(out) and not result.stderr.strip()
+        except (OSError, subprocess.SubprocessError):
+            out, self.lsof_ok = "", False
         names = set()
         pid = None
         for line in (out or "").splitlines():
@@ -726,7 +903,9 @@ class Ctx:
         self.free_before = free_bytes()
         low = self.free_before is not None and self.free_before < THRESHOLD_GB * GB
         self.emergency = emergency
-        self.deep = deep or emergency or low
+        self.deep = bool(deep or (CFG.get("auto_deep") is True and low))
+        self.skipped = []
+        self.failed = []
         self.live = Live()
         self.jobs = load_jobs()
         # «Отстойка»: сколько после завершения задачи ждать, прежде чем брать её tmp.
@@ -736,6 +915,8 @@ class Ctx:
         self.noplist_age = HOUR if emergency else 6 * HOUR
         self.sim_job_settle = 10 * 60 if emergency else HOUR
         self.deadline = self.now + budget if budget else None
+        global MEASURE_DEADLINE
+        MEASURE_DEADLINE = self.deadline
 
     def out_of_time(self):
         return self.deadline is not None and time.time() > self.deadline
@@ -854,6 +1035,7 @@ def sweep_pif(ctx):
                 except OSError:
                     continue
                 if st.st_mtime < cutoff:
+                    MEASURED_IDENTITIES[canonical(fp)] = identity(st)
                     files.append(fp)
                     size += st.st_blocks * 512
         if files:
@@ -881,29 +1063,34 @@ def sweep_module_cache(ctx):
 
 
 def _nsird_scan(cutoff, deadline=None, delete=False):
-    """(старых, всего, дошли ли до конца). Только os.scandir: ls/du тут виснут."""
+    """Bounded batch of empty directories; the shared remover is the only writer."""
     old = total = 0
     try:
         with os.scandir(NSIRD_DIR) as it:
             for e in it:
                 total += 1
-                if deadline and not total % 2000 and time.time() > deadline:
+                if old >= 2000 or (deadline and time.time() > deadline):
                     return old, total, False
                 if not e.name.startswith("NSIRD_"):
                     continue
                 try:
-                    if e.stat(follow_symlinks=False).st_mtime >= cutoff:
+                    st = e.stat(follow_symlinks=False)
+                    if not stat.S_ISDIR(st.st_mode) or st.st_mtime >= cutoff:
                         continue
-                    if delete:
-                        if not permitted(e.path):
-                            continue
-                        if not DRY_RUN:
-                            os.rmdir(e.path)   # непустой каталог rmdir не удалит
+                    with os.scandir(e.path) as children:
+                        if next(children, None) is not None: continue
+                    if not delete:
+                        MEASURED_IDENTITIES[canonical(e.path)] = identity(st)
+                    elif not DRY_RUN:
+                        remove(e.path, empty_only=True)
                     old += 1
-                except OSError:
-                    pass
+                except (OSError, Skipped):
+                    if delete:
+                        raise
+                    return old, total, False
     except OSError:
-        pass
+        if delete: raise
+        return old, total, False
     return old, total, True
 
 
@@ -986,6 +1173,14 @@ def sweep_docker(ctx):
         def detach(dev=dev, image=image, gone=gone):
             if DRY_RUN:
                 return
+            live = guard_live()
+            if live.cmd_matches(r"Docker|com\.docker"):
+                raise Skipped("Docker работает — образ остаётся")
+            current = next((img for img in attached_images() if img.get("dev") == dev), None)
+            if current is None or current.get("image") != image or os.path.exists(image) == gone:
+                raise Skipped("Образ изменился после планирования")
+            if not gone and (not permitted(image) or not second_key(image)):
+                raise Refused("Защищённый образ")
             if run(["hdiutil", "detach", dev], timeout=60) is None:
                 raise RuntimeError(f"hdiutil detach {dev} не прошёл — образ чем-то занят")
             if not gone:
@@ -1049,12 +1244,15 @@ def sweep_tool_caches(ctx):
             devs = [d for ds in json.loads(raw).get("devices", {}).values() for d in ds]
         except ValueError:
             devs = []
-        if devs:
+        if devs and ctx.deep:
             size = sum(du(os.path.join(SIM_DEVICES, d.get("udid", "-"))) for d in devs)
 
             def delete_unavailable():
                 if not DRY_RUN:
-                    run(["xcrun", "simctl", "delete", "unavailable"], timeout=300)
+                    for d in devs:
+                        udid = d.get("udid", "")
+                        sim_still_idle(udid, os.path.join(SIM_DEVICES, udid))
+                        checked_run(["xcrun", "simctl", "delete", udid], timeout=120)
             yield Item("tool_caches", "safe",
                        f"симуляторы без рантайма: {len(devs)} (simctl delete unavailable)",
                        size, delete_unavailable)
@@ -1067,12 +1265,24 @@ def _find_bin(name):
     return shutil.which(name, path=path)
 
 
-def _cmd_action(args, timeout=900):
+def checked_run(args, timeout=120, env=None):
+    assert_config()
+    if run(args, timeout=timeout, env=env) is None:
+        raise RuntimeError("Команда не завершилась успешно: " + os.path.basename(args[0]))
+
+
+def _cmd_action(args, timeout=900, targets=()):
     env = dict(os.environ, HOMEBREW_NO_AUTO_UPDATE="1", HOMEBREW_NO_ENV_HINTS="1")
 
     def act():
         if not DRY_RUN:
-            run(args, timeout=timeout, env=env, any_code=True)
+            live = guard_live()
+            if live.cmd_matches(r"(^|/)" + re.escape(os.path.basename(args[0])) + r"(\s|$)"):
+                raise Skipped("Пакетный менеджер сейчас работает")
+            for target in targets:
+                if not second_key(target): raise Refused("Защищённый кэш пакетного менеджера")
+                last_look(target)
+            checked_run(args, timeout=timeout, env=env)
     return act
 
 
@@ -1086,14 +1296,14 @@ def sweep_pkg_prune(ctx):
             if size > 500 * MB:
                 yield Item("pkg_prune", "safe",
                            f"pnpm store prune (склад {fmt(size)}, уйдут пакеты без ссылок)",
-                           size // 3, _cmd_action([pnpm, "store", "prune"]), approx=True)
+                           size // 3, _cmd_action([pnpm, "store", "prune"], targets=[store]), approx=True)
     uv = _find_bin("uv")
     uv_cache = H(".cache/uv")
     if uv and os.path.isdir(uv_cache) and not ctx.live.cmd_matches(r"(^|/)uvx?(\s|$)"):
         size = du(uv_cache)
         if size > 300 * MB:
             yield Item("pkg_prune", "safe", f"uv cache prune (кэш {fmt(size)})",
-                       size // 3, _cmd_action([uv, "cache", "prune"]), approx=True)
+                       size // 3, _cmd_action([uv, "cache", "prune"], targets=[uv_cache]), approx=True)
     for brew in ("/opt/homebrew/bin/brew", "/usr/local/bin/brew"):
         if not os.path.exists(brew) or ctx.live.cmd_matches(r"(^|/)brew\s"):
             continue
@@ -1105,7 +1315,7 @@ def sweep_pkg_prune(ctx):
         size = float(m.group(1)) * {"KB": 1024, "MB": MB, "GB": GB}[m.group(2)]
         if size > 50 * MB:
             yield Item("pkg_prune", "safe", f"brew cleanup ({os.path.dirname(os.path.dirname(brew))})",
-                       int(size), _cmd_action([brew, "cleanup", "--prune=14"]))
+                       int(size), _cmd_action([brew, "cleanup", "--prune=14"], targets=[H("Library/Caches/Homebrew")]))
 
 
 # --- Уборки: deep ----------------------------------------------------------
@@ -1184,7 +1394,7 @@ def sweep_sims(ctx):
                 def delete(udid=udid, path=path):
                     if not DRY_RUN:
                         sim_still_idle(udid, path)
-                        run(["xcrun", "simctl", "delete", udid], timeout=120)
+                        checked_run(["xcrun", "simctl", "delete", udid], timeout=120)
                 yield Item("sims", "deep", f"удалить симулятор «{name}» — {why}", size, delete)
             else:
                 if not ERASE_IDLE_SIMS or idle < HOUR:
@@ -1196,7 +1406,7 @@ def sweep_sims(ctx):
                 def erase(udid=udid, path=path):
                     if not DRY_RUN:
                         sim_still_idle(udid, path)
-                        run(["xcrun", "simctl", "erase", udid], timeout=120)
+                        checked_run(["xcrun", "simctl", "erase", udid], timeout=120)
                 yield Item("sims", "deep",
                            f"стереть общий симулятор «{name}» (устройство остаётся, приложение ставить заново)",
                            size, erase)
@@ -1214,6 +1424,10 @@ def sim_still_idle(udid, path):
     state = next((d.get("state") for d in devs if d.get("udid") == udid), None)
     if state != "Shutdown":
         raise Skipped(f"симулятор сейчас {state or 'не найден'}")
+    assert_config()
+    if not second_key(path):
+        raise Refused("Защищённый симулятор")
+    last_look(path)
     live = guard_live()
     if live.busy(path) or live.cmd_mentions(udid):
         raise Skipped("симулятор использует живой процесс")
@@ -1222,27 +1436,10 @@ def sim_still_idle(udid, path):
 def sweep_spm(ctx):
     """Дубли SPM-чекаутов (крупные SDK — гигабайты на копию) сводятся к общему
     складу из config.json → spm_store: копия удаляется, на её месте симлинк."""
-    if not SPM_CANONICAL or not os.path.isdir(SPM_CANONICAL) or os.path.islink(SPM_CANONICAL):
-        return
-    if ctx.live.building():
-        return   # склад во время сборки только читается — по mtime живое не отличить
-    for d in derived_projects():
-        sp = os.path.join(d["path"], "SourcePackages")
-        if os.path.islink(sp) or not os.path.isdir(os.path.join(sp, "checkouts")):
-            continue
-        if ctx.live.busy(sp) or ctx.now - newest_mtime(sp) < HOUR:
-            continue
-        size = du(sp)
-
-        def relink(sp=sp):
-            remove(sp)
-            if not DRY_RUN and not os.path.exists(sp):
-                try:
-                    os.symlink(SPM_CANONICAL, sp)
-                except OSError:
-                    pass
-        yield Item("spm_dedupe", "deep", f"дубль SPM-чекаутов в {d['name']} → симлинк на {os.path.basename(SPM_CANONICAL)}",
-                   size, relink)
+    # Version/dirty-state equivalence across package checkouts is not proven.
+    # Keep duplicates until that contract can be verified; do not relink blindly.
+    return
+    yield  # retained generator contract; no relinking action
 
 
 def sweep_worktree_caches(ctx):
@@ -1271,6 +1468,7 @@ def sweep_worktree_caches(ctx):
 
 # Порядок = порядок исполнения. В --emergency сначала самое крупное и быстрое.
 SWEEPS = [
+    ("app_caches",        "safe", cache_items,             set()),
     # имя,              уровень, функция,               флаги
     ("jobs_tmp",          "safe", sweep_jobs_tmp,          set()),
     ("derived_orphans",   "safe", sweep_derived_orphans,   set()),
@@ -1282,7 +1480,6 @@ SWEEPS = [
     ("pkg_prune",         "safe", sweep_pkg_prune,         {"slow"}),
     ("derived_idle",      "deep", sweep_derived_idle,      set()),
     ("sims",              "deep", sweep_sims,              set()),
-    ("spm_dedupe",        "deep", sweep_spm,               set()),
     ("worktree_caches",   "deep", sweep_worktree_caches,   set()),
     ("nsird",             "safe", sweep_nsird,             {"long"}),
 ]
@@ -1292,12 +1489,18 @@ EMERGENCY_ORDER = ["jobs_tmp", "derived_orphans", "sims", "derived_idle", "pif",
 
 
 def collect(ctx, only=None, skip=None, quiet=False):
+    if not ctx.live.ps_ok or not ctx.live.lsof_ok:
+        ctx.failed.append("Не удалось полностью проверить процессы и открытые файлы")
+        return []
     items = []
     order = SWEEPS
     if ctx.emergency:
         rank = {n: i for i, n in enumerate(EMERGENCY_ORDER)}
         order = sorted(SWEEPS, key=lambda s: rank.get(s[0], 99))
     for name, tier, func, flags in order:
+        if ctx.out_of_time():
+            ctx.skipped.append("План неполный: исчерпан бюджет времени")
+            break
         if only and name not in only:
             continue
         if skip and name in skip:
@@ -1312,9 +1515,10 @@ def collect(ctx, only=None, skip=None, quiet=False):
             for item in func(ctx):
                 items.append(item)
         except Exception as exc:  # одна сломанная уборка не должна срывать остальные
+            ctx.failed.append(f"{name}: не удалось построить план")
             if not quiet:
                 print(f"  ! уборка {name} упала при планировании: {exc}", file=sys.stderr)
-    return items
+    return sorted(items, key=lambda i: (i.tier != "safe", i.approx, -i.size))
 
 
 def print_plan(items, ctx):
@@ -1331,8 +1535,30 @@ def print_plan(items, ctx):
             total[tier] += i.size
     print()
     print(f"Итого: safe ≈ {fmt(total['safe'])}, deep ≈ {fmt(total['deep'])}"
-          f" (deep {'включён' if ctx.deep else 'выключен: свободно ≥ ' + str(THRESHOLD_GB) + ' ГБ, --deep чтобы включить'})")
+          f" (deep {'включён' if ctx.deep else 'выключен; включается отдельно'})")
     print("Оценка по du: клоны APFS (cp -c) считаются дважды — фактический итог смотреть по df.")
+
+
+def plan_summary(ctx, items):
+    return {
+        "updated_epoch": time.time(), "deep": ctx.deep,
+        "safe_bytes": sum(i.size for i in items if i.tier == "safe"),
+        "deep_bytes": sum(i.size for i in items if i.tier == "deep"),
+        "items": [{"sweep": i.sweep, "tier": i.tier, "description": i.desc,
+                   "bytes": i.size, "approximate": i.approx,
+                   "rebuild": "Полная пересборка или повторная установка" if i.tier == "deep" else "Кэш пересоздаётся"}
+                  for i in items],
+        "skipped": ctx.skipped, "failed": ctx.failed,
+    }
+
+
+def consume_plan(plan_id, request):
+    plan = _read_json(os.path.join(STATE_DIR, "pending-plan.json"), {})
+    if plan.get("id") != plan_id or plan.get("config") != CFG or plan.get("request") != request or \
+            not 0 <= time.time() - plan.get("updated_epoch", 0) <= 120:
+        raise Refused("План устарел или изменился — выполните проверку снова")
+    os.unlink(os.path.join(STATE_DIR, "pending-plan.json"))
+    return plan
 
 
 def log_run(ctx, results, free_after):
@@ -1351,11 +1577,12 @@ def log_run(ctx, results, free_after):
 
 def apply_items(ctx, items, quiet=False):
     results = {}
-    ctx.skipped = []
+    ctx.completed_items = 0
     if not DRY_RUN and items:
         bad = safety_selftest()
         if bad:
             ctx.safety_failed = bad
+            ctx.failed.append("Самопроверка правил не прошла")
             msg = "самопроверка правил не прошла: " + ", ".join(short(b) for b in bad[:3])
             print(f"  ✗ {msg} — уборка остановлена", file=sys.stderr)
             notify("Диск: уборка остановлена", "Правила защиты не прошли самопроверку — ничего не удалено.")
@@ -1363,7 +1590,14 @@ def apply_items(ctx, items, quiet=False):
         background_priority()
         guard_live(fresh=True)   # план мог собираться минутами — смотреть заново
     for i in items:
+        if not DRY_RUN:
+            try:
+                assert_config()
+            except Refused:
+                ctx.failed.append("Настройки изменились или повреждены — уборка остановлена")
+                break
         if ctx.out_of_time():
+            ctx.skipped.append("Бюджет времени исчерпан; оставшиеся пункты сохранены")
             if not quiet:
                 print("  … бюджет времени исчерпан, остальное — следующим запуском")
             break
@@ -1377,13 +1611,16 @@ def apply_items(ctx, items, quiet=False):
                 print(f"  ⏸ пропущено, {exc}: {i.desc}")
         except Refused as exc:
             ok = False
+            ctx.skipped.append(i.desc + ": отказ правил безопасности")
             if not quiet:
                 print(f"  ✗ отказ белого списка: {short(str(exc))}")
         except Exception as exc:
             ok = False
+            ctx.failed.append(i.desc + ": " + str(exc))
             if not quiet:
                 print(f"  ✗ {i.desc}: {exc}")
         if ok:
+            ctx.completed_items += 1
             results[i.sweep] = results.get(i.sweep, 0) + i.size
             if not quiet:
                 print(f"  ✓ {fmt(i.size):>9}  {i.desc}")
@@ -1692,21 +1929,41 @@ def dead_translocated(procs):
     return found
 
 
-def kill_dead_translocated(procs):
-    """SIGTERM сиротам карантинных копий. Перед сигналом процесс перечитывается:
-    pid мог достаться другому процессу."""
-    killed = []
-    for pid, et, cmd in dead_translocated(procs):
-        now = run(["ps", "-o", "ppid=,command=", "-p", str(pid)], timeout=10, any_code=True) or ""
-        parts = now.strip().split(None, 1)
-        if len(parts) != 2 or parts[0] != "1" or parts[1] != cmd:
-            continue
-        try:
-            os.kill(pid, 15)
-            killed.append({"pid": pid, "age_s": int(et), "cmd": cmd[:160]})
-        except OSError:
-            pass
-    return killed
+def process_token(pid):
+    """Kernel start time (microseconds), uid and full command; no PID-only signals."""
+    if pid <= 1 or pid == os.getpid():
+        return None
+    try:
+        import ctypes
+        class BsdInfo(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint32) for n in
+                        ("flags", "status", "xstatus", "pid", "ppid", "uid", "gid",
+                         "ruid", "rgid", "svuid", "svgid", "reserved")] + [
+                        ("comm", ctypes.c_char * 16), ("name", ctypes.c_char * 32)] + [
+                        (n, ctypes.c_uint32) for n in ("nfiles", "pgid", "pjobc", "tdev", "tpgid")] + [
+                        ("nice", ctypes.c_int32), ("start_sec", ctypes.c_uint64), ("start_usec", ctypes.c_uint64)]
+        info = BsdInfo()
+        libc = ctypes.CDLL("/usr/lib/libSystem.dylib")
+        fn = libc.proc_pidinfo
+        fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        fn.restype = ctypes.c_int
+        if fn(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info):
+            return None
+        if info.pid != pid or info.uid != os.getuid() or info.ppid != 1:
+            return None
+        cmd = run(["ps", "-o", "command=", "-p", str(pid)], timeout=5)
+        if cmd is None:
+            return None
+        return hashlib.sha256(f"{info.uid}:{info.start_sec}:{info.start_usec}:{cmd.strip()}".encode()).hexdigest()
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def terminate_orphan(pid, expected):
+    assert_config()
+    if not expected or process_token(pid) != expected:
+        raise Refused("Процесс изменился, принадлежит другому пользователю или больше не сирота")
+    os.kill(pid, 15)
 
 
 def swap_used():
@@ -1723,7 +1980,8 @@ def activity_snapshot(procs, jobs):
     procs = procs or []
     live_jobs = sorted(jid for jid, j in jobs.items()
                        if not j["terminal"] and j["idle"] is not None and j["idle"] < 6 * HOUR)
-    orphans = [{"pid": p[0], "age_s": int(p[2]), "cmd": p[3][:160]}
+    orphans = [{"pid": p[0], "age_s": int(p[2]), "cmd": p[3][:160],
+                "identity": process_token(p[0])}
                for p in procs if p[1] == 1 and p[2] > DAY and ORPHAN_RX.search(p[3])]
     return {
         "builds": sum(1 for p in procs if BUILD_RX.search(p[3])),
@@ -1748,16 +2006,23 @@ def _read_json(path, default):
 
 
 def _write_atomic(path, text):
-    """Через временный файл: DiskPulse не должен прочитать половину статуса.
-    При ENOSPC молча пропускаем — чистка важнее статуса."""
+    """Private unique temporary file, then atomic replacement. Report failures."""
+    tmp = None
     try:
+        import tempfile
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
+        fd, tmp = tempfile.mkstemp(prefix=".diskcare-", dir=os.path.dirname(path))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
+            fh.flush()
         os.replace(tmp, path)
+        return True
     except OSError:
-        pass
+        return False
+    finally:
+        if tmp and os.path.lexists(tmp):
+            try: os.unlink(tmp)
+            except OSError: pass
 
 
 def load_state():
@@ -1777,6 +2042,7 @@ class Lock:
 
     def __init__(self):
         self.fh = None
+        self.error = None
 
     def acquire(self):
         import errno
@@ -1785,7 +2051,8 @@ class Lock:
             os.makedirs(STATE_DIR, exist_ok=True)
             self.fh = open(LOCK, "a+")
         except OSError:
-            return True   # нет места даже на файл блокировки — чистить всё равно надо
+            self.error = "Не удалось открыть блокировку — очистка запрещена"
+            return False
         try:
             fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
@@ -1794,7 +2061,10 @@ class Lock:
                 self.fh.close()
                 self.fh = None
                 return False
-            return True
+            self.error = "Не удалось получить блокировку — очистка запрещена"
+            self.fh.close()
+            self.fh = None
+            return False
 
 
 def add_sample(state, now, free):
@@ -1949,12 +2219,13 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None):
         "thresholds_gb": {"critical": EMERGENCY_GB, "low": THRESHOLD_GB, "ok": WATCH_OK_GB},
         "activity": act,
         "advice": tips,
-        "note": note,
+        "note": "Настройки повреждены — очистка запрещена" if config().get("invalid") else note,
         "running": running,
         "last_clean": last,
         "history": state.get("history", [])[-10:],
         "cooldown_s": state.get("cooldown", CLEAN_COOLDOWN),
-        "auto": {"installed": agent, "interval_s": 300, "notify": config().get("notify", True)},
+        "auto": {"installed": agent, "interval_s": 300, "notify": config().get("notify", True),
+                 "deep": config().get("auto_deep", False)},
         "files": {"status": short(STATUS), "report": short(REPORT), "log": short(LOG)},
     }
     _write_atomic(STATUS, json.dumps(status, ensure_ascii=False, indent=1))
@@ -2010,10 +2281,13 @@ def record_clean(state, ctx, results, free_after, trigger, killed):
         "by_sweep": results,
         "killed": killed,
         "useless": useless,
+        "completed_items": getattr(ctx, "completed_items", 0),
+        "skipped": getattr(ctx, "skipped", []),
+        "failed": getattr(ctx, "failed", []),
     }
     state["last_clean"] = rec
     hist = state.get("history", [])
-    hist.append({k: rec[k] for k in ("ts", "trigger", "tier", "free_before", "free_after", "freed_estimate")})
+    hist.append({k: rec[k] for k in ("ts", "trigger", "tier", "free_before", "free_after", "freed_estimate", "freed_df", "completed_items", "skipped", "failed")})
     state["history"] = hist[-30:]
     return rec
 
@@ -2034,23 +2308,35 @@ def refresh_status(state, note=None, running=None, procs=None, jobs=None):
 
 
 def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
-              only=None, skip=None, quiet=True):
+              only=None, skip=None, quiet=True, cache_paths=None, approved_plan=None):
     """Чистка с записью в статус. Блокировку берёт вызывающий."""
+    assert_config()
     refresh_status(state, running={"trigger": trigger,
                                    "since": dt.datetime.now().isoformat(timespec="seconds"),
                                    "since_epoch": int(time.time())})
-    global DRY_RUN
+    global DRY_RUN, APPROVED_IDENTITIES
+    APPROVED_IDENTITIES = None
     ctx = Ctx(mode, deep=deep, emergency=emergency, budget=budget)
     if not quiet:
         print(f"Свободно: {fmt(ctx.free_before)}. deep: {'да' if ctx.deep else 'нет'}."
               f"{' АВАРИЙНЫЙ РЕЖИМ.' if ctx.emergency else ''}")
-    items = collect(ctx, only=only, skip=skip, quiet=quiet)
+    MEASURED_IDENTITIES.clear()
+    items = list(cache_items(ctx, cache_paths)) if cache_paths is not None else collect(ctx, only=only, skip=skip, quiet=quiet)
+    if approved_plan is not None:
+        approved = {(i["sweep"], i["description"]) for i in approved_plan["items"]}
+        fresh = []
+        for item in items:
+            if (item.sweep, item.desc) in approved: fresh.append(item)
+            else: ctx.skipped.append(item.desc + ": отсутствует в подтверждённом плане")
+        items = fresh
+        # Use identities from the displayed plan, not identities of replacement objects.
+        APPROVED_IDENTITIES = {p: tuple(v) for p, v in approved_plan.get("identities", {}).items()}
+        MEASURED_IDENTITIES.update(APPROVED_IDENTITIES)
     DRY_RUN = False
     if not quiet:
         print(f"Удаляю {len(items)} пунктов…")
     results = apply_items(ctx, items, quiet=quiet)
-    killed = [] if (only and "procs" not in only) or (skip and "procs" in skip) \
-        else kill_dead_translocated(ctx.live.procs)
+    killed = []  # cleanup never sends process signals; termination is an explicit action
     if killed and not quiet:
         print(f"  ✓ завершено сирот карантинных копий: {len(killed)}")
     free_after = free_bytes()
@@ -2072,6 +2358,9 @@ def watch():
     add_sample(probe, now, free)
     rate = fill_rate(probe, now)
     level, eta_h = assess(probe, free, rate, now)
+    if CFG.get("invalid"):
+        refresh_status(state, note="Настройки повреждены — очистка запрещена")
+        return
     mode, why = decide(state, level, free, eta_h, now)
     if mode is None:
         refresh_status(state, note=why)
@@ -2085,7 +2374,7 @@ def watch():
           f"найдено {fmt(sum(results.values()))}; уровень {status['level']}", flush=True)
     if mode != "routine" and status["last_clean"]["freed_estimate"] >= 2 * GB \
             and config().get("notify", True):
-        notify("Диск: автоуборка", f"Освобождено {fmt(status['last_clean']['freed_estimate'])}, "
+        notify("Диск: автоуборка", f"Удалено по оценке {fmt(status['last_clean']['freed_estimate'])}, "
                                    f"свободно {fmt(free_after)}")
 
 
@@ -2094,7 +2383,7 @@ def watch():
 def main():
     global DRY_RUN
     ap = argparse.ArgumentParser(description="Аудит и безопасная чистка диска.")
-    ap.add_argument("cmd", choices=["audit", "plan", "clean", "hook", "scheduled", "watch", "status"])
+    ap.add_argument("cmd", choices=["audit", "plan", "clean", "hook", "scheduled", "watch", "status", "configure", "terminate"])
     ap.add_argument("--deep", action="store_true", help="включить deep независимо от свободного места")
     ap.add_argument("--emergency", action="store_true", help="короткие отстойки, deep, крупное первым")
     ap.add_argument("--only", default="", help="только эти уборки через запятую (procs — сироты карантинных копий)")
@@ -2104,6 +2393,12 @@ def main():
     ap.add_argument("--json", action="store_true", help="clean/status: вывести статус JSON")
     ap.add_argument("--trigger", default=None, help="clean: кто позвал (app — кнопка DiskPulse)")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--cache-path", action="append", default=None)
+    ap.add_argument("--auto-deep", choices=["on", "off"])
+    ap.add_argument("--notify", choices=["on", "off"])
+    ap.add_argument("--pid", type=int)
+    ap.add_argument("--identity")
+    ap.add_argument("--plan-id")
     args = ap.parse_args()
     only = {s for s in args.only.split(",") if s}
     skip = {s for s in args.skip.split(",") if s}
@@ -2122,10 +2417,28 @@ def main():
             print(render_report(status), end="")
         return
     if args.cmd == "plan":
-        ctx = Ctx("plan", deep=args.deep, emergency=args.emergency)
+        assert_config()
+        ctx = Ctx("app" if args.trigger == "app" else "plan", deep=args.deep, emergency=args.emergency,
+                  budget=args.budget or 45)
+        items = list(cache_items(ctx, args.cache_path)) if args.cache_path is not None else collect(ctx, only=only, skip=skip, quiet=args.json)
+        if args.json:
+            plan = plan_summary(ctx, items)
+            plan["id"] = uuid.uuid4().hex
+            # Stored only locally; the app echoes the opaque ID on execution.
+            stored = dict(plan, identities=MEASURED_IDENTITIES, config=CFG,
+                          request={"deep": bool(args.deep), "only": sorted(only), "skip": sorted(skip),
+                                   "cache_paths": args.cache_path})
+            lock = Lock()
+            if not lock.acquire():
+                raise Refused(lock.error or "Уже идёт уборка; повторите проверку позже")
+            # One pending preview; another app instance invalidates the previous one.
+            if not _write_atomic(os.path.join(STATE_DIR, "pending-plan.json"), json.dumps(stored, ensure_ascii=False)):
+                raise Refused("Не удалось сохранить план — очистка запрещена")
+            print(json.dumps(plan, ensure_ascii=False))
+            return
         print(f"Свободно: {fmt(ctx.free_before)}. deep: {'да' if ctx.deep else 'нет'}."
               f"{' АВАРИЙНЫЙ РЕЖИМ.' if ctx.emergency else ''}")
-        print_plan(collect(ctx, only=only, skip=skip), ctx)
+        print_plan(items, ctx)
         return
 
     if args.cmd == "hook":
@@ -2144,18 +2457,43 @@ def main():
     quiet = args.quiet or args.json or args.cmd == "hook"
     lock = Lock()
     if not lock.acquire():
+        if args.cmd in ("configure", "terminate"):
+            raise Refused(lock.error or "Уже идёт уборка — повторите позже")
         if args.cmd == "hook":
             return
         if args.json:
-            print(json.dumps({"busy": True, "status": _read_json(STATUS, {})}, ensure_ascii=False))
+            print(json.dumps({"busy": not bool(lock.error), "error": lock.error}, ensure_ascii=False))
         else:
             print("Чистка уже идёт (launchd, DiskPulse или хук сессии) — статус: diskcare.py status")
         return
+    if args.cmd == "configure":
+        assert_config()
+        if args.auto_deep is None and args.notify is None:
+            ap.error("configure needs --auto-deep or --notify")
+        cfg = dict(CFG)
+        if args.auto_deep is not None: cfg["auto_deep"] = args.auto_deep == "on"
+        if args.notify is not None: cfg["notify"] = args.notify == "on"
+        if not _write_atomic(CONFIG, json.dumps(cfg, ensure_ascii=False)):
+            raise Refused("Не удалось сохранить настройки")
+        print(json.dumps(refresh_status(load_state()), ensure_ascii=False))
+        return
+    if args.cmd == "terminate":
+        if args.pid is None or not args.identity:
+            ap.error("terminate needs --pid and --identity")
+        terminate_orphan(args.pid, args.identity)
+        print(json.dumps({"terminated": args.pid}))
+        return
+    if args.trigger == "app" and not args.plan_id:
+        raise Refused("Для очистки из приложения нужен подтверждённый план")
+    approved_plan = None
+    if args.plan_id:
+        expected = {"deep": bool(args.deep), "only": sorted(only), "skip": sorted(skip), "cache_paths": args.cache_path}
+        approved_plan = consume_plan(args.plan_id, expected)
     trigger = args.trigger or ("manual" if args.cmd == "clean" else args.cmd)
     mode = "app" if trigger == "app" else args.cmd
     ctx, results, free_after, status = run_clean(
         load_state(), trigger, mode, deep=args.deep, emergency=args.emergency,
-        budget=budget, only=only, skip=skip, quiet=quiet)
+        budget=budget, only=only, skip=skip, quiet=quiet, cache_paths=args.cache_path, approved_plan=approved_plan)
     freed_est = sum(results.values())
     delta = (free_after - ctx.free_before) if (free_after is not None and ctx.free_before is not None) else None
 

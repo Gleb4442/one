@@ -24,7 +24,7 @@ def load_broken():
     from _engine import ENGINE
     spec = importlib.util.spec_from_file_location("diskcare_broken", ENGINE)
     m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-    return m.CFG == {"notify": True} and m.safety_selftest() == []
+    return m.CFG.get("invalid") is True and raises(m.Refused, m.assert_config)
 
 # 1. самопроверка правил
 check("самопроверка: оба ключа отказывают защищённому", dc.safety_selftest() == [])
@@ -112,5 +112,5 @@ check("по умолчанию: склада SPM нет", dc.SPM_CANONICAL is No
 check("по умолчанию: общие симуляторы не стираются", not dc.ERASE_IDLE_SIMS)
 check("по умолчанию: «iPhone 16» — не агентский", not dc.AGENT_SIM.search("iPhone 16"))
 check("по умолчанию: агентский — только с id задачи", dc.AGENT_SIM.search("ui-job-1234abcd"))
-check("битый config.json не роняет движок", load_broken())
+check("битый config.json запрещает очистку", load_broken())
 sys.exit(check.done())

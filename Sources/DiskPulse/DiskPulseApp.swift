@@ -115,7 +115,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                      path.replacingOccurrences(of: ".png", with: "-settings" + suffix))
                 // Окно подтверждения поверх затемнённой панели.
                 for (name, action) in [("all", DestructiveAction.cleanAll), ("deep", .cleanDeep)] {
-                    save(ConfirmSheet(action: action, activity: care.status?.activity,
+                    let samplePlan = CleanupPlan(id: "snapshot", updated_epoch: Date().timeIntervalSince1970,
+                        deep: name == "deep", safe_bytes: 2 * 1024 * 1024 * 1024, deep_bytes: 0,
+                        items: [CleanupPlan.Item(sweep: "derived_orphans", tier: "safe",
+                            description: "Сборки удалённого проекта Example", bytes: 2 * 1024 * 1024 * 1024,
+                            approximate: true, rebuild: "При возвращении к проекту потребуется пересборка")],
+                        skipped: ["Chrome используется — сначала закройте приложение"], failed: [])
+                    save(ConfirmSheet(action: action, activity: care.status?.activity, plan: samplePlan,
                                       onCancel: {}, onConfirm: {})
                             .padding(40)
                             .background(Color(NSColor.windowBackgroundColor).overlay(Color.black.opacity(0.32)))
@@ -248,6 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let panel = panel, panel.isVisible else { return }
         lastCloseTimestamp = ProcessInfo.processInfo.systemUptime
         panel.orderOut(nil)
+        monitor.dashboardVisible = false
     }
     
     public func toggleDashboard() {
@@ -261,6 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     
     public func showCentered() {
         guard let panel = panel else { return }
+        monitor.dashboardVisible = true
         monitor.care.refresh()
         monitor.refreshQuickStats()
         monitor.refreshFullScan()
@@ -271,6 +279,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     
     public func showNearButton(_ sender: NSStatusBarButton) {
         guard let panel = panel else { return }
+        monitor.dashboardVisible = true
         monitor.care.refresh()
         monitor.refreshQuickStats()
         monitor.refreshFullScan()

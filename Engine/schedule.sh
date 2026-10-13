@@ -66,17 +66,7 @@ PL
       off) val=false ;;
       *)   echo "usage: $0 notify on|off" >&2; exit 2 ;;
     esac
-    mkdir -p "$(dirname "$CONFIG")"
-    "$PY" - "$CONFIG" "$val" <<'PYEOF'
-import json, sys
-path, val = sys.argv[1], sys.argv[2] == "true"
-try:
-    cfg = json.load(open(path))
-except Exception:
-    cfg = {}
-cfg["notify"] = val
-json.dump(cfg, open(path, "w"))
-PYEOF
+    "$PY" "$SCRIPT" configure --notify "${2}" --json >/dev/null
     echo "Уведомления: ${2}"
     ;;
   *)

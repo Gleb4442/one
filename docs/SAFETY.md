@@ -1,10 +1,10 @@
 # How DiskPulse decides what is safe to delete
 
-A cleanup tool is only useful if you never have to wonder what it took. DiskPulse is built around one rule: **when in doubt, keep it.** Every check below fails *closed*: if a check cannot get an answer, the file stays.
+A cleanup tool is only useful if you never have to wonder what it took. DiskPulse is built around one rule: **when in doubt, keep it.** Destructive checks fail *closed*: if a required check cannot get an answer, the object stays. Read-only size estimates can be incomplete and are labelled accordingly.
 
 ## Who deletes
 
-Only the engine (`Engine/diskcare.py`) deletes, and only through one function, `remove()`. The app itself can only empty real cache folders (`~/Library/Caches/<app>`, an app's sandbox cache, `~/.npm`); everything else goes through the engine.
+Only the engine (`Engine/diskcare.py`) deletes. Swift never removes cache contents. File deletion goes through `remove()`; simulator/package-manager maintenance uses native tools with separate validation and checked command results. Generic app caches, Telegram media and Docker volumes are view-only. Only reviewed disposable subdirectories have direct cache actions.
 
 ## The layers
 
@@ -21,7 +21,7 @@ Only the engine (`Engine/diskcare.py`) deletes, and only through one function, `
 ## Two levels
 
 - **safe** — caches that rebuild instantly and that nobody is using. Runs on every automatic pass.
-- **deep** — caches that cost time to rebuild (a full Xcode build, a simulator). Only when free space drops below 20 GB, or when you press «Глубже…».
+- **deep** — caches that cost time to rebuild (a full Xcode build, a simulator). Only when you press «Глубже…» or explicitly enable automatic deep cleanup below 20 GiB. Emergency mode does not enable it by itself.
 - Your data and other programs' data is never deleted. `diskcare.py audit` only *shows* it so you can decide.
 
 ## Check it yourself
@@ -30,3 +30,16 @@ Only the engine (`Engine/diskcare.py`) deletes, and only through one function, `
 python3 Engine/diskcare.py plan --deep    # what would be removed, nothing is deleted
 python3 Engine/tests/test_safety.py       # the safety rules, in a sandbox
 ```
+
+## Additional rules
+
+- All cache buttons use the same engine and lock as background cleanup. Failure to open or acquire the lock forbids deletion.
+- An existing malformed or unreadable configuration forbids cleanup. Missing configuration uses conservative defaults. Changed configuration invalidates the preview.
+- Every application cleanup has a fresh, single-use preview. Confirmation expires after two minutes. The engine recomputes candidates and excludes new groups and changed identities.
+- Freshness traversal that reaches its time/node limit, encounters an unreadable entry or another filesystem returns unknown, not safe.
+- Parent directories are opened component by component with `O_NOFOLLOW`. Deletion checks device/inode/type and never crosses a mount or follows symlinks. A final symlink is unlinked as a link.
+- Cleanup never terminates processes automatically. A separate confirmed action checks the current user and a kernel start-time/command token before SIGTERM. A signal request does not guarantee the process has exited.
+- Failures and skips are included in history. Removal may be partial; a failed group is excluded from the completed estimate. Free-space change is an observation and can include unrelated writers.
+- Never add an unknown cache to the deletion list based only on size or age. Document its contents, recovery cost and owning process; add regression tests before enabling it.
+
+See [IMPROVEMENTS.md](IMPROVEMENTS.md) for decisions, limits and verification.

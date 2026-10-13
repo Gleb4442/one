@@ -1,0 +1,175 @@
+"""Regression tests: only disposable fixtures; never run real sweeps or cleanup."""
+import os
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _engine import load, Checks
+
+dc = load()
+check = Checks()
+old = time.time() - 3600
+
+def raises(kind, action):
+    try:
+        action()
+    except kind:
+        return True
+    return False
+
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-regression-") as root:
+    sub = os.path.join(root, "sub")
+    os.mkdir(sub)
+    fresh = os.path.join(sub, "fresh")
+    with open(fresh, "w") as f: f.write("keep")
+    os.utime(sub, (old, old)); os.utime(root, (old, old))
+    check("full traversal detects fresh descendants", dc.recently_written(root) is True)
+    check("limited traversal is unknown, never safe", dc.recently_written(root, limit=1) is None)
+    with patch.object(dc.os, "scandir", side_effect=PermissionError("denied")):
+        check("permission error is unknown", dc.recently_written(root) is None)
+    with patch.object(dc, "recently_written", return_value=None), patch.object(dc, "guard_live") as live:
+        live.return_value.busy.return_value = False
+        live.return_value.cmd_mentions.return_value = False
+        check("unknown last look refuses deletion", raises(dc.Skipped, lambda: dc.last_look(root)))
+
+    target = os.path.join(root, "target")
+    os.mkdir(target)
+    with open(os.path.join(target, "old"), "w") as f: f.write("cache")
+    for path in (target, os.path.join(target, "old")): os.utime(path, (old, old))
+    dc.ALLOWED += [dc._glob_re(target), dc._glob_re(target + "/**")]
+    dc.DRY_RUN = False
+    original = dc.identity(os.lstat(target))
+    dc.MEASURED_IDENTITIES[target] = original
+    moved = target + "-previous"
+    os.rename(target, moved); os.mkdir(target); os.utime(target, (old, old))
+    with patch.object(dc, "last_look"):
+        check("replaced planned inode is retained", raises(dc.Skipped, lambda: dc.remove(target)))
+    os.rmdir(target); os.rename(moved, target)
+    outsider = os.path.join(root, "outside")
+    os.mkdir(outsider)
+    sentinel = os.path.join(outsider, "sentinel")
+    with open(sentinel, "w") as f: f.write("human data")
+    def substitute(_):
+        os.rename(target, moved)
+        os.symlink(outsider, target)
+    with patch.object(dc, "last_look", side_effect=substitute):
+        check("symlink substitution is refused", raises(dc.Skipped, lambda: dc.remove(target)))
+    check("external sentinel survives", os.path.exists(sentinel))
+    os.unlink(target); os.rename(moved, target)
+    with patch.object(dc, "last_look"):
+        dc.remove(target)
+    check("verified disposable directory is removed", not os.path.lexists(target))
+
+    parent = os.path.join(root, "parent")
+    os.mkdir(parent)
+    victim = os.path.join(parent, "victim")
+    os.mkdir(victim); os.utime(victim, (old, old))
+    dc.ALLOWED.append(dc._glob_re(victim))
+    def substitute_parent(_):
+        os.rename(parent, parent + "-old")
+        os.symlink(outsider, parent)
+    with patch.object(dc, "last_look", side_effect=substitute_parent):
+        check("parent symlink substitution is refused", raises((OSError, dc.Refused), lambda: dc.remove(victim)))
+    check("parent substitution preserves external data", os.path.exists(sentinel))
+
+with patch("builtins.open", side_effect=OSError("disk full")):
+    lock = dc.Lock()
+    check("lock open error fails closed", not lock.acquire() and bool(lock.error))
+lock = dc.Lock(); other = dc.Lock()
+check("first cleaner gets lock", lock.acquire())
+check("second cleaner cannot get lock", not other.acquire())
+if lock.fh: lock.fh.close()
+
+with patch("fcntl.flock", side_effect=OSError(5, "I/O error")):
+    lock = dc.Lock()
+    check("unexpected lock error fails closed", not lock.acquire() and bool(lock.error))
+
+with patch.object(dc, "free_bytes", return_value=dc.GB), patch.object(dc, "Live"), patch.object(dc, "load_jobs", return_value={}):
+    check("low disk does not enable deep", not dc.Ctx("app").deep)
+    check("emergency does not expand authority", not dc.Ctx("watch", emergency=True).deep)
+    check("explicit deep works", dc.Ctx("app", deep=True).deep)
+    with patch.dict(dc.CFG, {"auto_deep": True}):
+        check("opted-in auto deep works below threshold", dc.Ctx("watch").deep)
+
+check("unknown app cache refused", dc.cache_rule(dc.H("Library/Caches/com.example.unknown")) is None)
+check("whole Google directory refused", dc.cache_rule(dc.H("Library/Caches/Google")) is None)
+check("Chrome disposable subdirectory supported", dc.cache_rule(dc.H("Library/Caches/Google/Chrome/Default/Cache")) is not None)
+check("Playwright installations excluded", dc.cache_rule(dc.H("Library/Caches/ms-playwright")) is None)
+
+class Context:
+    skipped = []
+    failed = []
+    def out_of_time(self): return False
+ctx = Context()
+with patch.object(dc, "safety_selftest", return_value=[]), patch.object(dc, "background_priority"), patch.object(dc, "guard_live"):
+    result = dc.apply_items(ctx, [dc.Item("test", "safe", "denied", 1024,
+                                         lambda: (_ for _ in ()).throw(PermissionError("denied")))], quiet=True)
+check("deletion error never counts as freed", result == {} and ctx.completed_items == 0 and len(ctx.failed) == 1)
+with patch.object(dc, "run", return_value=None):
+    check("native command failures surface", raises(RuntimeError, lambda: dc.checked_run(["false"])))
+with patch.object(dc, "process_token", return_value="replacement"), patch.object(dc.os, "kill") as kill:
+    check("recycled PID refuses signal", raises(dc.Refused, lambda: dc.terminate_orphan(555, "original")))
+    check("no signal sent to replacement", not kill.called)
+with patch.object(dc, "process_token", return_value="original"), patch.object(dc.os, "kill") as kill:
+    dc.terminate_orphan(555, "original")
+    check("matching identity gets SIGTERM", kill.call_args.args == (555, 15))
+
+broken = load({"protect": "not-a-list"})
+check("malformed protection blocks cleanup", raises(broken.Refused, broken.assert_config))
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR) as root:
+    cache = os.path.join(root, "cache")
+    os.mkdir(cache)
+    owned = os.path.join(cache, "old")
+    with open(owned, "w") as f: f.write("keep")
+    os.utime(owned, (old, old)); os.utime(cache, (old, old))
+    dc.ALLOWED.append(dc._glob_re(cache))
+    dc.APPROVED_IDENTITIES = {}
+    with patch.object(dc, "last_look"):
+        check("unapproved object retained", raises(dc.Skipped, lambda: dc.remove(cache)))
+    dc.APPROVED_IDENTITIES = None
+    dc.NSIRD_DIR = root
+    empty = os.path.join(root, "NSIRD_old")
+    os.mkdir(empty); os.utime(empty, (old, old))
+    nonempty = os.path.join(root, "NSIRD_nonempty")
+    os.mkdir(nonempty)
+    with open(os.path.join(nonempty, "human-file"), "w") as f: f.write("keep")
+    os.utime(nonempty, (old, old))
+    check("NSIRD plan counts only empty directories", dc._nsird_scan(time.time()-900)[0] == 1)
+    with patch.object(dc, "remove") as remover:
+        dc._nsird_scan(time.time()-900, delete=True)
+        check("NSIRD uses shared remover", remover.call_args.args == (empty,) and remover.call_args.kwargs == {"empty_only": True})
+    check("NSIRD preserves nonempty data", os.path.isfile(os.path.join(nonempty, "human-file")))
+check("missing file is unknown", dc.recently_written("/no-such-diskpulse-regression-path") is None)
+
+request = {"deep": False, "only": [], "skip": [], "cache_paths": None}
+plan_file = os.path.join(dc.STATE_DIR, "pending-plan.json")
+import json
+plan = {"id": "approved", "updated_epoch": time.time(), "config": dc.CFG, "request": request, "items": []}
+def write_plan(value):
+    check("preview stored atomically", dc._write_atomic(plan_file, json.dumps(value)))
+write_plan(plan)
+check("changed request refuses preview", raises(dc.Refused, lambda: dc.consume_plan("approved", dict(request, deep=True))))
+check("wrong token refuses preview", raises(dc.Refused, lambda: dc.consume_plan("wrong", request)))
+write_plan(dict(plan, updated_epoch=time.time() - 121))
+check("expired preview refuses cleanup", raises(dc.Refused, lambda: dc.consume_plan("approved", request)))
+write_plan(dict(plan, config={"protect": ["~/Documents"]}))
+check("changed config refuses preview", raises(dc.Refused, lambda: dc.consume_plan("approved", request)))
+write_plan(plan)
+check("valid preview consumed", dc.consume_plan("approved", request)["id"] == "approved")
+check("preview cannot be reused", raises(dc.Refused, lambda: dc.consume_plan("approved", request)))
+with patch.object(dc, "Live") as live, patch.object(dc, "load_jobs", return_value={}):
+    live.return_value.ps_ok = True
+    live.return_value.lsof_ok = False
+    ctx = dc.Ctx("app")
+    check("partial open-file snapshot produces no recommendations", dc.collect(ctx) == [] and len(ctx.failed) == 1)
+# Native process identity must be obtainable for a harmless child orphan.
+import subprocess
+launcher = subprocess.run([sys.executable, "-c", "import subprocess; print(subprocess.Popen(['sleep','20'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid)"], capture_output=True, text=True, check=True)
+pid = int(launcher.stdout.strip())
+try:
+    token = dc.process_token(pid)
+    check("kernel process identity includes owned orphan", isinstance(token, str) and len(token) == 64)
+finally:
+    os.kill(pid, 15)  # only the disposable child created by this test
+sys.exit(check.done())

@@ -1,6 +1,13 @@
 import Foundation
 import AppKit
 
+public struct FolderMeasurement: Sendable {
+    public let logicalBytes: Int64
+    public let allocatedBytes: Int64
+    public let complete: Bool
+    public let measuredAt: Date
+}
+
 public struct DiskVolumeInfo: Sendable {
     public let totalBytes: Int64
     public let freeBytes: Int64
@@ -52,16 +59,17 @@ public struct SwapMemoryInfo: Sendable {
 }
 
 public struct WebTabItem: Identifiable, Sendable {
-    public var id: String { "\(browserBundleId)-\(url)-\(title)" }
+    public let id = UUID().uuidString
     public let title: String
     public let url: String
     public let domain: String
     public let browserName: String
     public let browserBundleId: String
-    public let memoryBytes: UInt64
+    public let memoryBytes: UInt64?
     
     public var memoryFormatted: String {
-        ByteCountFormatter.string(fromByteCount: Int64(memoryBytes), countStyle: .memory)
+        guard let memoryBytes else { return "RAM —" }
+        return ByteCountFormatter.string(fromByteCount: Int64(memoryBytes), countStyle: .memory)
     }
 }
 
@@ -88,18 +96,18 @@ public struct AppResourceItem: Identifiable, Sendable {
     public let topTabs: [ProcessTabItem]
     public let cacheBytes: Int64
     public let cachePaths: [String]
+    public var cacheMeasurementComplete: Bool = true
+    public var logicalCacheBytes: Int64? = nil
     
     public var memoryFormatted: String {
         ByteCountFormatter.string(fromByteCount: Int64(memoryBytes), countStyle: .memory)
     }
     
     public var cacheFormatted: String {
-        ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file)
+        (cacheMeasurementComplete ? "≈" : "≥") + ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file)
     }
     
-    public var totalImpactBytes: Int64 {
-        cacheBytes + Int64(memoryBytes)
-    }
+
 }
 
 public struct DeveloperCacheItem: Identifiable, Sendable {
@@ -109,9 +117,11 @@ public struct DeveloperCacheItem: Identifiable, Sendable {
     public let description: String
     public let sizeBytes: Int64
     public let iconName: String
+    public var measurementComplete: Bool = true
+    public var logicalBytes: Int64? = nil
     
     public var sizeFormatted: String {
-        ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
+        (measurementComplete ? "≈" : "≥") + ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
     }
     
     /// Склады SPM: снос = перекачка гигабайт пакетов и бинарных артефактов, а

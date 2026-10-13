@@ -24,6 +24,7 @@ public struct DiskCareStatus: Decodable, Sendable {
         public let pid: Int
         public let age_s: Int
         public let cmd: String
+        public var identity: String? = nil
     }
     public struct Running: Decodable, Sendable {
         public let trigger: String?
@@ -38,10 +39,15 @@ public struct DiskCareStatus: Decodable, Sendable {
         public let freed_estimate: Int64?
         public let by_sweep: [String: Int64]?
         public let killed: [Orphan]?
+        public var freed_df: Int64? = nil
+        public var completed_items: Int? = nil
+        public var skipped: [String]? = nil
+        public var failed: [String]? = nil
     }
     public struct Auto: Decodable, Sendable {
         public let installed: Bool
         public let notify: Bool
+        public var deep: Bool? = nil
     }
 
     public let level: String
@@ -59,7 +65,28 @@ public struct DiskCareStatus: Decodable, Sendable {
     public let updated_epoch: Double
 }
 
-private struct BusyReply: Decodable { let busy: Bool }
+private struct BusyReply: Decodable { let busy: Bool; let error: String? }
+
+public struct CleanupPlan: Decodable, Sendable {
+    public struct Item: Decodable, Sendable, Identifiable {
+        public var id: String { sweep + description }
+        public let sweep: String
+        public let tier: String
+        public let description: String
+        public let bytes: Int64
+        public let approximate: Bool
+        public let rebuild: String
+    }
+    public let id: String
+    public let updated_epoch: Double
+    public let deep: Bool
+    public let safe_bytes: Int64
+    public let deep_bytes: Int64
+    public let items: [Item]
+    public let skipped: [String]
+    public let failed: [String]
+    public var isFresh: Bool { (0...120).contains(Date().timeIntervalSince1970 - updated_epoch) }
+}
 
 /// Где лежит движок и его файлы, и какие пути он держит под защитой.
 public enum EngineConfig {
@@ -69,7 +96,8 @@ public enum EngineConfig {
         return Bundle.main.resourceURL?.appendingPathComponent("engine").path ?? ""
     }()
 
-    public static let stateDir = NSHomeDirectory() + "/Library/Application Support/diskcare"
+    public static let stateDir = ProcessInfo.processInfo.environment["DISKCARE_STATE_DIR"] ??
+        NSHomeDirectory() + "/Library/Application Support/diskcare"
 
     /// Всегда защищённые склады + личные пути из config.json (protect, spm_store).
     public static func protectedPaths() -> [String] {
@@ -98,6 +126,10 @@ public final class DiskCareBridge: ObservableObject {
     @Published public private(set) var isCleaning = false
     @Published public private(set) var lastMessage: String?
     @Published public private(set) var engineMissing = false
+    @Published public private(set) var plan: CleanupPlan?
+    @Published public private(set) var isPlanning = false
+    @Published public private(set) var planError: String?
+    private var planGeneration = UUID()
 
     private var scriptsDir: String { EngineConfig.engineDir }
     private var script: String { "\(scriptsDir)/diskcare.py" }
@@ -155,37 +187,109 @@ public final class DiskCareBridge: ObservableObject {
         guard !engineMissing, !isCleaning else { return }
         let script = self.script
         Task.detached(priority: .utility) {
-            let out = Self.runPython([script, "status", "--json"])
+            let out = try? Self.runPython([script, "status", "--json"])
             await MainActor.run { self.apply(out) }
         }
     }
 
     /// deep = true — ещё и сборки неактивных воркtree и симуляторы мёртвых задач.
-    public func clean(deep: Bool = false, only: [String] = []) {
+    public func clean(deep: Bool = false, only: [String] = [], cachePaths: [String] = []) {
         guard !engineMissing, !isCleaning else { return }
+        guard let plan, plan.isFresh else { lastMessage = "Обновите план перед очисткой"; return }
         isCleaning = true
         lastMessage = nil
         var args = [script, "clean", "--trigger", "app", "--json"]
         if deep { args.append("--deep") }
         if !only.isEmpty { args += ["--only", only.joined(separator: ",")] }
-        let before = status?.last_clean?.ts
+        for path in cachePaths { args += ["--cache-path", path] }
+        args += ["--plan-id", plan.id]
         Task.detached(priority: .userInitiated) {
-            let out = Self.runPython(args)
+            let out: Data
+            do { out = try Self.runPython(args) }
+            catch {
+                await MainActor.run { self.isCleaning = false; self.lastMessage = error.localizedDescription }
+                return
+            }
             await MainActor.run {
                 self.isCleaning = false
-                if let d = out, let busy = try? JSONDecoder().decode(BusyReply.self, from: d), busy.busy {
-                    self.lastMessage = "Уже идёт автоуборка — дождись её"
+                if let busy = try? JSONDecoder().decode(BusyReply.self, from: out) {
+                    self.lastMessage = busy.error ?? "Уже идёт автоуборка — дождись её"
                     self.loadFromDisk()
                     return
                 }
-                self.apply(out)
-                guard let c = self.status?.last_clean, c.ts != before else {
+                guard let reply = try? JSONDecoder().decode(DiskCareStatus.self, from: out), let c = reply.last_clean else {
                     self.lastMessage = "Не удалось запустить уборку"
                     return
                 }
+                self.status = reply
                 self.lastMessage = Self.summary(c)
+                self.resetPlan()
+                DiskScanner.shared.invalidateFolderMeasurements()
             }
         }
+    }
+
+    public func preparePlan(deep: Bool = false, only: [String] = [], cachePaths: [String] = []) {
+        let generation = UUID()
+        planGeneration = generation
+        plan = nil; planError = nil; isPlanning = true
+        var args = [script, "plan", "--trigger", "app", "--json", "--budget", "40"]
+        if deep { args.append("--deep") }
+        if !only.isEmpty { args += ["--only", only.joined(separator: ",")] }
+        for path in cachePaths { args += ["--cache-path", path] }
+        Task.detached(priority: .utility) {
+            do {
+                let data = try Self.runPython(args, timeout: 75)
+                let plan = try JSONDecoder().decode(CleanupPlan.self, from: data)
+                await MainActor.run {
+                    guard self.planGeneration == generation else { return }
+                    self.plan = plan; self.isPlanning = false
+                }
+            } catch {
+                await MainActor.run {
+                    guard self.planGeneration == generation else { return }
+                    self.planError = error.localizedDescription; self.isPlanning = false
+                }
+            }
+        }
+    }
+
+    public func resetPlan() {
+        planGeneration = UUID(); plan = nil; planError = nil; isPlanning = false
+    }
+
+    public func setAutoDeep(_ on: Bool) {
+        let args = [script, "configure", "--auto-deep", on ? "on" : "off", "--json"]
+        Task.detached(priority: .utility) {
+            do {
+                let data = try Self.runPython(args)
+                await MainActor.run { self.apply(data) }
+            } catch { await MainActor.run { self.lastMessage = error.localizedDescription } }
+        }
+    }
+
+    public func terminate(_ orphan: DiskCareStatus.Orphan) {
+        guard let identity = orphan.identity else { lastMessage = "Обновите список процессов"; refresh(); return }
+        let args = [script, "terminate", "--pid", String(orphan.pid), "--identity", identity, "--json"]
+        Task.detached(priority: .utility) {
+            do {
+                _ = try Self.runPython(args)
+                await MainActor.run { self.lastMessage = "Сигнал завершения отправлен; процесс может ещё работать"; self.refresh() }
+            } catch { await MainActor.run { self.lastMessage = error.localizedDescription } }
+        }
+    }
+
+    public func openPlan() {
+        guard let plan else { return }
+        var lines = ["План DiskPulse · оценка объёма, не гарантия освобождения",
+                     "Срок подтверждения: 2 минуты", ""]
+        lines += plan.items.map { "≈" + Self.bytes($0.bytes) + " · " + $0.description + "\n  " + $0.rebuild }
+        lines += ["", "Пропущено / ошибки:"] + plan.skipped + plan.failed
+        let url = URL(fileURLWithPath: EngineConfig.stateDir).appendingPathComponent("plan-preview.txt")
+        do {
+            try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+            NSWorkspace.shared.open(url)
+        } catch { lastMessage = "Не удалось открыть список: " + error.localizedDescription }
     }
 
     public func setAuto(_ on: Bool) {
@@ -203,18 +307,22 @@ public final class DiskCareBridge: ObservableObject {
         lastMessage = "Отчёт скопирован — можно вставить агенту"
     }
 
-    public static func summary(_ c: DiskCareStatus.Clean) -> String {
-        let top = (c.by_sweep ?? [:]).sorted { $0.value > $1.value }.prefix(3)
-            .map { "\(sweepLabels[$0.key] ?? $0.key) \(bytes($0.value))" }
-        let freed = c.freed_estimate ?? 0
-        if top.isEmpty && (c.killed ?? []).isEmpty { return "Мусора не нашлось — место занято живой работой" }
-        var s = "Освобождено \(bytes(freed))"
-        if !top.isEmpty { s += ": " + top.joined(separator: ", ") }
-        if let k = c.killed, !k.isEmpty { s += "; завершено мёртвых процессов: \(k.count)" }
-        return s
+    nonisolated public static func summary(_ c: DiskCareStatus.Clean) -> String {
+        var parts: [String] = []
+        if let failures = c.failed, !failures.isEmpty { parts.append("Ошибок: \(failures.count)") }
+        if let skips = c.skipped, !skips.isEmpty { parts.append("Пропущено: \(skips.count)") }
+        if (c.completed_items ?? (c.by_sweep?.count ?? 0)) == 0 {
+            parts.append((c.failed?.isEmpty == false) ? "Нет завершённых пунктов; часть файлов могла быть удалена" : "Подходящих объектов не удалено")
+        } else {
+            parts.append("Удалено по оценке ≈" + bytes(c.freed_estimate ?? 0))
+        }
+        if let delta = c.freed_df {
+            parts.append("Изменение свободного места: " + (delta >= 0 ? "+" : "−") + bytes(abs(delta)))
+        }
+        return parts.joined(separator: "; ")
     }
 
-    public static func bytes(_ b: Int64) -> String {
+    nonisolated public static func bytes(_ b: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: b, countStyle: .file)
     }
 
@@ -232,30 +340,42 @@ public final class DiskCareBridge: ObservableObject {
         let path = "\(scriptsDir)/schedule.sh"
         let script = self.script
         Task.detached(priority: .utility) {
-            _ = Self.run("/bin/bash", [path] + args)
-            let out = Self.runPython([script, "status", "--json"])
-            await MainActor.run { self.apply(out) }
+            do {
+                _ = try Self.run("/bin/bash", [path] + args)
+                let out = try Self.runPython([script, "status", "--json"])
+                await MainActor.run { self.apply(out) }
+            } catch { await MainActor.run { self.lastMessage = error.localizedDescription } }
         }
     }
 
-    nonisolated private static func runPython(_ args: [String]) -> Data? {
-        run("/usr/bin/python3", args)
+    nonisolated private static func runPython(_ args: [String], timeout: TimeInterval = 950) throws -> Data {
+        try run("/usr/bin/python3", args, timeout: timeout)
     }
 
-    nonisolated private static func run(_ exe: String, _ args: [String]) -> Data? {
+    nonisolated private static func run(_ exe: String, _ args: [String], timeout: TimeInterval = 950) throws -> Data {
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: exe)
-        p.arguments = args
+        p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
         var env = ProcessInfo.processInfo.environment
-        // Приложение из Finder получает урезанный PATH; движку нужны brew/xcrun/lsof.
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         p.environment = env
         let pipe = Pipe()
         p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return nil }
+        // stderr can fill its pipe; a local temporary file avoids deadlocks.
+        let errorURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        FileManager.default.createFile(atPath: errorURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        let errorFile = try FileHandle(forWritingTo: errorURL)
+        defer { try? errorFile.close(); try? FileManager.default.removeItem(at: errorURL) }
+        p.standardError = errorFile
+        try p.run()
+        let timeoutWork = DispatchWorkItem { if p.isRunning { p.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
+        p.waitUntilExit(); timeoutWork.cancel()
+        guard p.terminationStatus == 0 else {
+            let detail = (try? String(contentsOf: errorURL, encoding: .utf8)) ?? ""
+            throw NSError(domain: "DiskPulse", code: Int(p.terminationStatus),
+                          userInfo: [NSLocalizedDescriptionKey: detail.isEmpty ? "Команда не завершилась успешно" : String(detail.suffix(500))])
+        }
         return data
     }
 }

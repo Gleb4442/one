@@ -5,7 +5,6 @@ import AppKit
 struct SettingsView: View {
     @ObservedObject var care: DiskCareBridge
     @AppStorage("showInDock") private var showInDock = false
-    @AppStorage("confirmActions") private var confirmActions = true
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -27,14 +26,16 @@ struct SettingsView: View {
                 row("Убирать в фоне", "Раз в 5 минут, даже когда DiskPulse закрыт",
                     Binding(get: { care.status?.auto.installed ?? false },
                             set: { care.setAuto($0) }))
+                row("Глубокая автоочистка", "Только при запасе <20 ГБ; потребует пересборки",
+                    Binding(get: { care.status?.auto.deep ?? false }, set: { care.setAutoDeep($0) }))
                 row("Уведомления", "Когда места мало или уборка не успевает",
                     Binding(get: { care.status?.auto.notify ?? true },
                             set: { care.setNotify($0) }))
             }
 
             group("Панель") {
-                row("Подтверждать действия", "Окно перед уборкой и закрытием вкладок",
-                    $confirmActions)
+                Text("Очистка, закрытие вкладок и завершение процессов всегда требуют подтверждения.")
+                    .font(.system(size: 10)).foregroundColor(.secondary)
                 row("Иконка в Dock", "Иначе только в строке меню",
                     Binding(get: { showInDock },
                             set: {
@@ -76,6 +77,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(.system(size: 12, weight: .medium))
                 Text(hint).font(.system(size: 10)).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .toggleStyle(PulseSwitchStyle())

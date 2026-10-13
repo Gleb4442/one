@@ -9,6 +9,13 @@ enum DestructiveAction: Identifiable {
     case cleanDeep
     case killOrphan(DiskCareStatus.Orphan)
     
+    var requiresPlan: Bool {
+        switch self { case .cleanApp, .cleanDev, .cleanAll, .cleanDeep: return true; default: return false }
+    }
+    var requiresConfirmation: Bool {
+        switch self { case .killOrphan, .cleanDeep, .closeTab: return true; default: return false }
+    }
+
     var id: String {
         switch self {
         case .closeTab(let tab): return "tab-\(tab.id)"
@@ -40,16 +47,16 @@ enum DestructiveAction: Identifiable {
     var message: String {
         switch self {
         case .closeTab(let tab):
-            return "Вкладка «\(tab.title)» будет закрыта в \(tab.browserName).\n\nОсвободит ~\(tab.memoryFormatted) оперативной памяти. Несохраненные данные на странице могут быть потеряны."
-        case .cleanApp(let app):
-            return "Будет безопасно удалено \(app.cacheFormatted) временных файлов. Приложение продолжит работать и при необходимости создаст свежий кэш."
+            return "Вкладка «\(tab.title)» будет закрыта в \(tab.browserName).\n\nОбъём освобождаемой памяти заранее неизвестен. Несохраненные данные на странице могут быть потеряны."
+        case .cleanApp:
+            return "Удаляются только поддерживаемые кэши после проверки. Если приложение работает, очистка будет пропущена. Данные Telegram очищайте в его настройках."
         case .cleanDev(let dev):
             if dev.cleanedByEngine {
-                return "Уйдут только сборки удалённых и давно неактивных воркtree, старый PIFCache и ModuleCache. Сборки, которые идут или нужны живым сессиям, останутся."
+                return "Уйдут только сборки удалённых воркtree, старый PIFCache и ModuleCache. Сборки, которые идут или нужны живым сессиям, останутся."
             }
-            return "Будет удалено \(dev.sizeFormatted) временных файлов. Исходный код останется в полной безопасности."
+            return "Кандидаты будут проверены движком. Неподдерживаемые, занятые и защищённые объекты останутся."
         case .cleanAll:
-            return "Только мусор по белому списку: tmp завершённых задач Claude, сборки удалённых воркtree, старые кэши Xcode, npm, Docker, мёртвые процессы карантинных копий.\n\nЖивые сборки, сессии и память агентов, склады SPM и личные файлы не трогаются."
+            return "Только мусор по белому списку: tmp завершённых задач Claude, сборки удалённых воркtree, старые кэши Xcode, npm, Docker.\n\nЖивые сборки, сессии и память агентов, склады SPM и личные файлы не трогаются."
         case .cleanDeep:
             return "Плюс сборки воркtree без активности сутки, симуляторы завершённых задач, .build и node_modules неактивных воркtree. Следующая сборка там будет полной — дольше обычного."
         case .killOrphan(let o):
@@ -89,10 +96,9 @@ enum DestructiveAction: Identifiable {
         case .cleanDeep:
             return ["Всё из безопасной уборки",
                     "Сборки и .build/node_modules воркtree без активности сутки",
-                    "Выключенные симуляторы завершённых задач",
-                    "Дубли пакетов SPM → ссылка на общий склад"]
+                    "Выключенные симуляторы завершённых задач"]
         case .cleanDev(let dev) where dev.cleanedByEngine:
-            return ["Сборки удалённых и неактивных воркtree",
+            return ["Сборки удалённых воркtree",
                     "PIFCache старше суток, ModuleCache старше 2 дней"]
         default:
             return []
@@ -137,7 +143,6 @@ public struct ContentView: View {
     var onClose: () -> Void = {}
     
     @AppStorage("showInDock") private var showInDock: Bool = false
-    @AppStorage("confirmActions") private var confirmActions: Bool = true
     
     @State private var selectedTab: Int = 0 // 0: Вкладки, 1: Приложения, 2: Кэши сборок
     @State private var pendingAction: DestructiveAction? = nil
@@ -189,7 +194,7 @@ public struct ContentView: View {
                 // Статус тост (если есть)
                 if let msg = monitor.statusMessage ?? care.lastMessage {
                     HStack(spacing: 7) {
-                        Image(systemName: "checkmark.circle.fill")
+                        Image(systemName: "info.circle.fill")
                             .foregroundColor(.dpInk)
                         Text(msg)
                             .font(.system(size: 11, weight: .medium))
@@ -225,6 +230,10 @@ public struct ContentView: View {
                 ConfirmSheet(
                     action: action,
                     activity: care.status?.activity,
+                    plan: care.plan,
+                    isPlanning: care.isPlanning,
+                    planError: care.planError,
+                    onShowPlan: { care.openPlan() },
                     onCancel: {
                         withAnimation(.easeInOut(duration: 0.15)) {
                             pendingAction = nil
@@ -266,21 +275,30 @@ public struct ContentView: View {
         case .cleanDeep:
             monitor.cleanAllSafe(deep: true)
         case .killOrphan(let o):
-            monitor.terminateProcess(pid: Int32(o.pid), name: "pid \(o.pid)")
+            care.terminate(o)
             care.refresh()
         }
     }
     
     private func triggerAction(_ action: DestructiveAction) {
-        if confirmActions {
-            withAnimation(.easeInOut(duration: 0.15)) {
-                pendingAction = action
-            }
-        } else {
-            executeAction(action)
+        care.resetPlan()
+        switch action {
+        case .cleanAll: care.preparePlan()
+        case .cleanDeep: care.preparePlan(deep: true)
+        case .cleanApp(let app):
+            let paths = monitor.supportedCachePaths(app.cachePaths)
+            guard !paths.isEmpty else { monitor.revealInFinder(path: app.cachePaths.first ?? NSHomeDirectory()); return }
+            care.preparePlan(cachePaths: paths)
+        case .cleanDev(let dev):
+            if dev.cleanedByEngine { care.preparePlan(only: ["derived_orphans", "pif", "module_cache"]) }
+            else if dev.path == NSHomeDirectory() + "/.npm" { care.preparePlan(only: ["tool_caches"]) }
+            else { care.preparePlan(cachePaths: [dev.path]) }
+        default: break
         }
+        // Cleanup and process termination always require explicit confirmation.
+        withAnimation(.easeInOut(duration: 0.15)) { pendingAction = action }
     }
-    
+
     // MARK: - 1. Верхний бар окна
     private var topWindowBar: some View {
         HStack(alignment: .center, spacing: 9) {
@@ -354,7 +372,7 @@ public struct ContentView: View {
                     HStack(spacing: 3) {
                         Image(systemName: "sparkles")
                             .font(.system(size: 9))
-                        Text("+\(monitor.diskInfo.purgeableFormatted) очищаемо")
+                        Text("+\(monitor.diskInfo.purgeableFormatted) оценка macOS")
                             .font(.system(size: 10, weight: .semibold, design: .rounded))
                     }
                     .foregroundColor(.primary.opacity(0.8))
@@ -464,7 +482,8 @@ public struct ContentView: View {
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
                             .background(Color.dpRaised)
-                            .foregroundColor(tab.memoryBytes > 180_000_000 ? .dpSignal : .primary.opacity(0.85))
+                            .foregroundColor(.secondary)
+                            .help("Память конкретной вкладки не измерена; память браузера показана в Приложениях")
                             .clipShape(Capsule())
                         
                         Button {
@@ -522,6 +541,7 @@ public struct ContentView: View {
                                         Image(systemName: "memorychip")
                                             .font(.system(size: 9))
                                         Text(app.memoryFormatted)
+                                        .help("Сумма RSS процессов приложения; общие страницы могут учитываться повторно")
                                             .font(.system(size: 10, weight: .semibold))
                                     }
                                     .foregroundColor(app.memoryBytes > 2_000_000_000 ? .dpSignal : .secondary)
@@ -556,7 +576,7 @@ public struct ContentView: View {
                                 .buttonStyle(PulseIconButtonStyle(size: 22))
                                 .help("Показать в Finder")
                                 
-                                if app.cacheBytes > 5_000_000 {
+                                if app.cacheBytes > 5_000_000 && !monitor.supportedCachePaths(app.cachePaths).isEmpty {
                                     Button {
                                         triggerAction(.cleanApp(app))
                                     } label: {
@@ -603,6 +623,7 @@ public struct ContentView: View {
                         Spacer()
                         
                         Text(item.sizeFormatted)
+                            .help("Размер содержимого: " + DiskCareBridge.bytes(item.logicalBytes ?? 0) + "; оценка освобождения уточняется в плане")
                             .font(.system(size: 12, weight: .bold, design: .rounded))
                             .foregroundColor(.primary)
                         
@@ -620,7 +641,7 @@ public struct ContentView: View {
                                     .font(.system(size: 11))
                                     .foregroundColor(.secondary)
                                     .help("Защищён: общий склад пакетов живых сборок, снос = перекачка гигабайт")
-                            } else {
+                            } else if item.cleanedByEngine || DiskScanner.isCleanableCache(item.path) || item.path == NSHomeDirectory() + "/.npm" {
                                 Button {
                                     triggerAction(.cleanDev(item))
                                 } label: {
@@ -704,14 +725,6 @@ public struct ContentView: View {
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundColor(.primary.opacity(0.8))
             }
-            
-            Toggle(isOn: $confirmActions) {
-                Text("Подтверждать")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.secondary)
-            }
-            .toggleStyle(PulseSwitchStyle(compact: true))
-            .help("Запрашивать подтверждение перед закрытием вкладки или очисткой")
             
             Toggle(isOn: $showInDock) {
                 Text("В Dock")

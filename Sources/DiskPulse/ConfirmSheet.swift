@@ -5,6 +5,10 @@ import AppKit
 struct ConfirmSheet: View {
     let action: DestructiveAction
     let activity: DiskCareStatus.Activity?
+    var plan: CleanupPlan? = nil
+    var isPlanning = false
+    var planError: String? = nil
+    var onShowPlan: () -> Void = {}
     var onCancel: () -> Void
     var onConfirm: () -> Void
 
@@ -14,7 +18,30 @@ struct ConfirmSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             header
 
-            if action.removes.isEmpty {
+            if action.requiresPlan {
+                if isPlanning { ProgressView("Проверяем кандидатов…") }
+                if let planError { Text(planError).font(.system(size: 11)).foregroundColor(.red) }
+                if let plan {
+                    Text("Оценка ≈" + DiskCareBridge.bytes(plan.safe_bytes + plan.deep_bytes))
+                        .font(.system(size: 13, weight: .semibold))
+                    VStack(alignment: .leading, spacing: 8) {
+                            ForEach(Array(plan.items.prefix(3))) { item in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.description + " · ≈" + DiskCareBridge.bytes(item.bytes))
+                                    Text(item.rebuild).foregroundColor(.secondary)
+                                }
+                            }
+                            ForEach(Array((plan.skipped + plan.failed).prefix(2).enumerated()), id: \.offset) { _, reason in
+                                Text(reason).foregroundColor(.secondary)
+                            }
+                    }.font(.system(size: 10.5))
+                    Button("Показать весь список (\(plan.items.count) пунктов)", action: onShowPlan)
+                        .font(.system(size: 10.5)).buttonStyle(.plain).foregroundColor(.secondary)
+                    Text("Перед выполнением план проверяется снова. Занятые и изменившиеся объекты будут пропущены. Оценка не гарантирует столько же свободного места.")
+                        .font(.system(size: 10)).foregroundColor(.secondary)
+                    if !plan.isFresh { Text("План устарел. Закройте окно и повторите проверку.").font(.system(size: 10)).foregroundColor(.red) }
+                }
+            } else if action.removes.isEmpty {
                 Text(action.message)
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
@@ -54,6 +81,7 @@ struct ConfirmSheet: View {
                 Button(action.confirmButtonText, action: onConfirm)
                     .buttonStyle(PulseButtonStyle(prominent: true))
                     .keyboardShortcut(.defaultAction)
+                    .disabled(action.requiresPlan && (isPlanning || plan?.isFresh != true || plan?.items.isEmpty != false || planError != nil))
             }
             .padding(.top, 2)
         }

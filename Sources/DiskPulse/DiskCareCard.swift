@@ -173,7 +173,7 @@ struct DiskCareCard: View {
                     Spacer()
                     Text("\(Self.gb(c.free_before)) → \(Self.gb(c.free_after))")
                         .font(.system(size: 9.5, design: .rounded))
-                    Text("+" + DiskCareBridge.bytes(c.freed_estimate ?? 0))
+                    Text("≈" + DiskCareBridge.bytes(c.freed_estimate ?? 0))
                         .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                         .foregroundColor(.primary)
                         .frame(width: 58, alignment: .trailing)
@@ -185,6 +185,11 @@ struct DiskCareCard: View {
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            Toggle(isOn: Binding(
+                get: { care.status?.auto.deep ?? false }, set: { care.setAutoDeep($0) }
+            )) {
+                Text("Разрешать глубокую автоочистку при запасе <20 ГБ (потребует пересборки)").font(.system(size: 9.5))
+            }.toggleStyle(PulseSwitchStyle(compact: true)).disabled(care.isBusy)
             Toggle(isOn: Binding(
                 get: { care.status?.auto.notify ?? true },
                 set: { care.setNotify($0) }
@@ -235,7 +240,7 @@ struct DiskCareCard: View {
         var parts: [String] = []
         parts.append(s.auto.installed ? "каждые 5 мин" : "выключена — включи тумблером")
         if let c = s.last_clean {
-            parts.append("последняя \(Self.time(c.ts)) +\(DiskCareBridge.bytes(c.freed_estimate ?? 0))")
+            parts.append("последняя \(Self.time(c.ts)) удалено ≈\(DiskCareBridge.bytes(c.freed_estimate ?? 0))")
         }
         if let r = s.rate_bytes_per_hour, abs(r) > 200_000_000 {
             parts.append(r < 0 ? "тает \(DiskCareBridge.bytes(-r))/ч" : "растёт \(DiskCareBridge.bytes(r))/ч")

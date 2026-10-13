@@ -11,7 +11,7 @@ DiskPulse has three layers. The split exists so that the look of the app can cha
 ┌──────────────────────────────── Core (behavior) ──────────────────────────────────┐
 │ DiskPulseApp.swift  menu-bar item, panel, hotkey                                  │
 │ DiskMonitor.swift   state for the UI + actions (clean cache, end process, …)       │
-│ DiskScanner.swift   disk/app/tab scanning; isCleanableCache() guard               │
+│ DiskScanner.swift   disk/app/tab scanning; reviewed-cache discovery               │
 │ Models.swift        data types                                                    │
 │ DiskCare.swift      bridge to the engine + EngineConfig (paths, protected list)   │
 └──────────────────────────────────────┬────────────────────────────────────────────┘
@@ -38,7 +38,7 @@ You can restyle, rearrange and reword anything in the frontend files. Keep these
 | App → engine | Meaning |
 |---|---|
 | `diskcare.py status --json` | Fresh status (≈0.3 s) |
-| `diskcare.py clean --trigger app --json [--deep] [--only a,b]` | Clean now, returns status |
+| `diskcare.py plan --trigger app --json` / `clean --trigger app --json --plan-id ID` | Clean now, returns status |
 | `schedule.sh install / uninstall` | Automatic cleanup on/off |
 | `schedule.sh notify on / off` | Notifications on/off |
 
@@ -51,3 +51,5 @@ Engine → app: `~/Library/Application Support/diskcare/status.json`, decoded by
 ## Snapshot mode
 
 `DISKPULSE_SNAPSHOT=/tmp/card.png .build/release/DiskPulse` renders the cards and sheets to PNG (light and dark) and quits. Use it to check visuals without the menu bar. Don't commit those PNGs: they contain your real data.
+
+The app never calls file-removal APIs for cache cleanup. Manual previews are stored locally, valid for two minutes and consumed once. `configure --auto-deep on|off` changes the explicit deep preference under the same lock. `terminate --pid PID --identity TOKEN` is separate from cleanup. `DISKCARE_STATE_DIR` isolates test/snapshot state for both Swift and Python.
