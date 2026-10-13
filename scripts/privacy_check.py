@@ -115,7 +115,15 @@ def main():
                 if rx.search(line):
                     problems.append(f"{path}:{no}: denylisted word: {word}")
     if "--authors" in sys.argv:
-        for email in set(split0(git("-C", ROOT, "log", "-z", "--format=%ae%x00%ce"))):
+        author_ref = "HEAD"
+        if "--author-ref" in sys.argv:
+            index = sys.argv.index("--author-ref") + 1
+            if index >= len(sys.argv):
+                print("--author-ref needs a revision")
+                return 1
+            # Resolve to a commit before passing it to log; option-like input cannot become an option.
+            author_ref = git("-C", ROOT, "rev-parse", "--verify", "--end-of-options", sys.argv[index] + "^{commit}").strip()
+        for email in set(split0(git("-C", ROOT, "log", author_ref, "-z", "--format=%ae%x00%ce"))):
             email = email.strip()
             if email and not EMAIL_OK.search(email):
                 problems.append(f"commit email is personal: {email} (use your GitHub noreply address)")

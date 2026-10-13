@@ -17,7 +17,11 @@ jobs:
           fetch-depth: 0
 
       - name: Privacy check (paths, emails, tokens, images, network APIs, commit emails)
-        run: python3 scripts/privacy_check.py --authors
+        env:
+          AUTHOR_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python3 scripts/privacy_check.py --authors --author-ref "$AUTHOR_REF"
+          python3 scripts/test_privacy_check.py
 
       - name: Engine safety tests
         run: |
