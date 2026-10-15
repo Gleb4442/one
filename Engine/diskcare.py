@@ -3101,9 +3101,16 @@ def scan_decisions(free, now=None, ctx=None):
     return new
 
 
-def app_running():
-    out = run(["pgrep", "-x", "DiskPulse"], timeout=5, any_code=True)
-    return bool(out and out.strip())
+DECISIONS_UI = os.path.join(STATE_DIR, "decisions-ui")
+
+
+def decisions_ui_alive():
+    """DiskPulse с панелью решений отмечается здесь раз в 5 мин. Нет свежей
+    отметки (старая версия, приложение закрыто или упало) — спросить уведомлением."""
+    try:
+        return time.time() - os.path.getmtime(DECISIONS_UI) < 15 * 60
+    except OSError:
+        return False
 
 
 def answer_decision(decision_id, approve, wait=90):
@@ -3188,9 +3195,10 @@ def maybe_discover(state, level, now, force=False):
         new = scan_decisions(free_bytes(), now)
     except Exception:
         new = []   # поиск решений не должен ронять тик
-    if new and not app_running() and config().get("notify", True):
+    if new and not decisions_ui_alive() and config().get("notify", True):
         notify("Диск: нужно ваше решение",
-               f"{new[0]['title']} {new[0]['short']} — {fmt(new[0]['bytes'])}. Откройте DiskPulse, чтобы ответить.")
+               f"{new[0]['title']} {new[0]['short']} — {fmt(new[0]['bytes'])}."
+               f" Ответить: DiskPulse → «Глубже…» или `diskcare.py decisions`.")
     save_state(state)
     return disc
 

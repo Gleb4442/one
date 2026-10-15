@@ -205,14 +205,23 @@ final class DecisionPresenter {
         subscription = care.$decisions
             .receive(on: RunLoop.main)
             .sink { [weak self] list in self?.update(list) }
-        // Отложенные вопросы возвращаются сами, даже если файл не менялся.
+        // Отложенные вопросы возвращаются сами, даже если файл не менялся;
+        // отметка «панель жива» — иначе движок спросит уведомлением.
+        Self.heartbeat()
         retry = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 300_000_000_000)
                 guard let self else { break }
+                Self.heartbeat()
                 self.update(self.care.decisions)
             }
         }
+    }
+
+    private static func heartbeat() {
+        let path = EngineConfig.stateDir + "/decisions-ui"
+        try? FileManager.default.createDirectory(atPath: EngineConfig.stateDir, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: path, contents: Data("1".utf8))
     }
 
     private func update(_ list: [DiskDecision]) {

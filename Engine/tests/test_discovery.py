@@ -200,10 +200,14 @@ dc.discover = lambda **kw: big
 dc.save_state = lambda s: None
 dc.background_priority = lambda: None
 st = {}
-dc.maybe_discover(st, "low", time.time())
-dc.maybe_discover(st, "low", time.time() + 4 * H)
+with patch.object(dc, "scan_decisions", return_value=[]):   # не трогать настоящий ~/Library/Caches
+    dc.maybe_discover(st, "low", time.time())
+    dc.maybe_discover(st, "low", time.time() + 4 * H)
 check("уведомление о находке — одно на путь за 6 ч", len(sent) == 1)
 check("в норме поиск не идёт", dc.maybe_discover({}, "ok", time.time()) is None)
+with patch.object(dc, "scan_decisions", return_value=[{"title": "Удалить кэш приложения?", "short": "~/x", "bytes": GB}]):
+    sent.clear(); dc.maybe_discover({}, "low", time.time())
+check("новое решение без панели DiskPulse — своё уведомление (плюс о находке)", len(sent) == 2)
 
 # --- 6. паузы: хук не откладывает аварийную чистку, пустые чистки не режут тренд
 now = 1_800_000_000
@@ -314,6 +318,13 @@ for x in d["pending"]:
 dc._write_atomic(dc.DECISIONS, json.dumps(d))
 oid = next(x["id"] for x in d["pending"] if x["path"] == old_cache)
 check("устаревшее «удалить» — отказ, папка цела", raises(dc.Refused, lambda: dc.answer_decision(oid, True)) and os.path.exists(old_cache))
+
+# --- 7г. кто покажет вопрос: панель DiskPulse или уведомление
+check("нет отметки панели — спросим уведомлением", not dc.decisions_ui_alive())
+open(dc.DECISIONS_UI, "w").write("1")
+check("свежая отметка — спросит панель", dc.decisions_ui_alive())
+os.utime(dc.DECISIONS_UI, (time.time() - 3600, time.time() - 3600))
+check("отметка часовой давности — снова уведомление", not dc.decisions_ui_alive())
 
 # --- 8. ручной clean --ask без поимённого согласия — отказ ---------------------
 engine = _engine.ENGINE
