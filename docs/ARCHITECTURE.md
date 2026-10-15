@@ -44,6 +44,8 @@ You can restyle, rearrange and reword anything in the frontend files. Keep these
 
 Engine → app: `~/Library/Application Support/diskcare/status.json`, decoded by `DiskCareStatus` in `DiskCare.swift`. Adding a field is fine; renaming or removing one breaks the app, and `swift test` catches it.
 
+Optional fields the app may show: `status.unaccounted` — read-only discovery of large folders outside the cleanup list (`items[]` with `path`, `bytes`, `kind` = `auto` / `ask` / `unknown`, `hint`); plan items with `tier: "ask"` (deletable only with the confirmed plan, listed first) and `ask_bytes` (also counted in `deep_bytes`); `files.removed` — the removal journal. Agents and the CLI also have `diskcare.py discover` and `diskcare.py history`.
+
 ## Where the engine lives at runtime
 
 `build_app.sh` copies `Engine/` into `DiskPulse.app/Contents/Resources/engine/`, and the app and the LaunchAgent run it from there. For development, point the app at your checkout: `DISKPULSE_ENGINE=$PWD/Engine .build/release/DiskPulse`.

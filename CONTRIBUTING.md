@@ -8,7 +8,7 @@ Thanks for helping! DiskPulse deletes files on people's Macs, so the bar for eng
 git clone https://github.com/Gleb4442/diskpulse.git && cd diskpulse
 git config core.hooksPath .githooks     # privacy check before every commit and push
 swift build && swift test
-python3 Engine/tests/test_safety.py && python3 Engine/tests/test_watch.py
+python3 Engine/tests/test_safety.py && python3 Engine/tests/test_watch.py && python3 Engine/tests/test_regressions.py && python3 Engine/tests/test_discovery.py
 ```
 
 Run the app from your checkout without installing:

@@ -145,7 +145,8 @@ check("lsof: пустой вывод — не снимок", not dc.lsof_verdict
 check("lsof: stderr — не снимок", not dc.lsof_verdict(0, "p1\n", "lsof: WARNING: can't stat()")[0])
 
 # guard: тяжёлое ниже порога — отказ, остальное и выше порога — пропуск
-g = lambda cmd, free, cfg=None: dc.guard_verdict(cmd, free, cfg or {})
+# builds=0: проверка порога guard_gb не должна зависеть от сборок, идущих на машине
+g = lambda cmd, free, cfg=None: dc.guard_verdict(cmd, free, cfg or {}, builds=lambda: 0)
 check("guard: xcodebuild при 2 ГБ → отказ", g("cd app && xcodebuild -scheme A build", 2 * GB))
 check("guard: swift build при 2 ГБ → отказ", g("swift build -c release", 2 * GB))
 check("guard: pnpm install при 2 ГБ → отказ", g("pnpm install --frozen-lockfile", 2 * GB))

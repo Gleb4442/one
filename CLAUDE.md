@@ -16,5 +16,5 @@ A visual task touches only frontend files. If it seems to need a core or engine 
 2. No network APIs anywhere (`URLSession`, `AsyncImage(url:)`, `urllib`, …). The privacy check blocks them.
 3. No personal data in code, strings, docs or images: no real home paths, names, private project names, screenshots of a real Mac. Use `/Users/me` or `~` in examples.
 4. Destructive actions keep their confirmation sheet.
-5. Before finishing: `swift build && swift test`, `python3 Engine/tests/test_safety.py`, `python3 Engine/tests/test_watch.py`, `python3 Engine/tests/test_regressions.py`, `python3 scripts/privacy_check.py`.
+5. Before finishing: `swift build && swift test`, `python3 Engine/tests/test_safety.py`, `python3 Engine/tests/test_watch.py`, `python3 Engine/tests/test_regressions.py`, `python3 Engine/tests/test_discovery.py`, `python3 scripts/privacy_check.py`.
 6. Commit with `git config core.hooksPath .githooks` active; never bypass the hooks with `--no-verify`.
