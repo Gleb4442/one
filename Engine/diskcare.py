@@ -96,6 +96,7 @@ DEVICE_SUPPORT = H("Library/Developer/Xcode/iOS DeviceSupport")
 STATE_DIR = os.path.realpath(os.path.expanduser(
     os.environ.get("DISKCARE_STATE_DIR") or H("Library/Application Support/diskcare")))
 CONFIG = os.path.join(STATE_DIR, "config.json")
+NOTIFY_QUEUE = os.path.join(STATE_DIR, "notify-queue.json")
 
 
 GUARD_GB = 5           # guard: тяжёлые команды ниже этого не запускаются
@@ -2823,7 +2824,28 @@ def headline(level, free, rate, act, auto=True, disc=None):
     return f"Свободно {f} — всё в порядке"
 
 
+def is_diskpulse_running():
+    out = run(["pgrep", "-x", "DiskPulse"], timeout=2, any_code=True)
+    return bool(out and out.strip())
+
+
 def notify(title, text):
+    if is_diskpulse_running():
+        try:
+            queue_path = os.path.join(STATE_DIR, "notify-queue.json")
+            queue = _read_json(queue_path, [])
+            if not isinstance(queue, list):
+                queue = []
+            queue.append({
+                "id": str(time.time()),
+                "title": title,
+                "text": text,
+                "ts": time.time(),
+            })
+            if _write_atomic(queue_path, json.dumps(queue[-10:], ensure_ascii=False)):
+                return
+        except Exception:
+            pass
     run(["osascript", "-e", "on run argv", "-e",
          "display notification (item 2 of argv) with title (item 1 of argv)",
          "-e", "end run", title, text], timeout=10, any_code=True)

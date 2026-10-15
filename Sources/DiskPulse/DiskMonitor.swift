@@ -57,6 +57,7 @@ public final class DiskMonitor: ObservableObject {
                 try? await Task.sleep(nanoseconds: 3_000_000_000) // 3 seconds
                 guard let self = self else { break }
                 self.refreshQuickStats()
+                PulseNotificationManager.shared.drainQueue()
                 counter += 1
                 // Expensive scans only while visible; low space gets a shorter interval.
                 let interval = self.diskInfo.freeBytes < 20 * 1024 * 1024 * 1024 ? 10 : 20

@@ -82,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         decisions = DecisionPresenter(care: monitor.care, anchor: { [weak self] in self?.statusItem?.button })
         setupGlobalHotKey()
         startStatusUpdates()
+        setupNotifications()
         
         NotificationCenter.default.addObserver(
             self,
@@ -89,6 +90,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSApplication.didResignActiveNotification,
             object: nil
         )
+    }
+    
+    private func setupNotifications() {
+        PulseNotificationManager.shared.setup()
+        PulseNotificationManager.shared.onNotificationClicked = { [weak self] in
+            self?.showCentered()
+        }
+        PulseNotificationManager.shared.drainQueue()
     }
     
     private func renderSnapshot(to path: String) {
@@ -260,7 +269,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem?.button else { return }
         
         let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
-        if let img = NSImage(systemSymbolName: monitor.statusIcon, accessibilityDescription: "DiskPulse")?.withSymbolConfiguration(config) {
+        if monitor.statusIcon == "sparkles" {
+            let img = NSImage.pulseSparkles(size: 13, variant: .astroid)
+            button.image = img
+            button.imagePosition = .imageLeading
+        } else if let img = NSImage(systemSymbolName: monitor.statusIcon, accessibilityDescription: "DiskPulse")?.withSymbolConfiguration(config) {
             img.isTemplate = true
             button.image = img
             button.imagePosition = .imageLeading

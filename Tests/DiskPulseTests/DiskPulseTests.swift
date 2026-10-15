@@ -112,3 +112,23 @@ import Testing
     #expect(measurement.logicalBytes == 16 * 1024 * 1024)
     #expect(measurement.allocatedBytes < measurement.logicalBytes)
 }
+
+@Test func notificationQueueDrainAndDecode() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let queuePath = root.appendingPathComponent("notify-queue.json").path
+    let sample = [
+        QueuedNotification(id: "test-1", title: "Заголовок", text: "Описание", ts: Date().timeIntervalSince1970)
+    ]
+    let data = try JSONEncoder().encode(sample)
+    try data.write(to: URL(fileURLWithPath: queuePath))
+    #expect(FileManager.default.fileExists(atPath: queuePath))
+
+    let drained = PulseNotificationManager.shared.drainQueue(from: queuePath)
+    #expect(!FileManager.default.fileExists(atPath: queuePath))
+    #expect(drained.count == 1)
+    #expect(drained.first?.title == "Заголовок")
+}
+

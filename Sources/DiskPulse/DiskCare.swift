@@ -124,6 +124,10 @@ public enum EngineConfig {
     public static let stateDir = ProcessInfo.processInfo.environment["DISKCARE_STATE_DIR"] ??
         NSHomeDirectory() + "/Library/Application Support/diskcare"
 
+    public static var notifyQueuePath: String {
+        stateDir + "/notify-queue.json"
+    }
+
     /// Всегда защищённые склады + личные пути из config.json (protect, spm_store).
     public static func protectedPaths() -> [String] {
         var paths = [NSHomeDirectory() + "/Library/Caches/org.swift.swiftpm"]
@@ -209,6 +213,7 @@ public final class DiskCareBridge: ObservableObject {
 
     public func loadFromDisk() {
         loadDecisions()
+        PulseNotificationManager.shared.drainQueue()
         guard let data = FileManager.default.contents(atPath: statusPath),
               let s = try? JSONDecoder().decode(DiskCareStatus.self, from: data) else { return }
         status = s

@@ -176,8 +176,8 @@ public struct ContentView: View {
                     .padding(.horizontal, 16)
                 
                 // 5. Основной список
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(spacing: 7) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 5) {
                         if selectedTab == 0 {
                             heavyWebTabsList
                         } else if selectedTab == 1 {
@@ -186,10 +186,12 @@ public struct ContentView: View {
                             developerCachesList
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 2)
+                    .padding(5)
                 }
-                .frame(height: 240)
+                .frame(height: 230)
+                .background(Color.dpRaised.opacity(0.35))
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .padding(.horizontal, 16)
                 
                 // Статус тост (если есть)
                 if let msg = monitor.statusMessage ?? care.lastMessage {
@@ -202,8 +204,8 @@ public struct ContentView: View {
                         Spacer()
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .pulseSurface(radius: 10)
+                    .padding(.vertical, 7)
+                    .pulseSurface(radius: 9)
                     .padding(.horizontal, 16)
                 }
                 
@@ -212,20 +214,28 @@ public struct ContentView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 12)
             }
-            .frame(width: 450)
-            .background(Color.dpWindow)
+            .frame(width: 440)
+            .background(
+                ZStack {
+                    VisualEffectView(material: .popover, blendingMode: .behindWindow)
+                    Color.dpWindow.opacity(scheme == .dark ? 0.8 : 0.6)
+                }
+            )
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             
             // MARK: - Всплывающее окно подтверждения (In-Window Confirmation Modal)
             if let action = pendingAction {
-                Color.black.opacity(0.32)
-                    .edgesIgnoringSafeArea(.all)
-                    .transition(.opacity)
-                    .onTapGesture {
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            pendingAction = nil
-                        }
+                ZStack {
+                    VisualEffectView(material: .popover, blendingMode: .withinWindow)
+                        .overlay(Color.black.opacity(scheme == .dark ? 0.38 : 0.16))
+                }
+                .edgesIgnoringSafeArea(.all)
+                .transition(.opacity)
+                .onTapGesture {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        pendingAction = nil
                     }
+                }
                 
                 ConfirmSheet(
                     action: action,
@@ -235,24 +245,24 @@ public struct ContentView: View {
                     planError: care.planError,
                     onShowPlan: { care.openPlan() },
                     onCancel: {
-                        withAnimation(.easeInOut(duration: 0.15)) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                             pendingAction = nil
                         }
                     },
                     onConfirm: {
                         let toRun = action
-                        withAnimation(.easeInOut(duration: 0.15)) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                             pendingAction = nil
                         }
                         executeAction(toRun)
                     }
                 )
-                .transition(.scale(scale: 0.96).combined(with: .opacity))
+                .transition(.scale(scale: 0.95).combined(with: .opacity))
             }
         }
         .onExitCommand {
             if pendingAction != nil {
-                withAnimation(.easeInOut(duration: 0.15)) {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                     pendingAction = nil
                 }
             } else {
@@ -296,13 +306,15 @@ public struct ContentView: View {
         default: break
         }
         // Cleanup and process termination always require explicit confirmation.
-        withAnimation(.easeInOut(duration: 0.15)) { pendingAction = action }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { pendingAction = action }
     }
 
     // MARK: - 1. Верхний бар окна
     private var topWindowBar: some View {
-        HStack(alignment: .center, spacing: 9) {
-            PulseBadge(systemName: "internaldrive.fill", size: 24)
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "internaldrive.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.primary)
             Text("DiskPulse")
                 .font(.system(size: 13, weight: .semibold))
             
@@ -313,7 +325,7 @@ public struct ContentView: View {
             Button(action: onClose) {
                 Image(systemName: "xmark")
             }
-            .buttonStyle(PulseIconButtonStyle(size: 24))
+            .buttonStyle(PulseIconButtonStyle(size: 22))
             .help("Закрыть окно (Esc или клик снаружи)")
         }
     }
@@ -325,26 +337,25 @@ public struct ContentView: View {
     
     // MARK: - 2. Цельная карточка памяти
     private var storageHeroCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .lastTextBaseline) {
-                VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 1) {
                     Text(monitor.diskInfo.freeFormatted)
-                        .font(.system(size: 30, weight: .semibold, design: .rounded))
+                        .font(.system(size: 26, weight: .semibold, design: .rounded))
                         .foregroundColor(.primary)
-                    Text("СВОБОДНО ПРЯМО СЕЙЧАС")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .tracking(0.6)
+                    Text("Свободно")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundColor(.secondary)
                 }
                 
                 Spacer()
                 
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text("\(monitor.diskInfo.usedFormatted) / \(monitor.diskInfo.totalFormatted)")
-                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                    Text("\(monitor.diskInfo.usedFormatted) из \(monitor.diskInfo.totalFormatted)")
+                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
                         .foregroundColor(.primary.opacity(0.85))
-                    Text("занято \(Int(monitor.diskInfo.usedPercentage * 100))%")
-                        .font(.system(size: 9.5))
+                    Text("\(Int(monitor.diskInfo.usedPercentage * 100))% занято")
+                        .font(.system(size: 10))
                         .foregroundColor(.secondary)
                 }
             }
@@ -359,62 +370,83 @@ public struct ContentView: View {
                         .frame(width: max(8, geo.size.width * used))
                 }
             }
-            .frame(height: 6)
+            .frame(height: 5)
             
-            HStack(alignment: .center) {
-                Text("Норма для macOS: от 25–30 GB свободно")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
-                
-                Spacer()
-                
-                if monitor.diskInfo.purgeableBytes > 0 {
-                    HStack(spacing: 3) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 9))
-                        Text("+\(monitor.diskInfo.purgeableFormatted) оценка macOS")
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    }
-                    .foregroundColor(.primary.opacity(0.8))
+            if monitor.diskInfo.purgeableBytes > 0 {
+                HStack(spacing: 3) {
+                    PulseSparkles(size: 9)
+                    Text("+\(monitor.diskInfo.purgeableFormatted) может освободить macOS")
+                        .font(.system(size: 10))
                 }
+                .foregroundColor(.secondary)
             }
         }
-        .padding(14)
+        .padding(12)
         .pulseSurface()
     }
     
     // MARK: - 3. Переключатель разделов
     private var sectionTabs: some View {
         HStack(spacing: 3) {
-            sectionTab(0, "flame", "Вкладки", monitor.webTabs.count)
+            sectionTab(0, "safari", "Вкладки", monitor.webTabs.count)
             sectionTab(1, "square.grid.2x2", "Приложения", monitor.apps.count)
-            sectionTab(2, "hammer", "Сборки кода", monitor.devCaches.count)
+            sectionTab(2, "hammer", "Сборки", monitor.devCaches.count)
         }
         .padding(3)
-        .pulseSurface(radius: 11)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.black.opacity(scheme == .dark ? 0.35 : 0.07))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Color.white.opacity(scheme == .dark ? 0.05 : 0.1), lineWidth: 0.5)
+        )
     }
     
     private func sectionTab(_ tag: Int, _ icon: String, _ title: String, _ count: Int) -> some View {
         let on = selectedTab == tag
         return Button {
-            withAnimation(.easeOut(duration: 0.15)) { selectedTab = tag }
+            withAnimation(.easeOut(duration: 0.12)) { selectedTab = tag }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 10.5, weight: on ? .semibold : .regular))
                 Text(title)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11, weight: on ? .semibold : .medium))
                 Text("\(count)")
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .foregroundColor(.secondary)
+                    .font(.system(size: 9.5, weight: on ? .bold : .medium, design: .rounded))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        Capsule()
+                            .fill(on ? Color.white.opacity(scheme == .dark ? 0.16 : 0.12) : Color.clear)
+                    )
+                    .foregroundColor(on ? .primary : .secondary.opacity(0.8))
             }
             .foregroundColor(on ? .primary : .secondary)
             .frame(maxWidth: .infinity)
-            .frame(height: 26)
+            .frame(height: 25)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.dpRaised)
-                    .opacity(on ? 1 : 0)
+                Group {
+                    if on {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(scheme == .dark ? Color(white: 0.28) : Color.white)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(
+                                        scheme == .dark
+                                            ? Color.white.opacity(0.18)
+                                            : Color.black.opacity(0.06),
+                                        lineWidth: 0.5
+                                    )
+                            )
+                            .shadow(
+                                color: Color.black.opacity(scheme == .dark ? 0.35 : 0.10),
+                                radius: 2.5,
+                                y: 1
+                            )
+                    }
+                }
             )
             .contentShape(Rectangle())
         }
@@ -435,21 +467,7 @@ public struct ContentView: View {
             } else {
                 ForEach(monitor.webTabs) { tab in
                     HStack(spacing: 10) {
-                        ZStack(alignment: .bottomTrailing) {
-                            FaviconView(domain: tab.domain)
-                                .frame(width: 28, height: 28)
-                                .background(Color.white)
-                                .cornerRadius(6)
-                                .shadow(color: .black.opacity(0.12), radius: 2)
-                            
-                            browserBadgeView(bundleId: tab.browserBundleId)
-                                .frame(width: 12, height: 12)
-                                .background(Color.white)
-                                .clipShape(Circle())
-                                .offset(x: 3, y: 3)
-                                .shadow(color: .black.opacity(0.2), radius: 1)
-                        }
-                        .frame(width: 32, height: 32)
+                        tabIconView(tab: tab)
                         
                         VStack(alignment: .leading, spacing: 2) {
                             Text(tab.title)
@@ -494,9 +512,12 @@ public struct ContentView: View {
                         .buttonStyle(PulseIconButtonStyle(size: 22))
                         .help("Закрыть вкладку")
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .pulseSurface(radius: 10)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.dpSurface.opacity(0.6))
+                    )
                 }
             }
         }
@@ -588,9 +609,12 @@ public struct ContentView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .pulseSurface(radius: 10)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.dpSurface.opacity(0.6))
+                    )
                 }
             }
         }
@@ -607,10 +631,16 @@ public struct ContentView: View {
             } else {
                 ForEach(monitor.devCaches) { item in
                     HStack(spacing: 10) {
-                        Image(systemName: item.iconName)
-                            .font(.system(size: 15))
-                            .foregroundColor(.secondary)
-                            .frame(width: 26, height: 26)
+                        if item.iconName == "sparkles" {
+                            PulseSparkles(size: 15)
+                                .foregroundColor(.secondary)
+                                .frame(width: 26, height: 26)
+                        } else {
+                            Image(systemName: item.iconName)
+                                .font(.system(size: 15))
+                                .foregroundColor(.secondary)
+                                .frame(width: 26, height: 26)
+                        }
                         
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.name)
@@ -653,9 +683,12 @@ public struct ContentView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .pulseSurface(radius: 10)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.dpSurface.opacity(0.6))
+                    )
                 }
             }
         }
@@ -663,17 +696,31 @@ public struct ContentView: View {
     
     // MARK: - Helpers
     @ViewBuilder
-    private func browserBadgeView(bundleId: String) -> some View {
-        if let appUrl = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+    private func tabIconView(tab: WebTabItem) -> some View {
+        if let appUrl = NSWorkspace.shared.urlForApplication(withBundleIdentifier: tab.browserBundleId) {
             let icon = NSWorkspace.shared.icon(forFile: appUrl.path)
             Image(nsImage: icon)
                 .resizable()
+                .interpolation(.high)
                 .scaledToFit()
-        } else {
-            Image(systemName: "globe")
+                .frame(width: 28, height: 28)
+                .shadow(color: .black.opacity(0.1), radius: 1, y: 1)
+        } else if let runningApp = NSWorkspace.shared.runningApplications.first(where: {
+            $0.bundleIdentifier == tab.browserBundleId || $0.localizedName?.lowercased() == tab.browserName.lowercased()
+        }), let icon = runningApp.icon {
+            Image(nsImage: icon)
                 .resizable()
+                .interpolation(.high)
                 .scaledToFit()
+                .frame(width: 28, height: 28)
+                .shadow(color: .black.opacity(0.1), radius: 1, y: 1)
+        } else {
+            Image(systemName: "safari")
+                .font(.system(size: 13, weight: .medium))
                 .foregroundColor(.secondary)
+                .frame(width: 28, height: 28)
+                .background(Color.dpRaised)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
     }
     

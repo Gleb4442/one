@@ -26,7 +26,7 @@
 
 ## Notifications
 
-When space runs low, DiskPulse can show a standard macOS notification (via `osascript`). Turn it off with the «Уведомлять» switch or `"notify": false` in `config.json`.
+When space runs low, DiskPulse can show a standard macOS notification (via native `UserNotifications` when DiskPulse is running, or `osascript` as fallback). Turn it off with the «Уведомлять» switch or `"notify": false` in `config.json`.
 
 ## How we keep it this way
 

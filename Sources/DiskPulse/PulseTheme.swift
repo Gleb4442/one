@@ -32,19 +32,48 @@ extension View {
     }
 }
 
-/// Значок как у иконки приложения: белый знак на чёрном квадрате.
+/// Значок как у иконки приложения: белый знак на градиентной подложке.
 struct PulseBadge: View {
     let systemName: String
     var size: CGFloat = 38
 
     var body: some View {
         RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
-            .fill(Color.black)
+            .fill(
+                LinearGradient(
+                    stops: [
+                        .init(color: Color(white: 0.20), location: 0.0),
+                        .init(color: Color(white: 0.10), location: 0.45),
+                        .init(color: Color(white: 0.02), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.10), Color.white.opacity(0.01)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
+            )
             .frame(width: size, height: size)
             .overlay(
-                Image(systemName: systemName)
-                    .font(.system(size: size * 0.42, weight: .semibold))
-                    .foregroundColor(.white)
+                Group {
+                    if systemName == "sparkles" {
+                        PulseSparkles(size: size * 0.48)
+                            .foregroundColor(.white)
+                    } else {
+                        Image(systemName: systemName)
+                            .font(.system(size: size * 0.48, weight: .semibold))
+                            .foregroundColor(.white)
+                    }
+                }
+                .shadow(color: Color.black.opacity(0.4), radius: 1.5, x: 0, y: 1)
             )
     }
 }
@@ -143,3 +172,143 @@ struct PulseSwitchStyle: ToggleStyle {
         .onTapGesture { configuration.isOn.toggle() }
     }
 }
+
+// MARK: - Минималистичные безрамочные звездочки (2 звезды с заливкой)
+
+public enum SparkleVariant: String, CaseIterable, Sendable {
+    case astroid  // Вариант 1: Плавная астроида (Apple Intelligence style)
+    case diamond  // Вариант 2: Геометричный ромб (Faceted Diamond)
+    case rounded  // Вариант 3: Скругленный минимализм (Rounded Tips)
+    case kinetic  // Вариант 4: Динамичная вытянутая (Tall / Dynamic Flare)
+}
+
+public struct PulseSparklesShape: Shape, Sendable {
+    public var variant: SparkleVariant
+    
+    public init(variant: SparkleVariant = .astroid) {
+        self.variant = variant
+    }
+    
+    public func path(in rect: CGRect) -> Path {
+        let sx = rect.width / 24.0
+        let sy = rect.height / 24.0
+        var p = Path()
+        
+        switch variant {
+        case .astroid:
+            // Большая звезда снизу-слева
+            p.move(to: CGPoint(x: 9.5 * sx, y: 5.5 * sy))
+            p.addQuadCurve(to: CGPoint(x: 18.0 * sx, y: 14.0 * sy), control: CGPoint(x: 11.3 * sx, y: 12.2 * sy))
+            p.addQuadCurve(to: CGPoint(x: 9.5 * sx, y: 22.5 * sy), control: CGPoint(x: 11.3 * sx, y: 15.8 * sy))
+            p.addQuadCurve(to: CGPoint(x: 1.0 * sx, y: 14.0 * sy), control: CGPoint(x: 7.7 * sx, y: 15.8 * sy))
+            p.addQuadCurve(to: CGPoint(x: 9.5 * sx, y: 5.5 * sy), control: CGPoint(x: 7.7 * sx, y: 12.2 * sy))
+            p.closeSubpath()
+            
+            // Малая звезда-спутник сверху-справа
+            p.move(to: CGPoint(x: 18.0 * sx, y: 1.8 * sy))
+            p.addQuadCurve(to: CGPoint(x: 22.2 * sx, y: 6.0 * sy), control: CGPoint(x: 18.9 * sx, y: 5.1 * sy))
+            p.addQuadCurve(to: CGPoint(x: 18.0 * sx, y: 10.2 * sy), control: CGPoint(x: 18.9 * sx, y: 6.9 * sy))
+            p.addQuadCurve(to: CGPoint(x: 13.8 * sx, y: 6.0 * sy), control: CGPoint(x: 17.1 * sx, y: 6.9 * sy))
+            p.addQuadCurve(to: CGPoint(x: 18.0 * sx, y: 1.8 * sy), control: CGPoint(x: 17.1 * sx, y: 5.1 * sy))
+            p.closeSubpath()
+
+        case .diamond:
+            // Большая звезда снизу-слева
+            p.move(to: CGPoint(x: 9.5 * sx, y: 5.5 * sy))
+            p.addLine(to: CGPoint(x: 11.5 * sx, y: 12.0 * sy))
+            p.addLine(to: CGPoint(x: 18.0 * sx, y: 14.0 * sy))
+            p.addLine(to: CGPoint(x: 11.5 * sx, y: 16.0 * sy))
+            p.addLine(to: CGPoint(x: 9.5 * sx, y: 22.5 * sy))
+            p.addLine(to: CGPoint(x: 7.5 * sx, y: 16.0 * sy))
+            p.addLine(to: CGPoint(x: 1.0 * sx, y: 14.0 * sy))
+            p.addLine(to: CGPoint(x: 7.5 * sx, y: 12.0 * sy))
+            p.closeSubpath()
+            
+            // Малая звезда-спутник сверху-справа
+            p.move(to: CGPoint(x: 18.0 * sx, y: 1.8 * sy))
+            p.addLine(to: CGPoint(x: 19.0 * sx, y: 5.1 * sy))
+            p.addLine(to: CGPoint(x: 22.2 * sx, y: 6.0 * sy))
+            p.addLine(to: CGPoint(x: 19.0 * sx, y: 6.9 * sy))
+            p.addLine(to: CGPoint(x: 18.0 * sx, y: 10.2 * sy))
+            p.addLine(to: CGPoint(x: 17.0 * sx, y: 6.9 * sy))
+            p.addLine(to: CGPoint(x: 13.8 * sx, y: 6.0 * sy))
+            p.addLine(to: CGPoint(x: 17.0 * sx, y: 5.1 * sy))
+            p.closeSubpath()
+
+        case .rounded:
+            // Большая звезда снизу-слева
+            p.move(to: CGPoint(x: 9.0 * sx, y: 5.8 * sy))
+            p.addCurve(to: CGPoint(x: 10.0 * sx, y: 5.8 * sy), control1: CGPoint(x: 9.3 * sx, y: 5.3 * sy), control2: CGPoint(x: 9.7 * sx, y: 5.3 * sy))
+            p.addCurve(to: CGPoint(x: 17.2 * sx, y: 13.0 * sy), control1: CGPoint(x: 10.8 * sx, y: 9.5 * sy), control2: CGPoint(x: 13.5 * sx, y: 12.2 * sy))
+            p.addCurve(to: CGPoint(x: 17.2 * sx, y: 14.0 * sy), control1: CGPoint(x: 17.7 * sx, y: 13.3 * sy), control2: CGPoint(x: 17.7 * sx, y: 13.7 * sy))
+            p.addCurve(to: CGPoint(x: 10.0 * sx, y: 21.2 * sy), control1: CGPoint(x: 13.5 * sx, y: 14.8 * sy), control2: CGPoint(x: 10.8 * sx, y: 17.5 * sy))
+            p.addCurve(to: CGPoint(x: 9.0 * sx, y: 21.2 * sy), control1: CGPoint(x: 9.7 * sx, y: 21.7 * sy), control2: CGPoint(x: 9.3 * sx, y: 21.7 * sy))
+            p.addCurve(to: CGPoint(x: 1.8 * sx, y: 14.0 * sy), control1: CGPoint(x: 8.2 * sx, y: 17.5 * sy), control2: CGPoint(x: 5.5 * sx, y: 14.8 * sy))
+            p.addCurve(to: CGPoint(x: 1.8 * sx, y: 13.0 * sy), control1: CGPoint(x: 1.3 * sx, y: 13.7 * sy), control2: CGPoint(x: 1.3 * sx, y: 13.3 * sy))
+            p.addCurve(to: CGPoint(x: 9.0 * sx, y: 5.8 * sy), control1: CGPoint(x: 5.5 * sx, y: 12.2 * sy), control2: CGPoint(x: 8.2 * sx, y: 9.5 * sy))
+            p.closeSubpath()
+            
+            // Малая звезда-спутник сверху-справа
+            p.move(to: CGPoint(x: 17.7 * sx, y: 2.0 * sy))
+            p.addCurve(to: CGPoint(x: 18.3 * sx, y: 2.0 * sy), control1: CGPoint(x: 17.9 * sx, y: 1.6 * sy), control2: CGPoint(x: 18.1 * sx, y: 1.6 * sy))
+            p.addCurve(to: CGPoint(x: 21.8 * sx, y: 5.7 * sy), control1: CGPoint(x: 18.8 * sx, y: 4.0 * sy), control2: CGPoint(x: 19.8 * sx, y: 5.0 * sy))
+            p.addCurve(to: CGPoint(x: 21.8 * sx, y: 6.3 * sy), control1: CGPoint(x: 22.2 * sx, y: 5.9 * sy), control2: CGPoint(x: 22.2 * sx, y: 6.1 * sy))
+            p.addCurve(to: CGPoint(x: 18.3 * sx, y: 10.0 * sy), control1: CGPoint(x: 19.8 * sx, y: 7.0 * sy), control2: CGPoint(x: 18.8 * sx, y: 8.0 * sy))
+            p.addCurve(to: CGPoint(x: 17.7 * sx, y: 10.0 * sy), control1: CGPoint(x: 18.1 * sx, y: 10.4 * sy), control2: CGPoint(x: 17.9 * sx, y: 10.4 * sy))
+            p.addCurve(to: CGPoint(x: 14.2 * sx, y: 6.3 * sy), control1: CGPoint(x: 17.2 * sx, y: 8.0 * sy), control2: CGPoint(x: 16.2 * sx, y: 7.0 * sy))
+            p.addCurve(to: CGPoint(x: 14.2 * sx, y: 5.7 * sy), control1: CGPoint(x: 13.8 * sx, y: 6.1 * sy), control2: CGPoint(x: 13.8 * sx, y: 5.9 * sy))
+            p.addCurve(to: CGPoint(x: 17.7 * sx, y: 2.0 * sy), control1: CGPoint(x: 16.2 * sx, y: 5.0 * sy), control2: CGPoint(x: 17.2 * sx, y: 4.0 * sy))
+            p.closeSubpath()
+
+        case .kinetic:
+            // Большая звезда снизу-слева
+            p.move(to: CGPoint(x: 9.5 * sx, y: 4.5 * sy))
+            p.addQuadCurve(to: CGPoint(x: 17.5 * sx, y: 14.0 * sy), control: CGPoint(x: 11.3 * sx, y: 12.2 * sy))
+            p.addQuadCurve(to: CGPoint(x: 9.5 * sx, y: 23.5 * sy), control: CGPoint(x: 11.3 * sx, y: 15.8 * sy))
+            p.addQuadCurve(to: CGPoint(x: 1.5 * sx, y: 14.0 * sy), control: CGPoint(x: 7.7 * sx, y: 15.8 * sy))
+            p.addQuadCurve(to: CGPoint(x: 9.5 * sx, y: 4.5 * sy), control: CGPoint(x: 7.7 * sx, y: 12.2 * sy))
+            p.closeSubpath()
+            
+            // Малая звезда-спутник сверху-справа
+            p.move(to: CGPoint(x: 18.2 * sx, y: 1.5 * sy))
+            p.addQuadCurve(to: CGPoint(x: 22.5 * sx, y: 5.6 * sy), control: CGPoint(x: 19.0 * sx, y: 4.8 * sy))
+            p.addQuadCurve(to: CGPoint(x: 18.2 * sx, y: 9.7 * sy), control: CGPoint(x: 19.0 * sx, y: 6.4 * sy))
+            p.addQuadCurve(to: CGPoint(x: 13.9 * sx, y: 5.6 * sy), control: CGPoint(x: 17.4 * sx, y: 6.4 * sy))
+            p.addQuadCurve(to: CGPoint(x: 18.2 * sx, y: 1.5 * sy), control: CGPoint(x: 17.4 * sx, y: 4.8 * sy))
+            p.closeSubpath()
+        }
+        
+        return p
+    }
+}
+
+public struct PulseSparkles: View {
+    public var size: CGFloat
+    public var variant: SparkleVariant
+    
+    public init(size: CGFloat = 13, variant: SparkleVariant = .astroid) {
+        self.size = size
+        self.variant = variant
+    }
+    
+    public var body: some View {
+        PulseSparklesShape(variant: variant)
+            .frame(width: size, height: size)
+    }
+}
+
+extension NSImage {
+    public static func pulseSparkles(size: CGFloat = 12, variant: SparkleVariant = .astroid) -> NSImage {
+        let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            context.setFillColor(NSColor.black.cgColor)
+            let path = PulseSparklesShape(variant: variant).path(in: rect).cgPath
+            context.addPath(path)
+            context.fillPath()
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+}
+
