@@ -1512,7 +1512,53 @@ def sweep_derived_idle(ctx):
         if ctx.live.busy(path) or ctx.live.cmd_mentions(path):
             continue
         yield Item("derived_idle", "deep", f"DerivedData {d['name']} — {reason}",
-                   du(path), lambda p=path: remove(p))
+                   du(path), lambda p=path: remove(p), target=path)
+
+
+DERIVED_ASK_MIN = 2 * GB
+DERIVED_ASK_IDLE = 6 * HOUR
+
+
+def derived_label(ws):
+    """«репо · воркtree» или имя проекта — чтобы человек узнал, чья сборка."""
+    real = os.path.realpath(ws or "")
+    wt = worktree_of(real)
+    if wt:
+        repo = os.path.basename(wt.split("/.claude/worktrees/")[0])
+        return f"{repo} · {os.path.basename(wt)}"
+    return os.path.splitext(os.path.basename(real))[0] or "?"
+
+
+def sweep_derived_ask(ctx):
+    """Сборка Xcode живого проекта, которой не пользуются несколько часов, — с
+    согласия. Сама она уходит только после суток тишины и только при нехватке
+    места (derived_idle); спросить можно раньше: это 3–11 ГБ, а Xcode
+    пересоберёт их за несколько минут. Исходники не трогаются."""
+    for d in derived_projects():
+        ws, path = d["ws"], d["path"]
+        if ASK_PATHS is not None and os.path.realpath(path) not in ASK_PATHS:
+            continue
+        if not (ws and os.path.exists(ws)):
+            continue   # проекта нет — это derived_orphans, без вопросов
+        wt = worktree_of(os.path.realpath(ws))
+        # В сборке сотни тысяч файлов — полный обход не успевает. Xcode при каждой
+        # сборке пишет в Logs/Build и Build/Products, при открытии — в info.plist.
+        last = max([s for s in (d["accessed"], wt and worktree_last_activity(wt), newest_mtime(path),
+                                newest_mtime(os.path.join(path, "Logs", "Build")),
+                                newest_mtime(os.path.join(path, "Build", "Products"))) if s] or [0])
+        if ctx.now - last < DERIVED_ASK_IDLE:
+            continue
+        if ctx.live.busy(path) or ctx.live.cmd_mentions(path) or (wt and ctx.live.busy(wt)):
+            continue
+        if recently_written(path, window=DERIVED_ASK_IDLE, limit=60000) is True:
+            continue
+        size = du(path, timeout=30)
+        if size < DERIVED_ASK_MIN:
+            continue
+        idle = ctx.now - last
+        yield Item("derived_ask", "ask",
+                   f"с вашего согласия: сборка Xcode {derived_label(ws)} — не открывали {age(idle)},"
+                   f" пересоберётся", size, lambda p=path: remove(p), target=path)
 
 
 def sweep_sims(ctx):
@@ -1900,6 +1946,7 @@ SWEEPS = [
     ("nsird",             "safe", sweep_nsird,             {"long"}),
     ("tmp_ask",           "ask",  sweep_tmp_ask,           set()),
     ("caches_ask",        "ask",  sweep_caches_ask,        set()),
+    ("derived_ask",       "ask",  sweep_derived_ask,       set()),
 ]
 EMERGENCY_ORDER = ["jobs_tmp", "sign_clones", "tmp_builds", "derived_orphans", "sims", "derived_idle", "pif",
                    "docker", "coredevice_deltas", "worktree_caches", "module_cache",
@@ -1938,6 +1985,9 @@ def collect(ctx, only=None, skip=None, quiet=False):
             ctx.failed.append(f"{name}: не удалось построить план")
             if not quiet:
                 print(f"  ! уборка {name} упала при планировании: {exc}", file=sys.stderr)
+    # Что уже убирается без вопросов (сборка, просидевшая сутки, в deep), не спрашивать.
+    taken = {canonical(i.target) for i in items if i.tier != "ask" and i.target}
+    items = [i for i in items if not (i.tier == "ask" and i.target and canonical(i.target) in taken)]
     # Пункты «с согласия» — первыми: окно подтверждения показывает верх списка.
     rank = {"ask": 0, "safe": 1, "deep": 2}
     return sorted(items, key=lambda i: (rank.get(i.tier, 3), i.approx, -i.size))
@@ -3044,15 +3094,17 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
 
 # --- Решения человека: «удалить или оставить?» -------------------------------
 #
-# Пункты уровня ask (незнакомые временные папки и кэши приложений) движок сам
-# не удаляет. Фоновый поиск складывает их в decisions.json; DiskPulse показывает
+# Пункты уровня ask (незнакомые временные папки, кэши приложений, простаивающие
+# сборки Xcode) движок сам не удаляет. Фоновый поиск складывает их в
+# decisions.json; DiskPulse показывает
 # панель у значка в строке меню («Оставить» / «Удалить»), без DiskPulse —
 # уведомление. «Удалить» → `decide --id … --approve`: все проверки заново, и
 # удаляется только тот же объект (inode), что был показан. «Оставить»
 # запоминается: снова спросим, только если папка выросла на 1 ГБ или через 30 дней.
 
 DECISIONS = os.path.join(STATE_DIR, "decisions.json")
-ASK_SWEEPS = {"tmp_ask", "caches_ask"}
+ASK_SWEEPS = {"tmp_ask", "caches_ask", "derived_ask"}
+DECISION_SCAN_EVERY = 30 * 60   # вопросы ищутся чаще, чем идёт поиск неучтённого
 DECISION_TTL = DAY
 DECISION_MAX = 3
 DECISION_FREE_GB = 30          # спрашивать, когда свободно меньше…
@@ -3074,6 +3126,11 @@ def _decision_text(item, idle):
     """(заголовок, что это, почему безопасно) — коротко, для панели DiskPulse."""
     name = os.path.basename(item.target)
     size = fmt(item.size).replace(".", ",")
+    if item.sweep == "derived_ask":
+        ws = next((d["ws"] for d in derived_projects() if d["path"] == item.target), None)
+        return ("Удалить сборку Xcode?",
+                f"Сборка проекта «{derived_label(ws)}» занимает {size}, её не открывали {age(idle)}.",
+                "Исходники не трогаются. Xcode пересоберёт её при следующем запуске за несколько минут.")
     if item.sweep == "caches_ask":
         return ("Удалить кэш приложения?",
                 f"Кэш «{name}» занимает {size} и не обновлялся {age(idle)}. "
@@ -3200,12 +3257,15 @@ def maybe_discover(state, level, now, force=False):
     if level not in ("tight", "low", "refilling", "critical") and not force:
         return None
     gap = 30 * 60 if level == "critical" else DISCOVER_EVERY
-    if now - (state.get("discovery") or {}).get("ts", 0) < gap:
+    due = now - (state.get("discovery") or {}).get("ts", 0) >= gap
+    ask = now - state.get("decisions_ts", 0) >= DECISION_SCAN_EVERY
+    if not (due or ask):
         return None
     background_priority()
-    disc = discover(budget=20, prev=state.get("discovery"))
-    state["discovery"] = disc
-    pending = pending_decision(disc)
+    disc = discover(budget=20, prev=state.get("discovery")) if due else None
+    if disc is not None:
+        state["discovery"] = disc
+    pending = disc and pending_decision(disc)
     if pending and level in ("low", "refilling", "critical") and config().get("notify", True):
         sent = state.get("discovery_notified") or {}
         if sent.get("path") != pending[1] or now - sent.get("ts", 0) >= DISCOVER_NOTIFY_EVERY:
@@ -3213,10 +3273,13 @@ def maybe_discover(state, level, now, force=False):
                    f"{fmt(pending[0])} неопознанного, крупнее всего {pending[1]}. Автоуборка такое не"
                    f" трогает — DiskPulse → «Глубже…» или `diskcare.py audit`.")
             state["discovery_notified"] = {"ts": int(now), "path": pending[1]}
-    try:
-        new = scan_decisions(free_bytes(), now)
-    except Exception:
-        new = []   # поиск решений не должен ронять тик
+    new = []
+    if ask:
+        state["decisions_ts"] = int(now)
+        try:
+            new = scan_decisions(free_bytes(), now)
+        except Exception:
+            pass   # поиск решений не должен ронять тик
     if new and not decisions_ui_alive() and config().get("notify", True):
         notify("Диск: нужно ваше решение",
                f"{new[0]['title']} {new[0]['short']} — {fmt(new[0]['bytes'])}."

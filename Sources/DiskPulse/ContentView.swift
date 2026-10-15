@@ -260,6 +260,9 @@ public struct ContentView: View {
                 .transition(.scale(scale: 0.95).combined(with: .opacity))
             }
         }
+        .onReceive(Timer.publish(every: 10, on: .main, in: .common).autoconnect()) { _ in
+            if pendingAction?.requiresPlan == true { care.refreshPlanIfStale() }
+        }
         .onExitCommand {
             if pendingAction != nil {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {

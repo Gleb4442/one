@@ -5,7 +5,7 @@ import Combine
 // «Удалить или оставить?» — панель у значка в строке меню.
 //
 // Движок сам находит то, что удалять без человека нельзя (незнакомые временные
-// папки и кэши приложений), и кладёт вопрос в decisions.json. DecisionPresenter
+// папки, кэши приложений, простаивающие сборки Xcode) и кладёт вопрос в decisions.json. DecisionPresenter
 // замечает новый вопрос и опускает из значка небольшую панель: что это, сколько
 // весит, почему удаление безопасно — и две кнопки. Панель не забирает фокус у
 // текущего окна. Сам DiskPulse ничего не удаляет: «Удалить» отправляет ответ
@@ -89,7 +89,7 @@ struct DecisionCard: View {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(Color.dpRaised)
                     .frame(width: 32, height: 32)
-                Image(systemName: decision.sweep == "caches_ask" ? "shippingbox" : "folder.badge.questionmark")
+                Image(systemName: Self.icon(decision.sweep))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.primary)
             }
@@ -116,6 +116,14 @@ struct DecisionCard: View {
                 .foregroundColor(.secondary)
                 .help("Спросить позже")
             }
+        }
+    }
+
+    static func icon(_ sweep: String) -> String {
+        switch sweep {
+        case "caches_ask": return "shippingbox"
+        case "derived_ask": return "hammer"
+        default: return "folder.badge.questionmark"
         }
     }
 

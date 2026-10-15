@@ -253,6 +253,9 @@ check("команда с /var/… узнаётся для /private/var/…",
 # --- 7в. решения человека: очередь, «оставить», «удалить» --------------------
 CACHES = os.path.join(box, "Caches"); os.mkdir(CACHES)
 dc.CACHES = CACHES
+DD = os.path.join(box, "DerivedData"); os.mkdir(DD)
+dc.DERIVED = DD   # поиск решений не видит настоящих сборок Xcode этого Mac
+dc.ALLOWED.append(dc._glob_re(DD + "/*"))
 dc.ALLOWED.append(dc._glob_re(CACHES + "/*"))
 dc.CACHE_ASK_MIN = 1
 dc.DECISION_MAX = 20   # в песочнице кандидатов больше трёх
@@ -318,6 +321,54 @@ for x in d["pending"]:
 dc._write_atomic(dc.DECISIONS, json.dumps(d))
 oid = next(x["id"] for x in d["pending"] if x["path"] == old_cache)
 check("устаревшее «удалить» — отказ, папка цела", raises(dc.Refused, lambda: dc.answer_decision(oid, True)) and os.path.exists(old_cache))
+
+# --- 7в. сборка Xcode живого проекта: спросить после 6 ч тишины -------------
+import plistlib, datetime as _dt
+dc.DERIVED_ASK_MIN = 1
+def project(name, wt_name, accessed_h, wt_fresh=False, ws_exists=True):
+    wt = os.path.join(box, "Repo", ".claude", "worktrees", wt_name)
+    ws = os.path.join(wt, "App.xcodeproj")
+    if ws_exists:
+        make(f"{ws}/project.pbxproj"); age_tree(wt)
+        if wt_fresh:
+            os.utime(wt, None)
+    dd = os.path.join(DD, name)
+    make(f"{dd}/Build/Products/blob", b"d" * 65536)
+    with open(f"{dd}/info.plist", "wb") as fh:
+        plistlib.dump({"WorkspacePath": ws, "LastAccessedDate":
+                       _dt.datetime.utcnow() - _dt.timedelta(hours=accessed_h)}, fh)
+    age_tree(dd, time.time() - accessed_h * H)
+    return dd, wt
+idle_dd, idle_wt = project("App-idle", "quiet", 10)
+fresh_dd, _ = project("App-fresh", "busy-work", 10, wt_fresh=True)
+recent_dd, _ = project("App-recent", "recent", 2)
+gone_dd, _ = project("App-gone", "gone", 10, ws_exists=False)
+held_dd, held_wt = project("App-held", "held", 10)
+asks = list(dc.sweep_derived_ask(FakeCtx(FakeLive(busy=[held_wt]), ask=True)))
+targets = {i.target for i in asks}
+check("сборка: тихий воркtree 10 ч — вопрос с путём", idle_dd in targets and all(i.tier == "ask" for i in asks))
+check("сборка: свежая работа в воркtree, открыта 2 ч назад, проекта нет, воркtree занят — не спрашивать",
+      not targets & {fresh_dd, recent_dd, gone_dd, held_dd})
+built_dd, _ = project("App-built", "built", 10)
+make(f"{built_dd}/Logs/Build/LogStoreManifest.plist")   # только что собирали
+with patch.object(dc, "recently_written", return_value=None):   # огромная сборка: обход не успел
+    huge = {i.target for i in dc.sweep_derived_ask(FakeCtx(FakeLive(busy=[held_wt]), ask=True))}
+check("сборка: свежий лог сборки — не спрашивать; обход не успел — решают метки Xcode",
+      built_dd not in huge and idle_dd in huge)
+check("сборка: без флага ask не предлагается",
+      not [i for i in dc.collect(FakeCtx(ask=False), only={"derived_ask"}, quiet=True)])
+deep_idle_dd, _ = project("App-day", "day", 30)
+both = dc.collect(FakeCtx(deep=True, ask=True), only={"derived_idle", "derived_ask"}, quiet=True)
+check("сборка: что deep уберёт сам, не спрашивается второй раз",
+      [i.tier for i in both if i.target == deep_idle_dd] == ["deep"])
+dc._write_atomic(dc.DECISIONS, "{}")
+dc.scan_decisions(10 * GB, ctx=FakeCtx(FakeLive(busy=[held_wt]), ask=True))
+dd_dec = next((x for x in dc.load_decisions()["pending"] if x["path"] == os.path.realpath(idle_dd)), None)
+check("сборка: в очереди решений с названием проекта",
+      dd_dec and dd_dec["title"] == "Удалить сборку Xcode?" and "Repo · quiet" in dd_dec["explain"])
+res = dc.answer_decision(dd_dec["id"], True)
+check("сборка: «удалить» убирает сборку, проект цел",
+      res["ok"] and not os.path.exists(idle_dd) and os.path.exists(f"{idle_wt}/App.xcodeproj/project.pbxproj"))
 
 # --- 7г. кто покажет вопрос: панель DiskPulse или уведомление
 check("нет отметки панели — спросим уведомлением", not dc.decisions_ui_alive())

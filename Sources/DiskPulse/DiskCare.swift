@@ -161,6 +161,8 @@ public final class DiskCareBridge: ObservableObject {
     /// Решения, которых движок ждёт от человека; новые показывает DecisionPresenter.
     @Published public private(set) var decisions: [DiskDecision] = []
     private var planGeneration = UUID()
+    private struct PlanRequest { let deep: Bool; let only: [String]; let cachePaths: [String] }
+    private var planRequest: PlanRequest?
 
     private var scriptsDir: String { EngineConfig.engineDir }
     private var script: String { "\(scriptsDir)/diskcare.py" }
@@ -299,10 +301,13 @@ public final class DiskCareBridge: ObservableObject {
         }
     }
 
-    public func preparePlan(deep: Bool = false, only: [String] = [], cachePaths: [String] = []) {
+    public func preparePlan(deep: Bool = false, only: [String] = [], cachePaths: [String] = [],
+                            keepShown: Bool = false) {
         let generation = UUID()
         planGeneration = generation
-        plan = nil; planError = nil; isPlanning = true
+        planRequest = PlanRequest(deep: deep, only: only, cachePaths: cachePaths)
+        if !keepShown { plan = nil }
+        planError = nil; isPlanning = true
         var args = [script, "plan", "--trigger", "app", "--json", "--budget", "40"]
         if deep { args.append("--deep") }
         if !only.isEmpty { args += ["--only", only.joined(separator: ",")] }
@@ -325,7 +330,15 @@ public final class DiskCareBridge: ObservableObject {
     }
 
     public func resetPlan() {
-        planGeneration = UUID(); plan = nil; planError = nil; isPlanning = false
+        planGeneration = UUID(); plan = nil; planError = nil; isPlanning = false; planRequest = nil
+    }
+
+    /// Движок принимает план не старше 2 минут. Пока окно подтверждения открыто,
+    /// устаревающий план перепроверяется сам — старый виден, кнопка ждёт новый.
+    public func refreshPlanIfStale() {
+        guard let request = planRequest, let plan, !isPlanning, !isCleaning, planError == nil,
+              Date().timeIntervalSince1970 - plan.updated_epoch > 100 else { return }
+        preparePlan(deep: request.deep, only: request.only, cachePaths: request.cachePaths, keepShown: true)
     }
 
     public func setAutoDeep(_ on: Bool) {
