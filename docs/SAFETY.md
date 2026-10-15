@@ -29,6 +29,12 @@ Two more roots are allowed besides your home and temp folder: `/private/tmp` and
 - **ask** — large unknown folders in `/private/tmp` (idle a day, unused, no sockets, no git). Never automatic: they appear first in the «Глубже…» preview and go only after you confirm it, or via `clean --ask --ask-path <dir>` naming each folder.
 - Your data and other programs' data is never deleted. `diskcare.py audit` and `diskcare.py discover` only *show* it so you can decide.
 
+## Asking you, automatically
+
+When space runs low (under 30 GiB, or a candidate is over 5 GiB), the background pass collects **ask** candidates — unknown `/private/tmp` folders and app caches in `~/Library/Caches` (≥ 1 GiB, not updated for 3 days, not open, no sockets or git, never `com.apple.*` or package stores) — into `decisions.json`. DiskPulse drops a small panel from its menu-bar icon: what it is, size, path, why it is considered safe, **Keep** / **Delete**. The panel does not take focus. Without DiskPulse you get a notification.
+
+**Delete** re-runs every check and removes only the same object (device and inode) you were shown; a replaced or expired item is refused and nothing is touched. **Keep** is remembered: you are asked again only if the folder grows by 1 GiB or after 30 days. Both answers are written to the journal.
+
 ## What was removed
 
 Every completed item is written to `~/Library/Logs/diskcare-removed.jsonl` with time, trigger, reason, size, approval and paths. `diskcare.py history` prints it. Deleted bytes cannot be brought back — that is why everything automatic is rebuildable and everything else waits for you.

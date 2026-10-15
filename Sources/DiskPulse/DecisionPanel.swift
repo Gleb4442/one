@@ -1,0 +1,317 @@
+import SwiftUI
+import AppKit
+import Combine
+
+// «Удалить или оставить?» — панель у значка в строке меню.
+//
+// Движок сам находит то, что удалять без человека нельзя (незнакомые временные
+// папки и кэши приложений), и кладёт вопрос в decisions.json. DecisionPresenter
+// замечает новый вопрос и опускает из значка небольшую панель: что это, сколько
+// весит, почему удаление безопасно — и две кнопки. Панель не забирает фокус у
+// текущего окна. Сам DiskPulse ничего не удаляет: «Удалить» отправляет ответ
+// движку, тот всё перепроверяет и удаляет только тот же объект, что был показан.
+
+enum DecisionState: Equatable {
+    case ask
+    case working
+    case done(String)
+    case failed(String)
+}
+
+struct DecisionCard: View {
+    let decision: DiskDecision
+    var state: DecisionState = .ask
+    var more: Int = 0
+    var onKeep: () -> Void = {}
+    var onDelete: () -> Void = {}
+    var onLater: () -> Void = {}
+    var onReveal: () -> Void = {}
+
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            header
+
+            Text(decision.explain)
+                .font(.system(size: 12))
+                .foregroundColor(.primary.opacity(0.88))
+                .lineSpacing(1.5)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .center, spacing: 8) {
+                Text(decision.short)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(.primary.opacity(0.8))
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button(action: onReveal) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(.secondary)
+                .help("Показать в Finder")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Color.dpRaised.opacity(0.55))
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "checkmark.shield")
+                    .font(.system(size: 11))
+                Text(decision.safe)
+                    .font(.system(size: 10.5))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .foregroundColor(.secondary)
+
+            footer
+        }
+        .padding(16)
+        .frame(width: 340)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color.dpSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.white.opacity(scheme == .dark ? 0.08 : 0.35), lineWidth: 0.5)
+        )
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.dpRaised)
+                    .frame(width: 32, height: 32)
+                Image(systemName: decision.sweep == "caches_ask" ? "shippingbox" : "folder.badge.questionmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.primary)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Circle().fill(Color.dpSignal).frame(width: 5, height: 5)
+                    Text("DiskPulse · нужно ваше решение" + (more > 0 ? " · ещё \(more)" : ""))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(.secondary)
+                }
+                Text(decision.title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.primary)
+            }
+            Spacer(minLength: 0)
+            if state == .ask {
+                Button(action: onLater) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .frame(width: 20, height: 20)
+                        .background(Circle().fill(Color.dpRaised))
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(.secondary)
+                .help("Спросить позже")
+            }
+        }
+    }
+
+    /// Как в тексте движка: двоичные гигабайты, «2,1 ГБ».
+    static func size(_ bytes: Int64) -> String {
+        let gb = Double(bytes) / 1_073_741_824
+        let text = gb >= 1 ? String(format: "%.1f ГБ", gb) : String(format: "%.0f МБ", gb * 1024)
+        return text.replacingOccurrences(of: ".", with: ",")
+    }
+
+    @ViewBuilder private var footer: some View {
+        switch state {
+        case .ask:
+            HStack(spacing: 8) {
+                Button("Оставить", action: onKeep)
+                    .buttonStyle(PulseButtonStyle(prominent: false, height: 32))
+                Button("Удалить · " + Self.size(decision.bytes), action: onDelete)
+                    .buttonStyle(PulseButtonStyle(prominent: true, height: 32))
+            }
+        case .working:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Проверяю ещё раз и удаляю…")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+            }
+            .frame(height: 32)
+        case .done(let message):
+            HStack(spacing: 7) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundColor(.primary)
+                Text(message)
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .frame(height: 32)
+        case .failed(let message):
+            VStack(alignment: .leading, spacing: 8) {
+                Text(message)
+                    .font(.system(size: 11))
+                    .foregroundColor(.dpSignal)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Закрыть", action: onLater)
+                    .buttonStyle(PulseButtonStyle(prominent: false, height: 30))
+            }
+        }
+    }
+}
+
+/// Панель без фокуса: клик по кнопке не уводит из текущего окна.
+final class DecisionWindow: NSPanel {
+    init() {
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 340, height: 260),
+                   styleMask: [.borderless, .nonactivatingPanel],
+                   backing: .buffered, defer: false)
+        isFloatingPanel = true
+        level = .statusBar
+        backgroundColor = .clear
+        isOpaque = false
+        hasShadow = true
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        becomesKeyOnlyIfNeeded = true
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    }
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class DecisionPresenter {
+    private let care: DiskCareBridge
+    private let anchor: () -> NSStatusBarButton?
+    private let window = DecisionWindow()
+    private var current: DiskDecision?
+    private var state: DecisionState = .ask
+    /// «Спросить позже»: id → когда спросить снова (только в памяти, до перезапуска).
+    private var snoozed: [String: Date] = [:]
+    private var subscription: AnyCancellable?
+    private var retry: Task<Void, Never>?
+
+    static let snooze: TimeInterval = 2 * 3600
+
+    init(care: DiskCareBridge, anchor: @escaping () -> NSStatusBarButton?) {
+        self.care = care
+        self.anchor = anchor
+        subscription = care.$decisions
+            .receive(on: RunLoop.main)
+            .sink { [weak self] list in self?.update(list) }
+        // Отложенные вопросы возвращаются сами, даже если файл не менялся.
+        retry = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 300_000_000_000)
+                guard let self else { break }
+                self.update(self.care.decisions)
+            }
+        }
+    }
+
+    private func update(_ list: [DiskDecision]) {
+        if let current {
+            switch state {
+            case .working, .done, .failed:
+                return   // идёт ответ — не перебивать
+            case .ask:
+                if let fresh = list.first(where: { $0.id == current.id }), fresh.isFresh { return }
+                hide()   // вопрос снят (истёк, ответили из терминала)
+            }
+        }
+        let now = Date()
+        guard let next = list.first(where: { $0.isFresh && (snoozed[$0.id] ?? .distantPast) <= now }) else { return }
+        show(next, waiting: list.count - 1)
+    }
+
+    private func show(_ decision: DiskDecision, waiting: Int) {
+        current = decision
+        state = .ask
+        render(more: max(0, waiting))
+        place()
+        window.alphaValue = 0
+        window.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.2
+            window.animator().alphaValue = 1
+        }
+    }
+
+    private func render(more: Int = 0) {
+        guard let decision = current else { return }
+        let card = DecisionCard(
+            decision: decision, state: state, more: more,
+            onKeep: { [weak self] in self?.respond(delete: false) },
+            onDelete: { [weak self] in self?.respond(delete: true) },
+            onLater: { [weak self] in self?.later() },
+            onReveal: { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: decision.path)]) })
+        let host = NSHostingView(rootView: card)
+        host.frame.size = host.fittingSize
+        window.contentView = host
+        window.setContentSize(host.fittingSize)
+        place()
+    }
+
+    /// Под значком, правым краем не за экран.
+    private func place() {
+        let size = window.frame.size
+        guard let button = anchor(), let bar = button.window else {
+            if let screen = NSScreen.main?.visibleFrame {
+                window.setFrameOrigin(NSPoint(x: screen.maxX - size.width - 12, y: screen.maxY - size.height - 8))
+            }
+            return
+        }
+        let rect = bar.convertToScreen(button.convert(button.bounds, to: nil))
+        var origin = NSPoint(x: rect.midX - size.width / 2, y: rect.minY - size.height - 6)
+        if let screen = (bar.screen ?? NSScreen.main)?.visibleFrame {
+            origin.x = min(max(origin.x, screen.minX + 8), screen.maxX - size.width - 8)
+        }
+        window.setFrameOrigin(origin)
+    }
+
+    private func respond(delete: Bool) {
+        guard let decision = current else { return }
+        if !delete {
+            care.answer(decision, delete: false) { _ in }
+            hide()
+            update(care.decisions.filter { $0.id != decision.id })
+            return
+        }
+        state = .working
+        render()
+        care.answer(decision, delete: true) { [weak self] reply in
+            guard let self, self.current?.id == decision.id else { return }
+            if reply.ok {
+                self.state = .done("Удалено — освобождено ≈" + DecisionCard.size(reply.freed ?? decision.bytes))
+                self.render()
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard let self, self.current?.id == decision.id else { return }
+                    self.hide()
+                    self.update(self.care.decisions)
+                }
+            } else {
+                self.state = .failed("Не удалено: " + (reply.reason ?? "движок отказал") + ". Ничего не тронуто.")
+                self.render()
+            }
+        }
+    }
+
+    private func later() {
+        if let id = current?.id, state == .ask { snoozed[id] = Date().addingTimeInterval(Self.snooze) }
+        hide()
+        update(care.decisions)
+    }
+
+    private func hide() {
+        current = nil
+        state = .ask
+        window.orderOut(nil)
+    }
+}

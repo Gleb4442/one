@@ -246,6 +246,75 @@ live.procs = [(1, 1, 10, "tool --cache /var/folders/ab/cd/X/com.x.code_sign_clon
 check("команда с /var/… узнаётся для /private/var/…",
       live.cmd_mentions("/private/var/folders/ab/cd/X/com.x.code_sign_clone/code_sign_clone.Q"))
 
+# --- 7в. решения человека: очередь, «оставить», «удалить» --------------------
+CACHES = os.path.join(box, "Caches"); os.mkdir(CACHES)
+dc.CACHES = CACHES
+dc.ALLOWED.append(dc._glob_re(CACHES + "/*"))
+dc.CACHE_ASK_MIN = 1
+dc.DECISION_MAX = 20   # в песочнице кандидатов больше трёх
+big_cache = os.path.join(CACHES, "com.example.Big"); make(f"{big_cache}/blob", b"c" * 65536); age_tree(big_cache)
+sys_cache = os.path.join(CACHES, "com.apple.Something"); make(f"{sys_cache}/blob", b"c" * 65536); age_tree(sys_cache)
+fresh_cache = os.path.join(CACHES, "com.example.Fresh"); make(f"{fresh_cache}/blob", b"c" * 65536)
+busy_cache = os.path.join(CACHES, "com.example.Busy"); make(f"{busy_cache}/blob", b"c" * 65536); age_tree(busy_cache)
+cache_items = list(dc.sweep_caches_ask(FakeCtx(FakeLive(busy=[busy_cache]), ask=True)))
+names = " | ".join(i.desc for i in cache_items)
+check("кэш: старый незнакомый — пункт ask с путём",
+      any(i.target == big_cache and i.tier == "ask" for i in cache_items))
+check("кэш: системный, свежий и занятый — не предлагаются",
+      "com.apple" not in names and "Fresh" not in names and "Busy" not in names)
+check("кэш: Library/Caches com.apple.* закрыт ключами",
+      not (dc.permitted(dc.H("Library/Caches/com.apple.Safari")) and dc.second_key(dc.H("Library/Caches/com.apple.Safari"))))
+
+def scan(free=10 * GB):
+    return dc.scan_decisions(free, ctx=FakeCtx(FakeLive(busy=[busy_cache]), ask=True))
+
+new = scan()
+pend = dc.load_decisions()["pending"]
+check("решения: кандидаты попали в очередь с объяснением",
+      new and all(x["title"] and x["explain"] and x["safe"] and x["identity"] for x in pend))
+check("решения: повторный поиск не создаёт новых", scan() == [])
+check("решения: при 50 ГБ свободно мелочь не спрашивается",
+      (lambda: (dc._write_atomic(dc.DECISIONS, "{}"), dc.scan_decisions(50 * GB, ctx=FakeCtx(ask=True)))[1])() == [])
+scan()
+cache_dec = next(x for x in dc.load_decisions()["pending"] if x["path"] == big_cache)
+check("решение: незнакомый id — отказ", raises(dc.Refused, lambda: dc.answer_decision("nope", True)))
+dc.answer_decision(cache_dec["id"], False)
+check("«оставить»: убрано из очереди, запомнено", not any(x["path"] == big_cache for x in dc.load_decisions()["pending"])
+      and big_cache in dc.load_decisions()["declined"] and os.path.exists(big_cache))
+scan()
+check("«оставить»: снова не спрашивается", not any(x["path"] == big_cache for x in dc.load_decisions()["pending"]))
+check("«оставить» — в журнале", any(r.get("kept") for r in dc.read_journal(days=1)))
+dc.DECLINE_REGROW = 1
+make(f"{big_cache}/more", b"m" * 65536); age_tree(big_cache)
+scan()
+check("выросло — спросит снова", any(x["path"] == big_cache for x in dc.load_decisions()["pending"]))
+dc.DECLINE_REGROW = dc.GB
+
+# «удалить»: настоящий decide — свежий lsof/ps, все проверки, удаляется тот же inode
+target = next(x for x in dc.load_decisions()["pending"] if x["path"] == big_cache)
+res = dc.answer_decision(target["id"], True)
+check("«удалить»: удалено, освобождено > 0", res["ok"] and not os.path.exists(big_cache) and res["freed"] > 0)
+check("после решения фильтр путей сброшен", dc.ASK_PATHS is None)
+row = [r for r in dc.read_journal(days=1) if r.get("sweep") == "caches_ask" and not r.get("kept")][-1]
+check("«удалить»: журнал — подтверждено человеком, путь", row["approved"] is True and row["trigger"] == "decision"
+      and row["paths"] and "com.example.Big" in row["paths"][0])
+# подмена после показа: тот же путь, другой объект — не удаляется
+swap = os.path.join(CACHES, "com.example.Swap"); make(f"{swap}/blob", b"s" * 65536); age_tree(swap)
+scan()
+sw = next(x for x in dc.load_decisions()["pending"] if x["path"] == swap)
+os.rename(swap, swap + "-orig"); make(f"{swap}/blob", b"t" * 65536); age_tree(swap)
+res = dc.answer_decision(sw["id"], True)
+check("подменённая папка не удалена", not res["ok"] and os.path.exists(f"{swap}/blob") and os.path.exists(swap + "-orig"))
+# устаревшее решение
+old_cache = os.path.join(CACHES, "com.example.Old"); make(f"{old_cache}/blob", b"o" * 65536); age_tree(old_cache)
+scan()
+d = dc.load_decisions()
+for x in d["pending"]:
+    x["expires"] = 1
+dc._write_atomic(dc.DECISIONS, json.dumps(d))
+oid = next(x["id"] for x in d["pending"] if x["path"] == old_cache)
+check("устаревшее «удалить» — отказ, папка цела", raises(dc.Refused, lambda: dc.answer_decision(oid, True)) and os.path.exists(old_cache))
+
 # --- 8. ручной clean --ask без поимённого согласия — отказ ---------------------
 engine = _engine.ENGINE
 env = dict(os.environ)

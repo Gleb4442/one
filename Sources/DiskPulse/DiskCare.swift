@@ -67,6 +67,31 @@ public struct DiskCareStatus: Decodable, Sendable {
 
 private struct BusyReply: Decodable { let busy: Bool; let error: String? }
 
+/// Вопрос движка человеку: «удалить или оставить?» (decisions.json).
+public struct DiskDecision: Decodable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let sweep: String
+    public let path: String
+    public let short: String
+    public let bytes: Int64
+    public let idle_s: Int
+    public let title: String
+    public let explain: String
+    public let safe: String
+    public let expires: Double
+
+    public var isFresh: Bool { expires > Date().timeIntervalSince1970 }
+}
+
+private struct DecisionsFile: Decodable { let pending: [DiskDecision]? }
+
+public struct DecisionReply: Decodable, Sendable {
+    public let ok: Bool
+    public let freed: Int64?
+    public let reason: String?
+    public let kept: String?
+}
+
 public struct CleanupPlan: Decodable, Sendable {
     public struct Item: Decodable, Sendable, Identifiable {
         public var id: String { sweep + description }
@@ -129,6 +154,8 @@ public final class DiskCareBridge: ObservableObject {
     @Published public private(set) var plan: CleanupPlan?
     @Published public private(set) var isPlanning = false
     @Published public private(set) var planError: String?
+    /// Решения, которых движок ждёт от человека; новые показывает DecisionPresenter.
+    @Published public private(set) var decisions: [DiskDecision] = []
     private var planGeneration = UUID()
 
     private var scriptsDir: String { EngineConfig.engineDir }
@@ -150,6 +177,10 @@ public final class DiskCareBridge: ObservableObject {
         "spm_dedupe": "дубли SPM",
         "worktree_caches": ".build/node_modules",
         "nsird": "NSIRD_*",
+        "sign_clones": "копии приложений (подпись)",
+        "tmp_builds": "сборки в /private/tmp",
+        "tmp_ask": "временные папки (с согласия)",
+        "caches_ask": "кэши приложений (с согласия)",
     ]
 
     private var pollTask: Task<Void, Never>?
@@ -177,9 +208,43 @@ public final class DiskCareBridge: ObservableObject {
     }
 
     public func loadFromDisk() {
+        loadDecisions()
         guard let data = FileManager.default.contents(atPath: statusPath),
               let s = try? JSONDecoder().decode(DiskCareStatus.self, from: data) else { return }
         status = s
+    }
+
+    private func loadDecisions() {
+        let path = "\(EngineConfig.stateDir)/decisions.json"
+        let fresh = (FileManager.default.contents(atPath: path)
+            .flatMap { try? JSONDecoder().decode(DecisionsFile.self, from: $0) }?.pending ?? [])
+            .filter(\.isFresh)
+        if fresh != decisions { decisions = fresh }
+    }
+
+    /// Ответ на вопрос движка. Удаление движок перепроверяет целиком (кто держит,
+    /// свежие записи, тот же объект) и пишет в журнал «подтверждено человеком».
+    public func answer(_ decision: DiskDecision, delete: Bool,
+                       done: @escaping @MainActor (DecisionReply) -> Void) {
+        guard !engineMissing else {
+            done(DecisionReply(ok: false, freed: nil, reason: "Движок не найден", kept: nil)); return
+        }
+        let args = [script, "decide", "--id", decision.id, delete ? "--approve" : "--decline"]
+        Task.detached(priority: .userInitiated) {
+            let reply: DecisionReply
+            do {
+                let out = try Self.runPython(args, timeout: 420)
+                reply = (try? JSONDecoder().decode(DecisionReply.self, from: out))
+                    ?? DecisionReply(ok: false, freed: nil, reason: "Движок ответил непонятно", kept: nil)
+            } catch {
+                reply = DecisionReply(ok: false, freed: nil, reason: error.localizedDescription, kept: nil)
+            }
+            await MainActor.run {
+                self.loadFromDisk()
+                if delete, reply.ok { DiskScanner.shared.invalidateFolderMeasurements() }
+                done(reply)
+            }
+        }
     }
 
     /// Свежий статус (ps + statfs, ~0,3 с) — при открытии панели.

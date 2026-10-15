@@ -260,6 +260,7 @@ ALLOWED = [_glob_re(p) for p in [
     "**/.claude/worktrees/*/*/*/node_modules",
     SHARED_TMP + "/*/*",                 # части сборок в /private/tmp (tmp_builds)
     SHARED_TMP + "/*",                   # временная папка целиком — только с согласия (tmp_ask)
+    H("Library/Caches/*"),               # кэш приложения целиком — только с согласия (caches_ask)
 ] + ([SIGN_CLONES + "/*.code_sign_clone/code_sign_clone.*"] if SIGN_CLONES else [])]
 
 # Контекст сессий и чужие данные. Префиксы: сам путь и всё под ним.
@@ -294,6 +295,7 @@ PROTECTED_RE = [_glob_re(p) for p in [
     SHARED_TMP + "/com.apple.*", SHARED_TMP + "/com.apple.*/**",
     SHARED_TMP + "/.*", SHARED_TMP + "/.*/**",
     SHARED_TMP + "/*/SourcePackages",              # SPM-чекауты с .git — не трогаем
+    H("Library/Caches/com.apple.*"), H("Library/Caches/com.apple.*/**"),   # системные кэши macOS
 ]]
 
 
@@ -511,7 +513,8 @@ def read_journal(days=7):
 
 
 def journal_line(r):
-    who = "подтверждено человеком" if r.get("approved") else r.get("trigger", "?")
+    who = ("человек ответил «оставить»" if r.get("kept") else
+           "подтверждено человеком" if r.get("approved") else r.get("trigger", "?"))
     where = (r.get("paths") or ["(командой)"])[0] + (f" и ещё {r['n_paths'] - 1}" if r.get("n_paths", 0) > 1 else "")
     return f"{r.get('ts')} {('≈' if r.get('approximate') else '') + fmt(r.get('bytes'))} [{r.get('sweep')}, {who}] {r.get('why')} — {where}"
 
@@ -691,7 +694,8 @@ def safety_selftest():
                os.path.join(SHARED_TMP, "com.apple.x"), os.path.join(SHARED_TMP, ".X11-unix"),
                os.path.join(SHARED_TMP, "b", "SourcePackages"), "/private/var/folders", _USER_VAR,
                SIGN_CLONES, SIGN_CLONES and os.path.join(SIGN_CLONES, "com.x.code_sign_clone"),
-               SIGN_CLONES and os.path.join(SIGN_CLONES, "com.x.Data")]
+               SIGN_CLONES and os.path.join(SIGN_CLONES, "com.x.Data"),
+               H("Library/Caches"), H("Library/Caches/com.apple.Safari"), H("Library/Caches/com.apple.x/y")]
     refuse = [p for p in refuse if p]
     if CURRENT_JOB:
         refuse += [CURRENT_JOB, os.path.join(CURRENT_JOB, "tmp")]
@@ -1088,11 +1092,12 @@ class Ctx:
 
 
 class Item:
-    __slots__ = ("sweep", "tier", "desc", "size", "action", "approx")
+    __slots__ = ("sweep", "tier", "desc", "size", "action", "approx", "target")
 
-    def __init__(self, sweep, tier, desc, size, action, approx=False):
+    def __init__(self, sweep, tier, desc, size, action, approx=False, target=None):
         self.sweep, self.tier, self.desc = sweep, tier, desc
         self.size, self.action, self.approx = size, action, approx
+        self.target = target   # один путь пункта — для решений человека
 
 
 # --- Уборки: safe -----------------------------------------------------------
@@ -1821,7 +1826,57 @@ def sweep_tmp_ask(ctx):
         idle = ctx.now - newest_mtime(root)
         yield Item("tmp_ask", "ask",
                    f"с вашего согласия: временная папка {short(root)} — назначение неизвестно,"
-                   f" не трогали {age(idle)}", size, lambda p=root: remove(p))
+                   f" не трогали {age(idle)}", size, lambda p=root: remove(p), target=root)
+
+
+CACHES = H("Library/Caches")
+CACHE_ASK_MIN = GB
+CACHE_IDLE = 3 * DAY
+# Кэши, которые уже ведут другие уборки или которые трогать нельзя.
+CACHE_SKIP = {"Homebrew", "Google", "BraveSoftware", "Firefox", "go-build", "com.microsoft.VSCode.ShipIt",
+              "CloudKit", "GeoServices", "FamilyCircle", "PassKit", "SiriTTS", "Metadata"}
+
+
+def sweep_caches_ask(ctx):
+    """Крупные незнакомые кэши приложений (~/Library/Caches/<приложение>) — только
+    с согласия человека. По правилам Apple содержимое Caches приложение обязано
+    пересоздать само, но движок этих приложений не знает, поэтому не удаляет
+    без «да». Условия: своё, ≥ 1 ГБ, не обновлялось 3 дня, никем не открыто,
+    без сокетов и git, не системное и не склад пакетов."""
+    try:
+        entries = sorted(os.scandir(CACHES), key=lambda e: e.name)
+    except OSError:
+        return
+    known = _known_paths()
+    for e in entries:
+        p = os.path.realpath(e.path)
+        if ASK_PATHS is not None and p not in ASK_PATHS:
+            continue
+        if e.name in CACHE_SKIP or e.name.startswith("com.apple.") or e.name.startswith("."):
+            continue
+        try:
+            st = e.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            continue
+        if any(k == p or k.startswith(p + "/") or p.startswith(k + "/") for k in known):
+            continue   # склад SPM, Homebrew и прочее известное — не сюда
+        if not permitted(p) or not second_key(p):
+            continue
+        if ctx.live.busy(p) or ctx.live.cmd_mentions(p):
+            continue
+        if recently_written(p, window=CACHE_IDLE, limit=60000) is not False:
+            continue
+        size = du(p, timeout=30)
+        if size < CACHE_ASK_MIN:
+            continue
+        if _special_inside(p, time.monotonic() + 3) is not False:
+            continue
+        idle = ctx.now - newest_mtime(p)
+        yield Item("caches_ask", "ask",
+                   f"с вашего согласия: кэш {e.name} — движку незнакомый, не обновлялся {age(idle)}",
+                   size, lambda p=p: remove(p), target=p)
 
 
 # Порядок = порядок исполнения. В --emergency сначала самое крупное и быстрое.
@@ -1843,6 +1898,7 @@ SWEEPS = [
     ("worktree_caches",   "deep", sweep_worktree_caches,   set()),
     ("nsird",             "safe", sweep_nsird,             {"long"}),
     ("tmp_ask",           "ask",  sweep_tmp_ask,           set()),
+    ("caches_ask",        "ask",  sweep_caches_ask,        set()),
 ]
 EMERGENCY_ORDER = ["jobs_tmp", "sign_clones", "tmp_builds", "derived_orphans", "sims", "derived_idle", "pif",
                    "docker", "coredevice_deltas", "worktree_caches", "module_cache",
@@ -2430,6 +2486,7 @@ SWEEP_LABELS = {
     "sign_clones": "брошенные копии приложений (подпись)",
     "tmp_builds": "сборки в /private/tmp",
     "tmp_ask": "временные папки (с согласия)",
+    "caches_ask": "кэши приложений (с согласия)",
 }
 
 BUILD_RX = re.compile(r"(^|/)xcodebuild\s|(^|/)swift-build\s")
@@ -2595,6 +2652,11 @@ class Lock:
     def __init__(self):
         self.fh = None
         self.error = None
+
+    def release(self):
+        if self.fh:
+            self.fh.close()   # закрытие снимает flock
+            self.fh = None
 
     def acquire(self):
         import errno
@@ -2914,7 +2976,8 @@ def refresh_status(state, note=None, running=None, procs=None, jobs=None):
 
 
 def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
-              only=None, skip=None, quiet=True, cache_paths=None, approved_plan=None, ask=False):
+              only=None, skip=None, quiet=True, cache_paths=None, approved_plan=None, ask=False,
+              approved_identities=None):
     """Чистка с записью в статус. Блокировку берёт вызывающий."""
     assert_config()
     refresh_status(state, running={"trigger": trigger,
@@ -2939,6 +3002,10 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
         # Use identities from the displayed plan, not identities of replacement objects.
         APPROVED_IDENTITIES = {p: tuple(v) for p, v in approved_plan.get("identities", {}).items()}
         MEASURED_IDENTITIES.update(APPROVED_IDENTITIES)
+    if approved_identities is not None:
+        # Решение человека: удалить можно только показанный ему объект — тот же inode.
+        APPROVED_IDENTITIES = {canonical(p): tuple(v) for p, v in approved_identities.items()}
+        MEASURED_IDENTITIES.update(APPROVED_IDENTITIES)
     DRY_RUN = False
     if not quiet:
         print(f"Удаляю {len(items)} пунктов…")
@@ -2953,6 +3020,147 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
     return ctx, results, free_after, status
 
 
+# --- Решения человека: «удалить или оставить?» -------------------------------
+#
+# Пункты уровня ask (незнакомые временные папки и кэши приложений) движок сам
+# не удаляет. Фоновый поиск складывает их в decisions.json; DiskPulse показывает
+# панель у значка в строке меню («Оставить» / «Удалить»), без DiskPulse —
+# уведомление. «Удалить» → `decide --id … --approve`: все проверки заново, и
+# удаляется только тот же объект (inode), что был показан. «Оставить»
+# запоминается: снова спросим, только если папка выросла на 1 ГБ или через 30 дней.
+
+DECISIONS = os.path.join(STATE_DIR, "decisions.json")
+ASK_SWEEPS = {"tmp_ask", "caches_ask"}
+DECISION_TTL = DAY
+DECISION_MAX = 3
+DECISION_FREE_GB = 30          # спрашивать, когда свободно меньше…
+DECISION_BIG = 5 * GB          # …или кандидат очень крупный
+DECLINE_REGROW = GB
+DECLINE_FORGET = 30 * DAY
+
+
+def load_decisions():
+    d = _read_json(DECISIONS, {})
+    if not isinstance(d.get("pending"), list):
+        d["pending"] = []
+    if not isinstance(d.get("declined"), dict):
+        d["declined"] = {}
+    return d
+
+
+def _decision_text(item, idle):
+    """(заголовок, что это, почему безопасно) — коротко, для панели DiskPulse."""
+    name = os.path.basename(item.target)
+    size = fmt(item.size).replace(".", ",")
+    if item.sweep == "caches_ask":
+        return ("Удалить кэш приложения?",
+                f"Кэш «{name}» занимает {size} и не обновлялся {age(idle)}. "
+                f"Движок не знает это приложение, поэтому спрашивает.",
+                "Никто его не держит открытым. Приложение пересоздаст кэш при следующем запуске.")
+    return ("Удалить временную папку?",
+            f"Во временной папке «{name}» лежит {size}, её не трогали {age(idle)}. "
+            f"Чья она, движок не знает, поэтому спрашивает.",
+            "Не открыта ни одной программой, внутри нет git и сокетов. Удаляется навсегда.")
+
+
+def scan_decisions(free, now=None, ctx=None):
+    """Кандидаты ask → очередь решений. Только читает файлы. Возвращает новые."""
+    now = now or time.time()
+    ctx = ctx or Ctx("decide-scan", ask=True)
+    MEASURED_IDENTITIES.clear()
+    items = [i for i in collect(ctx, only=ASK_SWEEPS, quiet=True) if i.tier == "ask" and i.target]
+    d = load_decisions()
+    declined = {p: v for p, v in d["declined"].items() if now - v.get("ts", 0) < DECLINE_FORGET}
+    old = {x["path"]: x for x in d["pending"] if x.get("expires", 0) > now}
+    pending, new = [], []
+    for it in sorted(items, key=lambda i: -i.size):
+        path = canonical(it.target)
+        ident = MEASURED_IDENTITIES.get(path)
+        if ident is None:
+            continue
+        no = declined.get(path)
+        if no and tuple(no.get("identity", ())) == tuple(ident) and it.size < no.get("bytes", 0) + DECLINE_REGROW:
+            continue   # человек уже сказал «оставить»
+        if path not in old and not (free is not None and free < DECISION_FREE_GB * GB) and it.size < DECISION_BIG:
+            continue   # места хватает — не дёргать по мелочи
+        idle = int(now - newest_mtime(path))
+        title, explain, safe = _decision_text(it, idle)
+        prev = old.get(path)
+        same = prev and tuple(prev.get("identity", ())) == tuple(ident)
+        entry = {"id": prev["id"] if same else hashlib.sha1(f"{path}:{ident}".encode()).hexdigest()[:12],
+                 "sweep": it.sweep, "path": path, "short": short(path), "bytes": it.size, "idle_s": idle,
+                 "title": title, "explain": explain, "safe": safe, "identity": list(ident),
+                 "created": prev["created"] if same else int(now), "expires": int(now + DECISION_TTL)}
+        pending.append(entry)
+        if not same:
+            new.append(entry)
+        if len(pending) >= DECISION_MAX:
+            break
+    d["pending"], d["declined"] = pending, declined
+    _write_atomic(DECISIONS, json.dumps(d, ensure_ascii=False, indent=1))
+    return new
+
+
+def app_running():
+    out = run(["pgrep", "-x", "DiskPulse"], timeout=5, any_code=True)
+    return bool(out and out.strip())
+
+
+def answer_decision(decision_id, approve, wait=90):
+    """Ответ человека. Возвращает словарь для DiskPulse."""
+    d = load_decisions()
+    x = next((p for p in d["pending"] if p.get("id") == decision_id), None)
+    if x is None:
+        raise Refused("Решение не найдено или уже принято")
+    now = time.time()
+    if not approve:
+        d["pending"] = [p for p in d["pending"] if p.get("id") != decision_id]
+        d["declined"][x["path"]] = {"ts": int(now), "bytes": x["bytes"], "identity": x["identity"]}
+        _write_atomic(DECISIONS, json.dumps(d, ensure_ascii=False, indent=1))
+        journal_note(x, "оставлено по решению человека")
+        return {"ok": True, "kept": x["short"]}
+    if now > x.get("expires", 0):
+        d["pending"] = [p for p in d["pending"] if p.get("id") != decision_id]
+        _write_atomic(DECISIONS, json.dumps(d, ensure_ascii=False, indent=1))
+        raise Refused("Решение устарело — движок проверит и спросит заново")
+    assert_config()
+    lock = Lock()
+    deadline = time.time() + wait
+    while not lock.acquire():
+        if lock.error or time.time() > deadline:
+            raise Refused(lock.error or "Идёт другая уборка — попробуйте через минуту")
+        time.sleep(3)
+    global ASK_PATHS
+    ASK_PATHS = {x["path"]}
+    try:
+        ctx, results, free_after, status = run_clean(
+            load_state(), "decision", "decision", ask=True, only={x["sweep"]}, budget=300,
+            approved_identities={x["path"]: x["identity"]})
+    finally:
+        ASK_PATHS = None
+        lock.release()
+    d = load_decisions()
+    d["pending"] = [p for p in d["pending"] if p.get("id") != decision_id]
+    _write_atomic(DECISIONS, json.dumps(d, ensure_ascii=False, indent=1))
+    if results.get(x["sweep"]):
+        return {"ok": True, "freed": results[x["sweep"]], "free_after": free_after, "path": x["short"]}
+    why = next((s.split(": ", 1)[-1] for s in ctx.skipped + ctx.failed), None)
+    return {"ok": False, "reason": why or "объект изменился или занят — не удалён", "path": x["short"]}
+
+
+def journal_note(x, why):
+    """Отказ человека тоже в журнале: видно, что спрашивали и что ответили."""
+    try:
+        os.makedirs(os.path.dirname(REMOVED_LOG), exist_ok=True)
+        with open(REMOVED_LOG, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": dt.datetime.now().isoformat(timespec="seconds"), "trigger": "decision",
+                                 "sweep": x["sweep"], "tier": "ask", "why": why, "bytes": x["bytes"],
+                                 "approximate": False, "approved": False, "kept": True, "n_paths": 0,
+                                 "paths": [x["short"]]}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 DISCOVER_EVERY = 3 * HOUR         # при нехватке места; в аварии — раз в 30 мин
 DISCOVER_NOTIFY_EVERY = 6 * HOUR
 
@@ -2960,7 +3168,7 @@ DISCOVER_NOTIFY_EVERY = 6 * HOUR
 def maybe_discover(state, level, now, force=False):
     """Поиск неучтённого из watch: когда места мало (или плановая уборка), не
     чаще DISCOVER_EVERY, ≤ 20 с на низком приоритете. Только читает."""
-    if level not in ("low", "refilling", "critical") and not force:
+    if level not in ("tight", "low", "refilling", "critical") and not force:
         return None
     gap = 30 * 60 if level == "critical" else DISCOVER_EVERY
     if now - (state.get("discovery") or {}).get("ts", 0) < gap:
@@ -2976,6 +3184,13 @@ def maybe_discover(state, level, now, force=False):
                    f"{fmt(pending[0])} неопознанного, крупнее всего {pending[1]}. Автоуборка такое не"
                    f" трогает — DiskPulse → «Глубже…» или `diskcare.py audit`.")
             state["discovery_notified"] = {"ts": int(now), "path": pending[1]}
+    try:
+        new = scan_decisions(free_bytes(), now)
+    except Exception:
+        new = []   # поиск решений не должен ронять тик
+    if new and not app_running() and config().get("notify", True):
+        notify("Диск: нужно ваше решение",
+               f"{new[0]['title']} {new[0]['short']} — {fmt(new[0]['bytes'])}. Откройте DiskPulse, чтобы ответить.")
     save_state(state)
     return disc
 
@@ -3106,13 +3321,18 @@ def main():
     global DRY_RUN, ASK_PATHS
     ap = argparse.ArgumentParser(description="Аудит и безопасная чистка диска.")
     ap.add_argument("cmd", choices=["audit", "plan", "clean", "hook", "scheduled", "watch", "status",
-                                    "configure", "terminate", "guard", "discover", "history"])
+                                    "configure", "terminate", "guard", "discover", "history",
+                                    "decisions", "decide"])
     ap.add_argument("--deep", action="store_true", help="включить deep независимо от свободного места")
     ap.add_argument("--ask", action="store_true",
                     help="plan/clean: включить пункты «с согласия» (человек уже подтвердил их)")
     ap.add_argument("--ask-path", action="append", default=None,
                     help="clean --ask без плана DiskPulse: ровно эти папки, подтверждённые человеком")
     ap.add_argument("--days", type=int, default=7, help="history: за сколько дней")
+    ap.add_argument("--id", help="decide: id решения из decisions")
+    ap.add_argument("--approve", action="store_true", help="decide: удалить (человек сказал «да»)")
+    ap.add_argument("--decline", action="store_true", help="decide: оставить и больше не спрашивать")
+    ap.add_argument("--scan", action="store_true", help="decisions: найти кандидатов заново (lsof, до минуты)")
     ap.add_argument("--emergency", action="store_true", help="короткие отстойки, deep, крупное первым")
     ap.add_argument("--only", default="", help="только эти уборки через запятую (procs — сироты карантинных копий)")
     ap.add_argument("--skip", default="", help="пропустить эти уборки")
@@ -3145,6 +3365,27 @@ def main():
             print(json.dumps(disc, ensure_ascii=False, indent=1))
         else:
             print("\n".join(discovery_lines(disc, limit=12)) or "крупного неучтённого нет")
+        return
+    if args.cmd == "decisions":
+        if args.scan:
+            scan_decisions(free_bytes())
+        pending = [x for x in load_decisions()["pending"] if x.get("expires", 0) > time.time()]
+        if args.json:
+            print(json.dumps(pending, ensure_ascii=False, indent=1))
+        else:
+            for x in pending:
+                print(f"[{x['id']}] {x['title']} {x['short']} — {fmt(x['bytes'])}\n    {x['explain']}\n    {x['safe']}")
+            if not pending:
+                print("решений не ждёт ничего")
+        return
+    if args.cmd == "decide":
+        if not args.id or args.approve == args.decline:
+            ap.error("decide needs --id and exactly one of --approve / --decline")
+        try:
+            result = answer_decision(args.id, args.approve)
+        except Refused as exc:
+            result = {"ok": False, "reason": str(exc)}
+        print(json.dumps(result, ensure_ascii=False))
         return
     if args.cmd == "history":
         rows = read_journal(days=args.days)
