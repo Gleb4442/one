@@ -37,7 +37,7 @@ cd diskpulse
 
 Only things that rebuild themselves, and only when nobody is using them:
 
-| Always ("safe") | Only with deep opt-in or «Глубже…» ("deep") |
+| Always ("safe") | With deep opt-in, «Глубже…» or in an emergency below 3 GB ("deep") |
 |---|---|
 | Xcode build data of deleted projects/worktrees, old `ModuleCache`, `PIFCache` | Xcode build data of projects not opened for 7 days, or of agent worktrees idle for a day |
 | `tmp` of finished Claude Code background jobs (2 h after the session ends) | Simulators created for finished agent jobs |
@@ -57,6 +57,18 @@ Create `~/Library/Application Support/diskcare/config.json` to add personal rule
 | `agent_sim_prefix` | Name prefix of simulators your agents create (e.g. `myapp-`) |
 | `erase_idle_simulators` | Also erase large idle shared simulators (default `false`) |
 | `notify` | macOS notifications when space runs low (default `true`) |
+| `auto_deep` | Also run "deep" automatically below 20 GB (default `false`) |
+| `emergency_deep` | Run "deep" in an emergency — below 3 GB or minutes before it (default `true`) |
+| `guard_gb` | Below this many GB the `guard` hook refuses builds and installs (default `5`, `0` turns it off) |
+
+## Stop builds before the disk hits zero (Claude Code)
+
+Cleaning cannot outrun three parallel Xcode builds. `guard` is a `PreToolUse` hook that costs one `statfs`: below `guard_gb` it refuses `xcodebuild`, `swift build/test`, `npm/pnpm/yarn install`, `docker build`, simulator boots and similar, and tells the agent why. Everything else still runs. In `~/.claude/settings.json`:
+
+```json
+"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command",
+  "command": "python3 /Applications/DiskPulse.app/Contents/Resources/engine/diskcare.py guard"}]}]
+```
 
 ## For the curious
 

@@ -23,8 +23,10 @@
   safe — мусор и кэши, которые пересоздаются сами и которыми никто не пользуется
          прямо сейчас. Идут всегда.
   deep — кэши, пересоздание которых стоит времени (полная пересборка,
-         симулятор без приложения, pnpm install). Только --deep или явное
-         разрешение auto_deep при свободном < THRESHOLD_GB. Авария прав не расширяет.
+         симулятор без приложения, pnpm install). --deep, разрешение auto_deep
+         при свободном < THRESHOLD_GB или авария (< EMERGENCY_GB), если
+         emergency_deep не выключен: при нуле байт пересборка дешевле, чем
+         упавшие сборки и сессии. Данных человека deep не трогает никогда.
   ask  — данные человека и чужих программ. Скрипт их НИКОГДА не удаляет, только
          показывает в audit — решает человек.
 
@@ -96,6 +98,9 @@ STATE_DIR = os.path.realpath(os.path.expanduser(
 CONFIG = os.path.join(STATE_DIR, "config.json")
 
 
+GUARD_GB = 5           # guard: тяжёлые команды ниже этого не запускаются
+
+
 def load_config():
     """config.json — необязательные личные правила этой машины:
 
@@ -107,18 +112,20 @@ def load_config():
                                     (например "myapp-"); без него удаляются только
                                     симуляторы с id завершённой задачи Claude в имени
       auto_deep               bool  глубокая автоочистка при <20 ГБ (false)
+      emergency_deep          bool  глубокая очистка при аварии <3 ГБ (true)
+      guard_gb                число Bash-хук guard не пускает тяжёлые команды ниже (5)
       erase_idle_simulators   bool  стирать крупные простаивающие общие симуляторы (false)
       hotspots                [[подпись, путь]] ещё места для отчёта audit
       orphan_patterns         [str] ещё куски команд долгоживущих dev-процессов,
                                     которые показывать как сирот (например "run-ui.sh")
     """
-    cfg = {"notify": True, "auto_deep": False}
+    cfg = {"notify": True, "auto_deep": False, "emergency_deep": True, "guard_gb": GUARD_GB}
     try:
         with open(CONFIG, encoding="utf-8") as fh:
             data = json.load(fh)
         if not isinstance(data, dict):
             raise ValueError("config must be an object")
-        for key in ("notify", "auto_deep", "erase_idle_simulators"):
+        for key in ("notify", "auto_deep", "emergency_deep", "erase_idle_simulators"):
             if key in data and not isinstance(data[key], bool):
                 raise ValueError("invalid boolean")
         for key in ("protect", "orphan_patterns"):
@@ -130,6 +137,9 @@ def load_config():
                 raise ValueError("protection needs absolute paths")
         if "agent_sim_prefix" in data and not isinstance(data["agent_sim_prefix"], str):
             raise ValueError("invalid prefix")
+        if "guard_gb" in data and (isinstance(data["guard_gb"], bool) or
+                                   not isinstance(data["guard_gb"], (int, float)) or data["guard_gb"] < 0):
+            raise ValueError("invalid guard_gb")
         if "hotspots" in data and not isinstance(data["hotspots"], list):
             raise ValueError("invalid hotspots")
         cfg.update(data)
@@ -162,7 +172,7 @@ DOCKER_UPDATES = os.path.join(TMPDIR, "DockerDesktopUpdates")
 DATA_VOLUME = "/System/Volumes/Data"
 LOG = H("Library/Logs/diskcare.jsonl")
 
-THRESHOLD_GB = 20      # deep below this only after explicit opt-in
+THRESHOLD_GB = 20      # ниже — deep, если разрешён auto_deep
 EMERGENCY_GB = 3       # ниже — audit советует --emergency
 
 TERMINAL_STATES = {
@@ -322,7 +332,7 @@ def cache_rule(path):
 
 def cache_items(ctx, paths=None):
     if not ctx.live.ps_ok or not ctx.live.lsof_ok:
-        ctx.failed.append("Не удалось полностью проверить процессы и открытые файлы")
+        ctx.failed.append(ctx.live.unchecked_reason())
         return
     candidates = paths if paths is not None else [p for _, pattern, _ in CACHE_RULES for p in glob.glob(pattern)]
     for path in sorted(set(candidates)):
@@ -696,11 +706,49 @@ def etime_seconds(text):
 
 # --- Что живо прямо сейчас ------------------------------------------------
 
+LSOF_ATTEMPTS = (30, 60, 90)   # таймауты попыток: под тяжёлым вводом-выводом lsof медленнее
+
+
+def lsof_verdict(returncode, stdout, stderr):
+    """(годится ли снимок, причина отказа). Только полный снимок даёт право удалять."""
+    if not stdout:
+        return False, f"lsof: пустой вывод (код {returncode})"
+    if returncode != 0:
+        return False, f"lsof: код {returncode}: {(stderr or '').strip()[:160]}"
+    if (stderr or "").strip():
+        return False, f"lsof: {(stderr or '').strip()[:160]}"
+    return True, None
+
+
+def snapshot_open_files(attempts=LSOF_ATTEMPTS, runner=None):
+    """(stdout, ok, причина). Неудачная попытка повторяется: при аварийно
+    малом месте и нескольких сборках одна попытка lsof срывается часто, а без
+    снимка аварийная чистка не удаляет ничего (авария 2026-10: 0 из 1,2 ГБ)."""
+    runner = runner or (lambda t: subprocess.run(
+        ["lsof", "-n", "-Fpn", "-u", str(os.getuid())],
+        capture_output=True, text=True, timeout=t))
+    error = None
+    for timeout in attempts:
+        try:
+            result = runner(timeout)
+        except subprocess.TimeoutExpired:
+            error = f"lsof: не ответил за {timeout} с"
+            continue
+        except (OSError, subprocess.SubprocessError) as exc:
+            error = f"lsof: {exc}"[:160]
+            continue
+        ok, error = lsof_verdict(result.returncode, result.stdout, result.stderr)
+        if ok:
+            return result.stdout, True, None
+    return "", False, error
+
 class Live:
     """Снимок процессов и открытых файлов — один на запуск."""
 
     def __init__(self):
         procs = ps_procs()   # [(pid, ppid, etime_s, command)]
+        if procs is None:
+            procs = ps_procs()   # один повтор: под нагрузкой ps изредка не успевает
         self.ps_ok = procs is not None
         self.procs = procs or []
         self.by_pid = {p[0]: p for p in self.procs}
@@ -710,13 +758,7 @@ class Live:
         # этом полный, поэтому any_code. Наблюдатели (fsmonitor, Spotlight)
         # держат корень каждого воркtree сутками и работой не являются.
         watchers = {p[0] for p in self.procs if WATCHER_RX.search(p[3])}
-        try:
-            result = subprocess.run(["lsof", "-n", "-Fpn", "-u", str(os.getuid())],
-                                    capture_output=True, text=True, timeout=30)
-            out = result.stdout
-            self.lsof_ok = result.returncode == 0 and bool(out) and not result.stderr.strip()
-        except (OSError, subprocess.SubprocessError):
-            out, self.lsof_ok = "", False
+        out, self.lsof_ok, self.lsof_error = snapshot_open_files()
         names = set()
         pid = None
         for line in (out or "").splitlines():
@@ -730,6 +772,12 @@ class Live:
         self.open_set = names
         self.open_sorted = sorted(names)
         self._deleted = None
+
+    def unchecked_reason(self):
+        why = [] if self.ps_ok else ["ps не ответил"]
+        if not self.lsof_ok:
+            why.append(self.lsof_error or "lsof не ответил")
+        return "Не удалось полностью проверить процессы и открытые файлы" + (f" ({'; '.join(why)})" if why else "")
 
     def busy(self, path):
         """Кто-то держит этот путь или что-то под ним (или lsof не ответил)."""
@@ -896,14 +944,26 @@ def worktree_of(path):
 
 # --- Контекст запуска ------------------------------------------------------
 
+def deep_allowed(requested, emergency, free, cfg):
+    """deep: по запросу; при < THRESHOLD_GB — если разрешён auto_deep; в
+    аварийном режиме (места < EMERGENCY_GB или до этого минуты) — если не
+    выключен emergency_deep."""
+    if requested:
+        return True
+    if free is None:
+        return False
+    if cfg.get("auto_deep") is True and free < THRESHOLD_GB * GB:
+        return True
+    return bool(emergency and cfg.get("emergency_deep", True) is True)
+
+
 class Ctx:
     def __init__(self, mode, deep=False, emergency=False, budget=None):
         self.mode = mode
         self.now = time.time()
         self.free_before = free_bytes()
-        low = self.free_before is not None and self.free_before < THRESHOLD_GB * GB
         self.emergency = emergency
-        self.deep = bool(deep or (CFG.get("auto_deep") is True and low))
+        self.deep = deep_allowed(deep, emergency, self.free_before, CFG)
         self.skipped = []
         self.failed = []
         self.live = Live()
@@ -1490,7 +1550,7 @@ EMERGENCY_ORDER = ["jobs_tmp", "derived_orphans", "sims", "derived_idle", "pif",
 
 def collect(ctx, only=None, skip=None, quiet=False):
     if not ctx.live.ps_ok or not ctx.live.lsof_ok:
-        ctx.failed.append("Не удалось полностью проверить процессы и открытые файлы")
+        ctx.failed.append(ctx.live.unchecked_reason())
         return []
     items = []
     order = SWEEPS
@@ -1856,6 +1916,8 @@ WATCH_HORIZON_H = 1.0         # чистить заранее, если до EME
 CLEAN_COOLDOWN = 30 * 60
 EMERGENCY_COOLDOWN = 10 * 60
 MAX_BACKOFF = 4 * HOUR
+PREEMPT_H = 0.25              # до аварии меньше 15 мин — аварийная чистка, не дожидаясь < 3 ГБ
+FAILED_RETRY = 2 * 60         # чистка не смогла проверить процессы — повтор скоро, без отката
 ROUTINE_EVERY = 6 * HOUR      # плановая safe-чистка, даже когда места много
 USELESS_FREED = 512 * MB      # чистка нашла меньше — мусора нет, дело в живой работе
 REFILL_WINDOW = 2 * HOUR
@@ -2116,13 +2178,25 @@ def decide(state, level, free, eta_h, now):
     last = state.get("last_clean") or {}
     since = now - last.get("ts_epoch", 0)
     cooldown = state.get("cooldown", CLEAN_COOLDOWN)
+    # Прошлая чистка не смогла проверить процессы и ничего не сделала — это
+    # сбой, а не «мусора нет»: повторить скоро, не дожидаясь паузы.
+    urgent_wait = FAILED_RETRY if (last.get("failed") and not last.get("freed_estimate")) else EMERGENCY_COOLDOWN
+    falling = eta_h is not None and eta_h < WATCH_HORIZON_H
     if level == "critical":
-        if since >= EMERGENCY_COOLDOWN:
+        if since >= urgent_wait:
             return "emergency", f"свободно {fmt(free)} — меньше {EMERGENCY_GB} ГБ"
         return None, f"аварийно мало, прошлая чистка {age(since)} назад"
+    if falling and eta_h < PREEMPT_H:
+        if since >= urgent_wait:
+            return "emergency", f"до {EMERGENCY_GB} ГБ ~{max(1, round(eta_h * 60))} мин — аварийная чистка заранее"
+        return None, f"обвал, до аварии ~{max(1, round(eta_h * 60))} мин; прошлая чистка {age(since)} назад"
     if level in ("low", "refilling"):
-        why = (f"до {EMERGENCY_GB} ГБ осталось ~{eta_h:.1f} ч" if eta_h is not None and eta_h < WATCH_HORIZON_H
+        why = (f"до {EMERGENCY_GB} ГБ осталось ~{eta_h:.1f} ч" if falling
                else f"свободно {fmt(free)} — меньше {THRESHOLD_GB} ГБ")
+        if falling:
+            # Откат паузы нужен против пустых кругов при стоячем месте; при
+            # обвале он молча ждал до аварии (2026-10: −27 ГБ/ч под паузой).
+            cooldown = min(cooldown, CLEAN_COOLDOWN)
         if since >= cooldown:
             return "clean", why
         return None, f"{why}; следующая чистка через {age(cooldown - since)}"
@@ -2225,7 +2299,8 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None):
         "history": state.get("history", [])[-10:],
         "cooldown_s": state.get("cooldown", CLEAN_COOLDOWN),
         "auto": {"installed": agent, "interval_s": 300, "notify": config().get("notify", True),
-                 "deep": config().get("auto_deep", False)},
+                 "deep": config().get("auto_deep", False),
+                 "emergency_deep": config().get("emergency_deep", True)},
         "files": {"status": short(STATUS), "report": short(REPORT), "log": short(LOG)},
     }
     _write_atomic(STATUS, json.dumps(status, ensure_ascii=False, indent=1))
@@ -2265,10 +2340,19 @@ def record_clean(state, ctx, results, free_after, trigger, killed):
     now = time.time()
     est = sum(results.values())
     tier = "emergency" if ctx.emergency else ("deep" if ctx.deep else "safe")
-    useless = est < USELESS_FREED and not killed
+    failed = bool(getattr(ctx, "failed", [])) and not est
+    useless = est < USELESS_FREED and not killed and not failed
     still_low = free_after is not None and free_after < THRESHOLD_GB * GB
     prev = state.get("cooldown", CLEAN_COOLDOWN)
-    state["cooldown"] = min(prev * 2, MAX_BACKOFF) if (useless and still_low) else CLEAN_COOLDOWN
+    if failed:
+        state["cooldown"] = prev          # сбой проверки ничего не говорит о мусоре
+    elif useless and still_low:
+        # Откат копит только автоуборка: хук на старте каждой сессии чистит
+        # safe-уровнем и не должен удлинять паузу watch.
+        scheduled = trigger.startswith("watch") or trigger == "routine"
+        state["cooldown"] = min(prev * 2, MAX_BACKOFF) if scheduled else prev
+    else:
+        state["cooldown"] = CLEAN_COOLDOWN
     rec = {
         "ts": dt.datetime.now().isoformat(timespec="seconds"),
         "ts_epoch": int(now),
@@ -2378,12 +2462,69 @@ def watch():
                                    f"свободно {fmt(free_after)}")
 
 
+# --- guard: не пускать тяжёлое, когда места нет ---------------------------
+#
+# PreToolUse-хук для Bash (`diskcare.py guard`): стоит один statfs. Чистка не
+# спасает от живой работы — в аварии 2026-10 мусора было 1,2 ГБ, а сборки
+# съели 18 ГБ за 40 минут. Поэтому ниже guard_gb новые сборки, установки
+# зависимостей и симуляторы не запускаются: хук выходит с кодом 2, и агент
+# получает объяснение вместо ENOSPC посреди сборки. Остальные команды идут.
+
+HEAVY_RX = re.compile(
+    r"(?:^|[\s;&|(`])(?:"
+    r"xcodebuild\b|"
+    r"swift\s+(?:build|test|package\s+(?:resolve|update))\b|"
+    r"docker\s+(?:build|pull|compose\s+(?:up|build|pull))\b|"
+    r"(?:npm|pnpm|yarn|bun)\s+(?:i|install|ci|add)\b|"
+    r"pod\s+install\b|"
+    r"cargo\s+(?:build|test|install)\b|"
+    r"\./gradlew\b|gradle\s|"
+    r"xcrun\s+simctl\s+(?:create|clone|boot|install)\b|"
+    r"fastlane\s|"
+    r"brew\s+(?:install|upgrade)\b"
+    r")")
+
+
+def guard_verdict(command, free, cfg):
+    """Текст отказа или None (пропустить)."""
+    try:
+        limit_gb = float(cfg.get("guard_gb", GUARD_GB))
+    except (TypeError, ValueError):
+        limit_gb = GUARD_GB
+    if not command or free is None or limit_gb <= 0 or free >= limit_gb * GB:
+        return None
+    m = HEAVY_RX.search(command)
+    if not m:
+        return None
+    what = m.group(0).strip(" ;&|(`")
+    return (f"diskcare guard: свободно {fmt(free)} — меньше {limit_gb:g} ГБ. "
+            f"«{what}» не запускаю: тяжёлая команда съест последнее место, и упадут "
+            f"все сборки и сессии. Сначала `diskcare.py clean --emergency`, затем "
+            f"`diskcare.py status` — там видно, кто ест место (сборки, симуляторы, "
+            f"сессии). Лишние остановить; повторить, когда свободно ≥ {limit_gb:g} ГБ.")
+
+
+def guard():
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except (OSError, ValueError):
+        return
+    tool_input = data.get("tool_input") if isinstance(data, dict) else None
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str):
+        return
+    msg = guard_verdict(command, free_bytes(), CFG)
+    if msg:
+        print(msg, file=sys.stderr)
+        sys.exit(2)
+
+
 # --- main ------------------------------------------------------------------
 
 def main():
     global DRY_RUN
     ap = argparse.ArgumentParser(description="Аудит и безопасная чистка диска.")
-    ap.add_argument("cmd", choices=["audit", "plan", "clean", "hook", "scheduled", "watch", "status", "configure", "terminate"])
+    ap.add_argument("cmd", choices=["audit", "plan", "clean", "hook", "scheduled", "watch", "status", "configure", "terminate", "guard"])
     ap.add_argument("--deep", action="store_true", help="включить deep независимо от свободного места")
     ap.add_argument("--emergency", action="store_true", help="короткие отстойки, deep, крупное первым")
     ap.add_argument("--only", default="", help="только эти уборки через запятую (procs — сироты карантинных копий)")
@@ -2403,6 +2544,9 @@ def main():
     only = {s for s in args.only.split(",") if s}
     skip = {s for s in args.skip.split(",") if s}
 
+    if args.cmd == "guard":
+        guard()
+        return
     if args.cmd == "audit":
         audit(args)
         return
@@ -2522,7 +2666,7 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit(130)
     except Exception as exc:
-        if mode in ("hook", "watch"):
+        if mode in ("hook", "watch", "guard"):
             sys.exit(0)   # хук не имеет права уронить сессию, watch — засорять launchd
         raise
     sys.exit(0)

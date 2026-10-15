@@ -87,7 +87,10 @@ with patch("fcntl.flock", side_effect=OSError(5, "I/O error")):
 
 with patch.object(dc, "free_bytes", return_value=dc.GB), patch.object(dc, "Live"), patch.object(dc, "load_jobs", return_value={}):
     check("low disk does not enable deep", not dc.Ctx("app").deep)
-    check("emergency does not expand authority", not dc.Ctx("watch", emergency=True).deep)
+    # Emergency enables deep (rebuildable caches only) unless emergency_deep is off.
+    check("emergency enables deep by default", dc.Ctx("watch", emergency=True).deep)
+    with patch.dict(dc.CFG, {"emergency_deep": False}):
+        check("emergency_deep=false keeps emergency safe-only", not dc.Ctx("watch", emergency=True).deep)
     check("explicit deep works", dc.Ctx("app", deep=True).deep)
     with patch.dict(dc.CFG, {"auto_deep": True}):
         check("opted-in auto deep works below threshold", dc.Ctx("watch").deep)

@@ -21,7 +21,7 @@ Only the engine (`Engine/diskcare.py`) deletes. Swift never removes cache conten
 ## Two levels
 
 - **safe** — caches that rebuild instantly and that nobody is using. Runs on every automatic pass.
-- **deep** — caches that cost time to rebuild (a full Xcode build, a simulator). Only when you press «Глубже…» or explicitly enable automatic deep cleanup below 20 GiB. Emergency mode does not enable it by itself.
+- **deep** — caches that cost time to rebuild (a full Xcode build, a simulator). Only when you press «Глубже…», explicitly enable automatic deep cleanup below 20 GiB, or in emergency (below 3 GiB, or minutes before it) — set `emergency_deep: false` to keep emergency safe-only.
 - Your data and other programs' data is never deleted. `diskcare.py audit` only *shows* it so you can decide.
 
 ## Check it yourself

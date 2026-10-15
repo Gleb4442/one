@@ -80,4 +80,81 @@ check("spare-хост — не сессия", not dc.is_claude_session("claude b
 check("pty-хост — сессия", dc.is_claude_session("/x/claude --bg-pty-host /tmp/cc/pty/a.sock"))
 check("интерактивная — сессия", dc.is_claude_session("claude --dangerously-skip-permissions"))
 check("claude agents — не сессия", not dc.is_claude_session("claude agents"))
+
+# --- авария 2026-10: −27 ГБ/ч, пауза отката, сорванный lsof -----------------
+# обвал под паузой отката: пауза больше не держит
+fall = {"samples": [[now - 1200 + i * 300, int(19 * GB - i * 2 * GB)] for i in range(5)],
+        "last_clean": {"ts_epoch": now - 25 * 60, "useless": True, "failed": []}, "cooldown": 4 * H}
+rf = dc.fill_rate(fall, now)
+lf, ef = dc.assess(fall, 11 * GB, rf, now)
+check("обвал −24 ГБ/ч при 11 ГБ → refilling, до аварии < 1 ч", lf == "refilling" and ef < 1)
+check("обвал: пауза отката 4 ч урезана до 30 мин → ждём ещё 5 мин",
+      dc.decide(fall, lf, 11 * GB, ef, now)[0] is None)
+check("обвал: через 30 мин после прошлой чистки → чистим",
+      dc.decide(fall, lf, 11 * GB, ef, now + 6 * 60)[0] == "clean")
+check("стоячее место: пауза отката по-прежнему держит",
+      dc.decide(fall, "refilling", 11 * GB, None, now + 6 * 60)[0] is None)
+# до аварии минуты — аварийная чистка заранее, не дожидаясь < 3 ГБ
+check("до аварии 10 мин при 7 ГБ → emergency заранее",
+      dc.decide(fall, "refilling", 7 * GB, 10 / 60, now)[0] == "emergency")
+check("до аварии 10 мин, но аварийная чистка была 5 мин назад → ждём",
+      dc.decide({"last_clean": {"ts_epoch": now - 300}}, "refilling", 7 * GB, 10 / 60, now)[0] is None)
+# сорванная проверка процессов — повтор через 2 мин, а не через 10
+failed_last = {"last_clean": {"ts_epoch": now - 150, "failed": ["lsof: не ответил за 30 с"], "freed_estimate": 0}}
+check("авария, прошлая чистка сорвалась 2,5 мин назад → повтор",
+      dc.decide(failed_last, "critical", GB // 2, None, now)[0] == "emergency")
+check("авария, прошлая чистка удалась 2,5 мин назад → ждём",
+      dc.decide({"last_clean": {"ts_epoch": now - 150, "failed": [], "freed_estimate": GB}},
+                "critical", GB // 2, None, now)[0] is None)
+
+# откат паузы копит только автоуборка; сбой — не «мусора нет»
+s8 = {"cooldown": 1800}
+dc.record_clean(s8, ctx, {}, 10 * GB, "hook", [])
+check("пустая чистка хука не удлиняет паузу watch", s8["cooldown"] == 1800)
+dc.record_clean(s8, ctx, {}, 10 * GB, "watch:emergency", [])
+check("пустая аварийная чистка watch — удлиняет", s8["cooldown"] == 3600)
+fctx = C(); fctx.emergency = True; fctx.deep = True; fctx.free_before = GB; fctx.failed = ["lsof: код 1"]
+rec = dc.record_clean(s8, fctx, {}, GB, "watch:emergency", [])
+check("сбой проверки: не useless, пауза не растёт", not rec["useless"] and s8["cooldown"] == 3600)
+check("бесполезная чистка ≠ сбой: refilling не включается от сбоя",
+      dc.assess({"last_clean": {"ts_epoch": now - 60, "useless": False}}, 10 * GB, None, now)[0] == "low")
+
+# deep: авария его включает (если не выключено), обычный низкий уровень — только с auto_deep
+check("deep: 10 ГБ без auto_deep → нет", not dc.deep_allowed(False, False, 10 * GB, {}))
+check("deep: 10 ГБ с auto_deep → да", dc.deep_allowed(False, False, 10 * GB, {"auto_deep": True}))
+check("deep: 25 ГБ с auto_deep → нет", not dc.deep_allowed(False, False, 25 * GB, {"auto_deep": True}))
+check("deep: авария → да", dc.deep_allowed(False, True, GB, {}))
+check("deep: авария с emergency_deep=false → нет", not dc.deep_allowed(False, True, GB, {"emergency_deep": False}))
+check("deep: свободное неизвестно → нет", not dc.deep_allowed(False, True, None, {}))
+check("deep: явный --deep → да", dc.deep_allowed(True, False, 50 * GB, {}))
+
+# lsof: повтор после срыва, отказ только когда сорвались все попытки
+import subprocess as _sp
+class R:
+    def __init__(self, rc, out, err=""): self.returncode, self.stdout, self.stderr = rc, out, err
+seq = iter([_sp.TimeoutExpired("lsof", 30), R(0, "p1\nn/x\n")])
+def runner(t):
+    v = next(seq)
+    if isinstance(v, Exception): raise v
+    return v
+out, ok, why = dc.snapshot_open_files(runner=runner)
+check("lsof: таймаут, затем успех → снимок есть", ok and out.startswith("p1"))
+out, ok, why = dc.snapshot_open_files(attempts=(1, 1), runner=lambda t: R(1, "p1\n", "lsof: WARNING"))
+check("lsof: все попытки неполные → отказ с причиной", not ok and out == "" and "код 1" in why)
+check("lsof: пустой вывод — не снимок", not dc.lsof_verdict(0, "", "")[0])
+check("lsof: stderr — не снимок", not dc.lsof_verdict(0, "p1\n", "lsof: WARNING: can't stat()")[0])
+
+# guard: тяжёлое ниже порога — отказ, остальное и выше порога — пропуск
+g = lambda cmd, free, cfg=None: dc.guard_verdict(cmd, free, cfg or {})
+check("guard: xcodebuild при 2 ГБ → отказ", g("cd app && xcodebuild -scheme A build", 2 * GB))
+check("guard: swift build при 2 ГБ → отказ", g("swift build -c release", 2 * GB))
+check("guard: pnpm install при 2 ГБ → отказ", g("pnpm install --frozen-lockfile", 2 * GB))
+check("guard: simctl boot при 2 ГБ → отказ", g("xcrun simctl boot X", 2 * GB))
+check("guard: xcodebuild при 8 ГБ → пропуск", g("xcodebuild build", 8 * GB) is None)
+check("guard: df при 1 ГБ → пропуск", g("df -h /", 1 * GB) is None)
+check("guard: rm при 1 ГБ → пропуск", g("rm -rf ~/Library/Developer/Xcode/DerivedData/X", 1 * GB) is None)
+check("guard: сама чистка при 1 ГБ → пропуск", g("python3 diskcare.py clean --emergency", 1 * GB) is None)
+check("guard: grep по слову xcodebuild → пропуск", g("grep -n 'myxcodebuild' log", 1 * GB) is None)
+check("guard: порог из config", g("xcodebuild", 8 * GB, {"guard_gb": 10}) and not g("xcodebuild", 2 * GB, {"guard_gb": 0}))
+check("guard: свободное неизвестно → пропуск", g("xcodebuild", None) is None)
 sys.exit(check.done())
