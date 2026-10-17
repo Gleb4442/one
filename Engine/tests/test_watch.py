@@ -231,4 +231,23 @@ check("report.md перечисляет заблокированное с при
 check("мелкая блокировка (< 512 МБ) — обычная пустая чистка",
       dc.blocked_summary({"ts_epoch": now, "blocked_bytes": 100 * dc.MB}, now) is None)
 
+# --- прогноз и паузы: чистить заранее, не спать при обвале -------------------
+check("порог простоя: 25 ГБ → сутки", dc.cache_idle_after(25 * GB) == dc.DAY)
+check("порог простоя: < 20 ГБ → 6 ч", dc.cache_idle_after(15 * GB) == 6 * H)
+check("порог простоя: < 8 ГБ → 2 ч", dc.cache_idle_after(6 * GB) == 2 * H)
+r6 = -6 * GB / H
+check("24 ГБ, −6 ГБ/ч: до 20 ГБ 40 мин → чистка заранее",
+      dc.decide({}, "tight", 24 * GB, None, now, rate=r6)[0] == "forecast")
+check("30 ГБ, −6 ГБ/ч: до 20 ГБ 1,7 ч → не трогаем",
+      dc.decide({"last_clean": {"ts_epoch": now - 600}}, "tight", 30 * GB, None, now, rate=r6)[0] is None)
+check("прогноз не чистит чаще раза в 30 мин",
+      dc.decide({"last_clean": {"ts_epoch": now - 600}}, "tight", 24 * GB, None, now, rate=r6)[0] is None)
+slow = {"last_clean": {"ts_epoch": now - 20 * 60, "useless": True}, "cooldown": 4 * H}
+check("low, пауза отката 4 ч, место стоит → ждём", dc.decide(slow, "refilling", 10 * GB, None, now)[0] is None)
+check("low, пауза отката 4 ч, тает −3 ГБ/ч → через 15 мин чистим",
+      dc.decide(slow, "refilling", 10 * GB, None, now, rate=-3 * GB / H)[0] == "clean")
+blk = {"last_clean": {"ts_epoch": now - 20 * 60, "blocked_bytes": 5 * GB, "blocked": []}, "cooldown": 4 * H}
+check("low, прошлый план заблокирован → повтор через 15 мин, не через 4 ч",
+      dc.decide(blk, "low", 10 * GB, None, now)[0] == "clean")
+
 sys.exit(check.done())

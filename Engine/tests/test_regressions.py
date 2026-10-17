@@ -302,4 +302,37 @@ with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-fresh-") as ro
             kept = True
         check("non-cache folder with nested repository retained", kept and os.path.exists(os.path.join(other, "pkg/.git/HEAD")))
     check("worktree itself survives", os.path.isdir(wt))
+
+# --- adaptive idle threshold for worktree caches -------------------------------
+import subprocess as sp
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-idle-") as root:
+    wt = os.path.join(root, "repo", ".claude", "worktrees", "w")
+    os.makedirs(wt)
+    sp.run(["git", "-C", wt, "init", "-q"], check=True)
+    touch(os.path.join(wt, "Sources", "a.swift"))
+    sp.run(["git", "-C", wt, "add", "-A"], check=True)
+    sp.run(["git", "-C", wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"], check=True)
+    age_tree(wt, time.time() - 8 * 3600)
+
+    class IdleCtx:
+        now = time.time()
+        cache_idle = 6 * 3600
+        live = QuietLive()
+    c = IdleCtx()
+    check("clean worktree idle 8 h passes the 6 h threshold", (dc.worktree_idle_for(c, wt) or 0) >= 6 * 3600)
+    c.cache_idle = dc.DAY
+    check("same worktree does not pass the 1-day threshold", dc.worktree_idle_for(c, wt) is None)
+    c.cache_idle = 6 * 3600
+    with open(os.path.join(wt, "Sources", "a.swift"), "a") as f: f.write("edit")
+    os.utime(os.path.join(wt, "Sources"), (time.time() - 8 * 3600,) * 2)
+    os.utime(wt, (time.time() - 8 * 3600,) * 2)
+    check("fresh uncommitted edit keeps the worktree active", dc.worktree_idle_for(c, wt) is None)
+    old_t = time.time() - 8 * 3600
+    os.utime(os.path.join(wt, "Sources", "a.swift"), (old_t, old_t))
+    check("old uncommitted edit allows cache cleanup", dc.worktree_idle_for(c, wt) is not None)
+    class Held(QuietLive):
+        def busy(self, p): return p == wt
+    c.live = Held()
+    check("worktree held by a process is never idle", dc.worktree_idle_for(c, wt) is None)
+
 sys.exit(check.done())

@@ -1150,6 +1150,53 @@ def worktree_last_activity(wt):
     return max(stamps) if stamps else None
 
 
+def worktree_last_edit(wt, timeout=30):
+    """mtime последней правки в рабочей копии: изменённые и новые (не
+    игнорируемые) файлы по `git status`. 0 — правок нет; None — git не ответил."""
+    out = run(["git", "-C", wt, "-c", "core.fsmonitor=false", "--no-optional-locks",
+               "status", "--porcelain", "-z", "--untracked-files=all"], timeout=timeout)
+    if out is None:
+        return None
+    newest = 0
+    for rec in out.split("\0"):
+        if len(rec) < 4 or rec[2] != " ":
+            continue
+        p = os.path.join(wt, rec[3:])
+        try:
+            newest = max(newest, os.lstat(p).st_mtime)
+        except OSError:
+            newest = max(newest, time.time())   # удалён только что — это правка
+    return newest
+
+
+def cache_idle_after(free):
+    """Сколько тишины нужно воркtree, чтобы его кэши сборки ушли без вопросов.
+    Чем меньше места, тем короче: сутки; < 20 ГБ — 6 ч; < 8 ГБ — 2 ч."""
+    if free is not None and free < 8 * GB:
+        return 2 * HOUR
+    if free is not None and free < THRESHOLD_GB * GB:
+        return 6 * HOUR
+    return DAY
+
+
+def worktree_idle_for(ctx, wt):
+    """Сколько воркtree простаивает, если он годится для уборки кэшей
+    (никем не занят, не упомянут в командах, тишина ≥ ctx.cache_idle), иначе None.
+    При пороге короче суток смотрим ещё и правки в рабочей копии."""
+    need = getattr(ctx, "cache_idle", DAY)
+    last = worktree_last_activity(wt)
+    if not last or ctx.now - last < need:
+        return None
+    if ctx.live.busy(wt) or ctx.live.cmd_mentions(wt):
+        return None
+    if need < DAY:
+        edit = worktree_last_edit(wt)
+        if edit is None or ctx.now - edit < need:
+            return None
+        last = max(last, edit)
+    return ctx.now - last
+
+
 def worktree_of(path):
     m = re.match(r"^(.*/\.claude/worktrees/[^/]+)(/|$)", path or "")
     return os.path.realpath(m.group(1)) if m else None
@@ -1191,6 +1238,9 @@ class Ctx:
         self.job_settle = 10 * 60 if emergency else 2 * HOUR
         self.noplist_age = HOUR if emergency else 6 * HOUR
         self.sim_job_settle = 10 * 60 if emergency else HOUR
+        # Тишина воркtree, после которой его .build/node_modules/DerivedData
+        # уходят сами (deep): чем меньше места, тем короче.
+        self.cache_idle = 2 * HOUR if emergency else cache_idle_after(self.free_before)
         self.deadline = self.now + budget if budget else None
         global MEASURE_DEADLINE, SCAN_DEEP
         MEASURE_DEADLINE = self.deadline
@@ -1612,15 +1662,15 @@ def sweep_derived_idle(ctx):
         if idle is not None and idle >= 7 * DAY:
             reason = f"не открывался {age(idle)}"
         elif wt:
-            last = worktree_last_activity(wt)
-            if last and ctx.now - last >= DAY and not ctx.live.busy(wt):
-                reason = f"воркtree {os.path.basename(wt)} без активности {age(ctx.now - last)}"
+            idle_wt = worktree_idle_for(ctx, wt)
+            if idle_wt is not None:
+                reason = f"воркtree {os.path.basename(wt)} без активности {age(idle_wt)}"
         if not reason:
             continue
         if ctx.live.busy(path) or ctx.live.cmd_mentions(path):
             continue
         yield Item("derived_idle", "deep", f"DerivedData {d['name']} — {reason}",
-                   du(path), lambda p=path: remove(p), target=path)
+                   du(path), lambda p=path, w=wt: remove_if_worktree_idle(p, w), target=path)
 
 
 DERIVED_ASK_MIN = 2 * GB
@@ -1773,8 +1823,8 @@ def sweep_worktree_caches(ctx):
     незакоммиченная работа остаются; уходит только то, что в .gitignore."""
     for repo in repo_roots():
         for wt in worktrees(repo):
-            last = worktree_last_activity(wt)
-            if not last or ctx.now - last < DAY or ctx.live.busy(wt):
+            idle = worktree_idle_for(ctx, wt)
+            if idle is None:
                 continue
             cands = glob.glob(os.path.join(wt, "Packages", "*", ".build")) + [os.path.join(wt, ".build")]
             for depth in ("", "*", "*/*"):
@@ -1787,8 +1837,20 @@ def sweep_worktree_caches(ctx):
                     continue
                 yield Item("worktree_caches", "deep",
                            f"{os.path.basename(repo)}/{os.path.basename(wt)}: {os.path.relpath(c, wt)}"
-                           f" (воркtree без активности {age(ctx.now - last)})",
-                           size, lambda p=c: remove(p))
+                           f" (воркtree без активности {age(idle)})",
+                           size, lambda p=c, w=wt: remove_if_worktree_idle(p, w), target=c)
+
+
+def remove_if_worktree_idle(path, wt):
+    """План собирался минутами: сессия могла вернуться в воркtree."""
+    if wt and not DRY_RUN:
+        live = guard_live()
+        if live.busy(wt) or live.cmd_mentions(wt):
+            raise Skipped("воркtree снова занят живым процессом")
+        last = worktree_last_activity(wt)
+        if last is None or time.time() - last < RECENT_WRITE:
+            raise Skipped("в воркtree только что была активность git")
+    remove(path)
 
 
 def _clone_app(clone):
@@ -2634,6 +2696,7 @@ FAILED_RETRY = 2 * 60         # чистка не смогла проверит�
 ROUTINE_EVERY = 6 * HOUR      # плановая safe-чистка, даже когда места много
 USELESS_FREED = 512 * MB      # чистка нашла меньше — мусора нет, дело в живой работе
 BLOCKED_RETRY = 15 * 60       # план есть, но заблокирован проверками — повтор скоро, без отката
+FAST_MELT = 2 * GB / HOUR     # место тает быстрее — паузы 30 мин/4 ч не ждать, повтор через BLOCKED_RETRY
 BLOCKED_NOTIFY_EVERY = 2 * HOUR
 REFILL_WINDOW = 2 * HOUR
 HOOK_MIN_GAP = 10 * 60        # хук сессии чистит не чаще (кроме аварии)
@@ -2906,9 +2969,18 @@ def assess(state, free, rate, now):
     return level, eta_h
 
 
-def decide(state, level, free, eta_h, now):
+def eta_to_low_h(free, rate):
+    """Часов до порога THRESHOLD_GB при текущей скорости (None — не тает)."""
+    if rate is None or rate >= 0 or free is None or free < THRESHOLD_GB * GB:
+        return None
+    return (free - THRESHOLD_GB * GB) / -rate / HOUR
+
+
+def decide(state, level, free, eta_h, now, rate=None):
     """(режим чистки или None, причина). Паузы считаются от чисток автоуборки:
-    хук сессии чистит safe-уровнем и не должен откладывать аварийную чистку."""
+    хук сессии чистит safe-уровнем и не должен откладывать аварийную чистку.
+    rate — скорость (байт/с): до порога меньше часа — чистить заранее; тает
+    быстрее FAST_MELT или прошлый план заблокирован — не ждать длинной паузы."""
     last = state.get("last_auto") or state.get("last_clean") or {}
     since = now - last.get("ts_epoch", 0)
     cooldown = state.get("cooldown", CLEAN_COOLDOWN)
@@ -2924,6 +2996,8 @@ def decide(state, level, free, eta_h, now):
         if since >= urgent_wait:
             return "emergency", f"до {EMERGENCY_GB} ГБ ~{max(1, round(eta_h * 60))} мин — аварийная чистка заранее"
         return None, f"обвал, до аварии ~{max(1, round(eta_h * 60))} мин; прошлая чистка {age(since)} назад"
+    fast = rate is not None and rate <= -FAST_MELT
+    blocked = blocked_summary(state.get("last_clean"), now) is not None
     if level in ("low", "refilling"):
         why = (f"до {EMERGENCY_GB} ГБ осталось ~{eta_h:.1f} ч" if falling
                else f"свободно {fmt(free)} — меньше {THRESHOLD_GB} ГБ")
@@ -2931,9 +3005,18 @@ def decide(state, level, free, eta_h, now):
             # Откат паузы нужен против пустых кругов при стоячем месте; при
             # обвале он молча ждал до аварии (2026-10: −27 ГБ/ч под паузой).
             cooldown = min(cooldown, CLEAN_COOLDOWN)
+        if fast or blocked:
+            # 2026-10-17: −4,2 ГБ/ч при 6,5 ГБ, а пауза отката — 4 ч.
+            cooldown = min(cooldown, BLOCKED_RETRY)
         if since >= cooldown:
             return "clean", why
         return None, f"{why}; следующая чистка через {age(cooldown - since)}"
+    to_low = eta_to_low_h(free, rate)
+    if to_low is not None and to_low < WATCH_HORIZON_H:
+        why = f"до {THRESHOLD_GB} ГБ ~{max(1, round(to_low * 60))} мин при текущей скорости — чистка заранее"
+        if since >= min(cooldown, CLEAN_COOLDOWN):
+            return "forecast", why
+        return None, f"{why}; прошлая чистка {age(since)} назад"
     if since >= ROUTINE_EVERY:
         return "routine", "плановая safe-уборка"
     return None, None
@@ -3490,16 +3573,20 @@ def watch():
     if CFG.get("invalid"):
         refresh_status(state, note="Настройки повреждены — очистка запрещена")
         return
-    mode, why = decide(state, level, free, eta_h, now)
+    mode, why = decide(state, level, free, eta_h, now, rate=rate)
     if mode is None:
         maybe_discover(state, level, now)   # статус ниже подхватит находку
         refresh_status(state, note=why)
         return
-    trigger = {"emergency": "watch:emergency", "clean": "watch", "routine": "routine"}[mode]
+    trigger = {"emergency": "watch:emergency", "clean": "watch", "forecast": "watch:forecast",
+               "routine": "routine"}[mode]
     print(f"{dt.datetime.now().isoformat(timespec='seconds')} {trigger}: {why}", flush=True)
     budget = 300 if mode == "emergency" else 600
+    # Прогноз: до порога меньше часа — deep (если разрешён auto_deep) уже сейчас,
+    # не дожидаясь, пока место упадёт ниже 20 ГБ.
+    soon_deep = mode == "forecast" and config().get("auto_deep") is True
     _, results, free_after, status = run_clean(
-        state, trigger, "watch", emergency=(mode == "emergency"), budget=budget)
+        state, trigger, "watch", deep=soon_deep, emergency=(mode == "emergency"), budget=budget)
     print(f"  {fmt(status['last_clean']['free_before'])} → {fmt(free_after)}, "
           f"найдено {fmt(sum(results.values()))}; уровень {status['level']}", flush=True)
     disc = maybe_discover(state, status["level"], time.time(), force=(mode == "routine"))
