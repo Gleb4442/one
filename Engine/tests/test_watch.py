@@ -182,4 +182,53 @@ finally:
     dc.is_diskpulse_running = orig_is_running
     dc.run = orig_run
 
+# --- 2026-10-17: план 24,6 ГБ заблокирован проверками ≠ «мусора нет» -----------
+# Было: clean пропускал всё, а watch писал «мусора нет», удваивал паузу до 4 ч
+# и ставил refilling.
+bctx = C(); bctx.emergency = False; bctx.deep = True; bctx.free_before = 6 * GB; bctx.failed = []
+bctx.skipped = []; bctx.out_of_time = lambda: False
+blocking = [dc.Item("worktree_caches", "deep", f"r/w{i}: .build (воркtree без активности 40 ч)", 2 * GB,
+                    lambda: (_ for _ in ()).throw(dc.Skipped("Не удалось полностью проверить свежие записи")))
+            for i in range(3)]
+real_live = dc.guard_live
+dc.guard_live = lambda fresh=False: None
+dc.DRY_RUN = True
+res = dc.apply_items(bctx, blocking, quiet=True)
+dc.guard_live = real_live
+check("заблокированные пункты собраны отдельно от «нечего чистить»",
+      res == {} and len(bctx.blocked) == 3 and bctx.blocked[0]["reason"].startswith("Не удалось"))
+sb = {"cooldown": 2 * H}
+rec = dc.record_clean(sb, bctx, res, 6 * GB, "watch", [])
+check("заблокировано: не useless, blocked_bytes = 6 ГБ", not rec["useless"] and rec["blocked_bytes"] == 6 * GB)
+check("заблокировано: пауза не удваивается, а сокращается до 15 мин", sb["cooldown"] == dc.BLOCKED_RETRY)
+melt = [[now - 1800 + i * 300, int(8 * GB - i * 0.35 * GB)] for i in range(7)]
+sb2 = dict(sb, samples=melt, last_clean=dict(rec, ts_epoch=now - 60))
+rb = dc.fill_rate(sb2, now)
+check("тает −4,2 ГБ/ч", rb is not None and rb < -4 * GB / H)
+lb, eb = dc.assess(sb2, 6 * GB, rb, now)
+check("заблокировано + тает быстро → low, а не refilling", lb == "low")
+bsum = dc.blocked_summary(sb2["last_clean"], now)
+act0 = {"builds": 0, "booted_sims": 0, "live_jobs": 0, "claude_sessions": 0, "swap_used_bytes": 0,
+        "orphans": [], "dead_translocated": 0}
+head = dc.headline(lb, 6 * GB, rb, act0, blocked=bsum)
+check("заголовок: план заблокирован проверками, с причиной",
+      "заблокирован" in head and "6.0 ГБ" in head and "свежие записи" in head and "мусора нет" not in head)
+check("совет называет заблокированный пункт", any("Заблокировано" in t for t in dc.advice(lb, act0, rb, blocked=bsum)))
+dc.config = lambda: {"notify": True}
+sent_b = []
+dc.notify = lambda t, x: sent_b.append((t, x))
+dc.save_state = lambda st: None
+check("уведомление о блокировке отправлено", dc.maybe_notify_blocked(sb2, sb2["last_clean"], now) and len(sent_b) == 1)
+check("повтор того же набора через минуту — тихо", not dc.maybe_notify_blocked(sb2, sb2["last_clean"], now + 60))
+check("через 2 ч — напомнить", dc.maybe_notify_blocked(sb2, sb2["last_clean"], now + 2 * H + 1))
+dc.notify = orig_notify
+status = {"level": lb, "headline": head, "updated": "t", "activity": act0, "rate_bytes_per_hour": int(rb * H),
+          "eta_hours_to_critical": eb, "last_clean": sb2["last_clean"], "blocked": bsum, "note": None,
+          "advice": [], "auto": {"installed": True}, "running": None}
+rep = dc.render_report(status)
+check("report.md перечисляет заблокированное с причиной",
+      "заблокировано проверками" in rep and "r/w0: .build" in rep and "свежие записи" in rep)
+check("мелкая блокировка (< 512 МБ) — обычная пустая чистка",
+      dc.blocked_summary({"ts_epoch": now, "blocked_bytes": 100 * dc.MB}, now) is None)
+
 sys.exit(check.done())

@@ -2164,9 +2164,19 @@ def log_run(ctx, results, free_after):
         pass
 
 
+def _block(ctx, item, reason):
+    """Пункт плана есть, но проверки не дали его удалить: это не «мусора нет»."""
+    if not isinstance(getattr(ctx, "blocked", None), list):
+        ctx.blocked = []
+    ctx.blocked.append({"sweep": item.sweep, "tier": item.tier, "description": item.desc,
+                        "bytes": int(item.size or 0), "reason": str(reason)[:200]})
+
+
 def apply_items(ctx, items, quiet=False):
     results = {}
     ctx.completed_items = 0
+    if not isinstance(getattr(ctx, "blocked", None), list):
+        ctx.blocked = []
     if not DRY_RUN and items:
         bad = safety_selftest()
         if bad:
@@ -2197,11 +2207,13 @@ def apply_items(ctx, items, quiet=False):
         except Skipped as exc:
             ok = False
             ctx.skipped.append(f"{i.desc}: {exc}")
+            _block(ctx, i, exc)
             if not quiet:
                 print(f"  ⏸ пропущено, {exc}: {i.desc}")
         except Refused as exc:
             ok = False
             ctx.skipped.append(i.desc + ": отказ правил безопасности")
+            _block(ctx, i, "отказ правил безопасности")
             if not quiet:
                 print(f"  ✗ отказ белого списка: {short(str(exc))}")
         except Exception as exc:
@@ -2621,6 +2633,8 @@ PREEMPT_H = 0.25              # до аварии меньше 15 мин — а�
 FAILED_RETRY = 2 * 60         # чистка не смогла проверить процессы — повтор скоро, без отката
 ROUTINE_EVERY = 6 * HOUR      # плановая safe-чистка, даже когда места много
 USELESS_FREED = 512 * MB      # чистка нашла меньше — мусора нет, дело в живой работе
+BLOCKED_RETRY = 15 * 60       # план есть, но заблокирован проверками — повтор скоро, без отката
+BLOCKED_NOTIFY_EVERY = 2 * HOUR
 REFILL_WINDOW = 2 * HOUR
 HOOK_MIN_GAP = 10 * 60        # хук сессии чистит не чаще (кроме аварии)
 SAMPLE_KEEP = 6 * HOUR
@@ -2877,9 +2891,11 @@ def assess(state, free, rate, now):
     low = free is not None and free < THRESHOLD_GB * GB
     falling = eta_h is not None and eta_h < WATCH_HORIZON_H
     recent = now - last.get("ts_epoch", 0) < REFILL_WINDOW
+    blocked = recent and (last.get("blocked_bytes") or 0) >= USELESS_FREED
     if free is not None and free < EMERGENCY_GB * GB:
         level = "critical"
-    elif (low or falling) and recent and (last.get("useless") or (rate is not None and rate < -GB / HOUR)):
+    elif (low or falling) and recent and not blocked and \
+            (last.get("useless") or (rate is not None and rate < -GB / HOUR)):
         level = "refilling"
     elif low or falling:
         level = "low"
@@ -2932,10 +2948,27 @@ def pending_decision(disc):
     return (need, top["path"]) if top and need >= 2 * GB else None
 
 
-def advice(level, act, rate, disc=None):
+def blocked_summary(last, now=None):
+    """Свежая чистка, план которой заблокирован проверками: {'bytes', 'items',
+    'reasons': [(причина, байты)]} или None."""
+    now = now or time.time()
+    last = last or {}
+    if now - last.get("ts_epoch", 0) > REFILL_WINDOW or (last.get("blocked_bytes") or 0) < USELESS_FREED:
+        return None
+    reasons = {}
+    for b in last.get("blocked") or []:
+        reasons[b.get("reason", "?")] = reasons.get(b.get("reason", "?"), 0) + (b.get("bytes") or 0)
+    return {"bytes": last["blocked_bytes"], "items": (last.get("blocked") or [])[:10],
+            "reasons": sorted(reasons.items(), key=lambda kv: -kv[1])}
+
+
+def advice(level, act, rate, disc=None, blocked=None):
     tips = []
     if level not in ("low", "refilling", "critical"):
         return tips
+    if blocked:
+        for b in blocked["items"][:3]:
+            tips.append(f"Заблокировано проверкой ({b['reason']}): {fmt(b['bytes'])} — {b['description']}.")
     if pending_decision(disc):
         tips += ["Нужно решение: " + line for line in
                  discovery_lines({"items": [i for i in disc["items"] if i["kind"] != "auto"]}, limit=3)]
@@ -2955,12 +2988,17 @@ def advice(level, act, rate, disc=None):
     return tips
 
 
-def headline(level, free, rate, act, auto=True, disc=None):
+def headline(level, free, rate, act, auto=True, disc=None, blocked=None):
     f = fmt(free)
     pending = pending_decision(disc) if level in ("low", "refilling", "critical") else None
+    blocked = blocked if level in ("low", "refilling", "critical", "tight") else None
+    why = "; ".join(r for r, _ in blocked["reasons"][:2]) if blocked else ""
     if level == "critical":
         return f"Свободно {f} — авария, сборки и Bash падают" + \
+            (f"; план {fmt(blocked['bytes'])} заблокирован проверками ({why})" if blocked else "") + \
             (f"; ждёт решения {fmt(pending[0])}: {pending[1]}" if pending else "")
+    if blocked:
+        return f"Свободно {f} — план {fmt(blocked['bytes'])} заблокирован проверками ({why})"
     if pending:
         return (f"Свободно {f} — автоуборке удалять нечего, но {fmt(pending[0])} неопознанного"
                 f" ждут решения: {pending[1]}")
@@ -3009,6 +3047,24 @@ def notify(title, text):
          "-e", "end run", title, text], timeout=10, any_code=True)
 
 
+def maybe_notify_blocked(state, last, now):
+    """План ≥ 1 ГБ заблокирован проверками — сказать человеку, с причиной.
+    Не чаще BLOCKED_NOTIFY_EVERY для того же набора пунктов."""
+    if not last or (last.get("blocked_bytes") or 0) < GB or not config().get("notify", True):
+        return False
+    key = hashlib.sha1("|".join(sorted(b["description"] for b in last.get("blocked") or [])).encode()).hexdigest()[:12]
+    sent = state.get("blocked_notified") or {}
+    if sent.get("key") == key and now - sent.get("ts", 0) < BLOCKED_NOTIFY_EVERY:
+        return False
+    top = (last.get("blocked") or [{}])[0]
+    notify("Диск: уборка заблокирована проверками",
+           f"План {fmt(last['blocked_bytes'])} не удалён. Крупнее всего: {top.get('description', '?')}"
+           f" — {top.get('reason', '?')}. Подробно: `diskcare.py status`.")
+    state["blocked_notified"] = {"ts": int(now), "key": key}
+    save_state(state)
+    return True
+
+
 def maybe_notify(state, level, head, now):
     """Только когда стало хуже, или плохое держится дольше NOTIFY_REPEAT."""
     prev = state.get("level", "ok")
@@ -3034,9 +3090,10 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None):
         total = None
     agent = os.path.exists(AGENT_PLIST)
     disc = state.get("discovery")
-    head = headline(level, free, rate, act, auto=agent, disc=disc)
-    tips = advice(level, act, rate, disc=disc)
     last = state.get("last_clean")
+    blocked = blocked_summary(last, now)
+    head = headline(level, free, rate, act, auto=agent, disc=disc, blocked=blocked)
+    tips = advice(level, act, rate, disc=disc, blocked=blocked)
     status = {
         "version": 1,
         "updated": dt.datetime.now().isoformat(timespec="seconds"),
@@ -3053,6 +3110,7 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None):
         "note": "Настройки повреждены — очистка запрещена" if config().get("invalid") else note,
         "running": running,
         "last_clean": last,
+        "blocked": blocked,
         "history": state.get("history", [])[-10:],
         "cooldown_s": state.get("cooldown", CLEAN_COOLDOWN),
         "auto": {"installed": agent, "interval_s": 300, "notify": config().get("notify", True),
@@ -3086,7 +3144,12 @@ def render_report(s):
         lines.append(f"- последняя чистка {lc['ts']} ({lc['trigger']}, {lc['tier']}): "
                      f"{fmt(lc.get('free_before'))} → {fmt(lc.get('free_after'))}; {what}")
         if lc.get("killed"):
-            lines.append(f"- завершены сироты карантинных копий: {len(lc['killed'])}")
+            lines.append(f"- завершены осиротевшие процессы: {len(lc['killed'])}")
+    bl = s.get("blocked")
+    if bl:
+        lines.append(f"- заблокировано проверками: {fmt(bl['bytes'])} — это НЕ «мусора нет», план есть:")
+        for b in bl["items"][:6]:
+            lines.append(f"  - {fmt(b['bytes'])} {b['description']} — {b['reason']}")
     if s.get("note"):
         lines.append(f"- решение: {s['note']}")
     for t in s["advice"]:
@@ -3100,11 +3163,18 @@ def record_clean(state, ctx, results, free_after, trigger, killed):
     est = sum(results.values())
     tier = "emergency" if ctx.emergency else ("deep" if ctx.deep else "safe")
     failed = bool(getattr(ctx, "failed", [])) and not est
-    useless = est < USELESS_FREED and not killed and not failed
+    blocked = sorted(getattr(ctx, "blocked", None) or [], key=lambda b: -b["bytes"])
+    blocked_bytes = sum(b["bytes"] for b in blocked)
+    # План нашёл место, а проверки не дали удалить — это не «мусора нет»:
+    # пауза не удваивается, уровень не refilling, человек узнаёт причины.
+    is_blocked = blocked_bytes >= USELESS_FREED
+    useless = est < USELESS_FREED and not killed and not failed and not is_blocked
     still_low = free_after is not None and free_after < THRESHOLD_GB * GB
     prev = state.get("cooldown", CLEAN_COOLDOWN)
     if failed:
         state["cooldown"] = prev          # сбой проверки ничего не говорит о мусоре
+    elif is_blocked and est < USELESS_FREED:
+        state["cooldown"] = min(prev, BLOCKED_RETRY)
     elif useless and still_low:
         # Откат копит только автоуборка: хук на старте каждой сессии чистит
         # safe-уровнем и не должен удлинять паузу watch.
@@ -3124,6 +3194,8 @@ def record_clean(state, ctx, results, free_after, trigger, killed):
         "by_sweep": results,
         "killed": killed,
         "useless": useless,
+        "blocked_bytes": blocked_bytes,
+        "blocked": blocked[:20],
         "completed_items": getattr(ctx, "completed_items", 0),
         "skipped": getattr(ctx, "skipped", []),
         "failed": getattr(ctx, "failed", []),
@@ -3135,7 +3207,7 @@ def record_clean(state, ctx, results, free_after, trigger, killed):
     if rec["freed_df"] is not None and rec["freed_df"] >= USELESS_FREED:
         state["last_jump_epoch"] = rec["ts_epoch"]
     hist = state.get("history", [])
-    hist.append({k: rec[k] for k in ("ts", "trigger", "tier", "free_before", "free_after", "freed_estimate", "freed_df", "completed_items", "skipped", "failed")})
+    hist.append({k: rec[k] for k in ("ts", "trigger", "tier", "free_before", "free_after", "freed_estimate", "freed_df", "completed_items", "blocked_bytes", "skipped", "failed")})
     state["history"] = hist[-30:]
     return rec
 
@@ -3148,7 +3220,8 @@ def refresh_status(state, note=None, running=None, procs=None, jobs=None):
     level, eta_h = assess(state, free, rate, now)
     act = activity_snapshot(procs if procs is not None else ps_procs(),
                             jobs if jobs is not None else load_jobs())
-    head = headline(level, free, rate, act, disc=state.get("discovery"))
+    head = headline(level, free, rate, act, disc=state.get("discovery"),
+                    blocked=blocked_summary(state.get("last_clean"), now))
     maybe_notify(state, level, head, now)
     state["level"] = level
     save_state(state)
@@ -3195,8 +3268,14 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
         print(f"  ✓ завершено сирот карантинных копий: {len(killed)}")
     free_after = free_bytes()
     log_run(ctx, results, free_after)
-    record_clean(state, ctx, results, free_after, trigger, killed)
+    rec = record_clean(state, ctx, results, free_after, trigger, killed)
     status = refresh_status(state, procs=ctx.live.procs, jobs=ctx.jobs)
+    if trigger != "decision":
+        maybe_notify_blocked(state, rec, time.time())
+    if not quiet and rec.get("blocked_bytes", 0) >= USELESS_FREED:
+        print(f"\nЗаблокировано проверками: {fmt(rec['blocked_bytes'])} (это не «мусора нет»):")
+        for b in rec["blocked"][:10]:
+            print(f"  {fmt(b['bytes']):>9}  [{b['sweep']}] {b['description']} — {b['reason']}")
     return ctx, results, free_after, status
 
 
