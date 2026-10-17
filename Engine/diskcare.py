@@ -115,7 +115,8 @@ def load_config():
       auto_deep               bool  глубокая автоочистка при <20 ГБ (false)
       emergency_deep          bool  глубокая очистка при аварии <3 ГБ (true)
       guard_gb                число Bash-хук guard не пускает тяжёлые команды ниже (5)
-      erase_idle_simulators   bool  стирать крупные простаивающие общие симуляторы (false)
+      erase_idle_simulators   bool  предлагать стереть крупные простаивающие общие симуляторы
+                                    (false); стираются только с согласия человека
       hotspots                [[подпись, путь]] ещё места для отчёта audit
       orphan_patterns         [str] ещё куски команд долгоживущих dev-процессов,
                                     которые показывать как сирот (например "run-ui.sh")
@@ -197,7 +198,8 @@ TERMINAL_STATES = {
 # Агентские симуляторы. С agent_sim_prefix ("myapp-"): `myapp-<id задачи>-…`,
 # `myapp-job-<id>`, `myapp-<тема>`. Без него — только `…job-<id>…`, и только
 # если такая задача Claude есть и завершена. Остальные устройства — общие:
-# их можно лишь стереть (erase), и то если включено erase_idle_simulators.
+# их можно лишь стереть (erase), и только с согласия человека (sims_ask), если
+# включено erase_idle_simulators.
 _SIM_PREFIX = CFG.get("agent_sim_prefix") if isinstance(CFG.get("agent_sim_prefix"), str) else ""
 AGENT_SIM = re.compile("^" + re.escape(_SIM_PREFIX)) if _SIM_PREFIX else re.compile(r"job-[0-9a-f]{8}\b")
 AGENT_SIM_JOB = re.compile(
@@ -1251,12 +1253,13 @@ class Ctx:
 
 
 class Item:
-    __slots__ = ("sweep", "tier", "desc", "size", "action", "approx", "target")
+    __slots__ = ("sweep", "tier", "desc", "size", "action", "approx", "target", "meta")
 
-    def __init__(self, sweep, tier, desc, size, action, approx=False, target=None):
+    def __init__(self, sweep, tier, desc, size, action, approx=False, target=None, meta=None):
         self.sweep, self.tier, self.desc = sweep, tier, desc
         self.size, self.action, self.approx = size, action, approx
         self.target = target   # один путь пункта — для решений человека
+        self.meta = meta or {}   # подписи для панели решений (имя устройства, воркtree)
 
 
 # --- Уборки: safe -----------------------------------------------------------
@@ -1771,20 +1774,129 @@ def sweep_sims(ctx):
                         sim_still_idle(udid, path)
                         checked_run(["xcrun", "simctl", "delete", udid], timeout=120)
                 yield Item("sims", "deep", f"удалить симулятор «{name}» — {why}", size, delete)
-            else:
-                if not ERASE_IDLE_SIMS or idle < HOUR:
-                    continue
-                size = du(path)
-                if size < GB:
-                    continue
 
-                def erase(udid=udid, path=path):
-                    if not DRY_RUN:
-                        sim_still_idle(udid, path)
-                        checked_run(["xcrun", "simctl", "erase", udid], timeout=120)
-                yield Item("sims", "deep",
-                           f"стереть общий симулятор «{name}» (устройство остаётся, приложение ставить заново)",
-                           size, erase)
+
+SIM_ASK_MIN = GB
+
+
+def sweep_sims_ask(ctx):
+    """Общие симуляторы (не агентские) — только стереть и только с согласия
+    человека: в них могут быть настроенные аккаунты и данные приложений.
+    Выключенные, ≥ 1 ГБ, не запускались час, никем не заняты. Сами устройства
+    не удаляются никогда."""
+    if not ERASE_IDLE_SIMS:
+        return
+    raw = run(["xcrun", "simctl", "list", "devices", "-j"], timeout=60)
+    try:
+        catalog = json.loads(raw or "").get("devices", {})
+    except ValueError:
+        return
+    for devices in catalog.values():
+        for dev in devices:
+            name, udid = dev.get("name") or "", dev.get("udid") or ""
+            path = os.path.join(SIM_DEVICES, udid)
+            if not udid or AGENT_SIM.search(name):
+                continue   # агентские — это sweep_sims
+            if ASK_PATHS is not None and os.path.realpath(path) not in ASK_PATHS:
+                continue
+            if dev.get("state") != "Shutdown" or not os.path.isdir(path):
+                continue   # загруженное устройство — чей-то живой прогон
+            if ctx.live.busy(path) or ctx.live.cmd_mentions(udid):
+                continue
+            last = newest_mtime(path)
+            booted = dev.get("lastBootedAt")
+            if booted:
+                try:
+                    last = max(last, dt.datetime.strptime(booted, "%Y-%m-%dT%H:%M:%SZ")
+                               .replace(tzinfo=dt.timezone.utc).timestamp())
+                except ValueError:
+                    pass
+            idle = ctx.now - last
+            if idle < HOUR:
+                continue
+            size = du(path, timeout=60)
+            if size < SIM_ASK_MIN:
+                continue
+
+            def erase(udid=udid, path=path):
+                if not DRY_RUN:
+                    sim_still_idle(udid, path)
+                    checked_run(["xcrun", "simctl", "erase", udid], timeout=120)
+            yield Item("sims_ask", "ask",
+                       f"с вашего согласия: стереть общий симулятор «{name}» — не запускался {age(idle)}"
+                       f" (устройство остаётся, приложения ставить заново)",
+                       size, erase, target=path, meta={"name": name})
+
+
+WORKTREE_ASK_MIN = 500 * MB
+
+
+def worktree_landed(wt):
+    """True — правок (включая новые файлы) и невыгруженных коммитов нет;
+    False — есть; None — git не ответил (считать ценным)."""
+    dirty = run(["git", "-C", wt, "-c", "core.fsmonitor=false", "--no-optional-locks",
+                 "status", "--porcelain", "--untracked-files=all"], timeout=60)
+    ahead = run(["git", "-C", wt, "rev-list", "--count", "HEAD", "--not", "--remotes"], timeout=60)
+    if dirty is None or ahead is None:
+        return None
+    return not dirty.strip() and ahead.strip() == "0"
+
+
+def sweep_worktree_ask(ctx):
+    """Воркtree целиком — только с согласия: «приземлённый» (0 правок, 0
+    невыгруженных коммитов), тишина больше суток, никем не занят. Удаляет его
+    `git worktree remove` без --force: git сам откажет, если что-то появилось.
+    Ветка и коммиты остаются в репозитории."""
+    for repo in repo_roots():
+        for wt in worktrees(repo):
+            if ASK_PATHS is not None and os.path.realpath(wt) not in ASK_PATHS:
+                continue
+            last = worktree_last_activity(wt)
+            if not last or ctx.now - last < DAY:
+                continue
+            if ctx.live.busy(wt) or ctx.live.cmd_mentions(wt):
+                continue
+            if worktree_landed(wt) is not True:
+                continue
+            size = du(wt, timeout=60)
+            if size < WORKTREE_ASK_MIN:
+                continue
+            idle = ctx.now - last
+            yield Item("worktree_ask", "ask",
+                       f"с вашего согласия: воркtree {os.path.basename(repo)}/{os.path.basename(wt)} целиком —"
+                       f" приземлён (0 правок, всё выгружено), тишина {age(idle)}",
+                       size, lambda r=repo, w=wt: remove_worktree(r, w), target=wt,
+                       meta={"name": f"{os.path.basename(repo)} · {os.path.basename(wt)}"})
+
+
+def remove_worktree(repo, wt):
+    """git worktree remove (без --force) — только по согласию человека на этот
+    самый каталог (тот же inode) и после всех проверок заново."""
+    if DRY_RUN:
+        return
+    assert_config()
+    key = canonical(wt)
+    approved = APPROVED_IDENTITIES is not None and key in APPROVED_IDENTITIES
+    if not approved and not (ASK_PATHS is not None and key in ASK_PATHS):
+        raise Skipped("воркtree удаляется только по согласию человека")
+    try:
+        ident = identity(os.lstat(wt))
+    except OSError as exc:
+        raise Skipped("воркtree уже нет") from exc
+    if approved and tuple(APPROVED_IDENTITIES[key]) != ident:
+        raise Skipped("Объект заменён после согласия")
+    if worktree_of(key) != key or not os.path.isfile(os.path.join(wt, ".git")):
+        raise Refused(wt)   # только связанный воркtree (.git — файл), не основной чекаут
+    live = guard_live(fresh=True)
+    if live.busy(wt) or live.cmd_mentions(wt):
+        raise Skipped("воркtree занят живым процессом")
+    last = worktree_last_activity(wt)
+    if last is None or time.time() - last < HOUR:
+        raise Skipped("в воркtree недавно была активность git")
+    if worktree_landed(wt) is not True:
+        raise Skipped("в воркtree появились правки или невыгруженные коммиты")
+    checked_run(["git", "-C", repo, "worktree", "remove", wt], timeout=300)
+    REMOVED_NOW.append(key)
 
 
 def sim_still_idle(udid, path):
@@ -2117,6 +2229,8 @@ SWEEPS = [
     ("tmp_ask",           "ask",  sweep_tmp_ask,           set()),
     ("caches_ask",        "ask",  sweep_caches_ask,        set()),
     ("derived_ask",       "ask",  sweep_derived_ask,       set()),
+    ("sims_ask",          "ask",  sweep_sims_ask,          set()),
+    ("worktree_ask",      "ask",  sweep_worktree_ask,      set()),
 ]
 EMERGENCY_ORDER = ["jobs_tmp", "sign_clones", "tmp_builds", "derived_orphans", "sims", "derived_idle", "pif",
                    "docker", "coredevice_deltas", "worktree_caches", "module_cache",
@@ -2344,6 +2458,41 @@ ASK = [
     (DATA_VOLUME + "/System/Library/AssetsV2/com_apple_MobileAsset_MacSoftwareUpdate",
      "Скачанное обновление macOS (+ раздутый Preboot)", "установить обновление — система уберёт сама; без sudo не трогается"),
 ]
+
+OFFER_MIN = GB
+OFFER_EVERY = 6 * HOUR
+OFFER_FRESH = DAY
+
+
+def offers_from_sizes(sizes, now=None):
+    """Данные «только с согласия» (ASK) крупнее OFFER_MIN — что предложить человеку."""
+    items = [{"label": what, "path": short(path), "bytes": sizes.get(path) or 0, "how": how}
+             for path, what, how in ASK if (sizes.get(path) or 0) >= OFFER_MIN]
+    return {"ts": int(now or time.time()), "items": sorted(items, key=lambda i: -i["bytes"])}
+
+
+def measure_offers(state, now, timeout=30):
+    """Перемерить данные «только с согласия» (не чаще OFFER_EVERY). Только в
+    интерактивных запусках: из launchd du по чужим контейнерам (Telegram, Docker)
+    и по Загрузкам вызвал бы запрос доступа macOS."""
+    if now - (state.get("offers") or {}).get("ts", 0) < OFFER_EVERY:
+        return state.get("offers")
+    sizes = {}
+    for path, _what, _how in ASK:
+        if os.path.exists(path):
+            out = run(["du", "-skx", path], timeout=timeout, any_code=True)
+            try:
+                sizes[path] = int(out.split()[0]) * 1024 if out else 0
+            except (IndexError, ValueError):
+                sizes[path] = 0
+    state["offers"] = offers_from_sizes(sizes, now)
+    return state["offers"]
+
+
+def fresh_offers(state, now=None):
+    o = state.get("offers") or {}
+    return o if o.get("items") and (now or time.time()) - o.get("ts", 0) <= OFFER_FRESH else None
+
 
 ORPHAN_RX = re.compile("|".join([r"server\.py|http\.server|cloudflared|ngrok|"
                                   r"xcodebuild|vite|next dev|tsx watch|simctl"] +
@@ -2585,6 +2734,9 @@ def audit(args):
 
     print("\n## Только с согласия человека (данные — скрипт их не удаляет)")
     ask_sizes = measure_all([a[0] for a in ASK])
+    st = load_state()
+    st["offers"] = offers_from_sizes(ask_sizes)
+    save_state(st)
     for path, what, how in ASK:
         s = ask_sizes.get(path)
         if s and s >= 300 * MB:
@@ -2723,6 +2875,9 @@ SWEEP_LABELS = {
     "tmp_builds": "сборки в /private/tmp",
     "tmp_ask": "временные папки (с согласия)",
     "caches_ask": "кэши приложений (с согласия)",
+    "derived_ask": "сборки Xcode (с согласия)",
+    "sims_ask": "общие симуляторы (с согласия)",
+    "worktree_ask": "воркtree целиком (с согласия)",
 }
 
 BUILD_RX = re.compile(r"(^|/)xcodebuild\s|(^|/)swift-build\s")
@@ -3045,13 +3200,15 @@ def blocked_summary(last, now=None):
             "reasons": sorted(reasons.items(), key=lambda kv: -kv[1])}
 
 
-def advice(level, act, rate, disc=None, blocked=None):
+def advice(level, act, rate, disc=None, blocked=None, offers=None):
     tips = []
     if level not in ("low", "refilling", "critical"):
         return tips
     if blocked:
         for b in blocked["items"][:3]:
             tips.append(f"Заблокировано проверкой ({b['reason']}): {fmt(b['bytes'])} — {b['description']}.")
+    for o in (offers or {}).get("items", [])[:3]:
+        tips.append(f"С вашего согласия: {o['label']} {fmt(o['bytes'])} ({o['path']}) — {o['how']}.")
     if pending_decision(disc):
         tips += ["Нужно решение: " + line for line in
                  discovery_lines({"items": [i for i in disc["items"] if i["kind"] != "auto"]}, limit=3)]
@@ -3176,7 +3333,7 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None):
     last = state.get("last_clean")
     blocked = blocked_summary(last, now)
     head = headline(level, free, rate, act, auto=agent, disc=disc, blocked=blocked)
-    tips = advice(level, act, rate, disc=disc, blocked=blocked)
+    tips = advice(level, act, rate, disc=disc, blocked=blocked, offers=fresh_offers(state, now))
     status = {
         "version": 1,
         "updated": dt.datetime.now().isoformat(timespec="seconds"),
@@ -3194,6 +3351,7 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None):
         "running": running,
         "last_clean": last,
         "blocked": blocked,
+        "offers": fresh_offers(state, now),
         "history": state.get("history", [])[-10:],
         "cooldown_s": state.get("cooldown", CLEAN_COOLDOWN),
         "auto": {"installed": agent, "interval_s": 300, "notify": config().get("notify", True),
@@ -3352,6 +3510,11 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
     free_after = free_bytes()
     log_run(ctx, results, free_after)
     rec = record_clean(state, ctx, results, free_after, trigger, killed)
+    if mode == "clean" and free_after is not None and free_after < THRESHOLD_GB * GB:
+        try:
+            measure_offers(state, time.time())
+        except Exception:
+            pass   # предложение человеку не должно ронять чистку
     status = refresh_status(state, procs=ctx.live.procs, jobs=ctx.jobs)
     if trigger != "decision":
         maybe_notify_blocked(state, rec, time.time())
@@ -3373,7 +3536,7 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
 # запоминается: снова спросим, только если папка выросла на 1 ГБ или через 30 дней.
 
 DECISIONS = os.path.join(STATE_DIR, "decisions.json")
-ASK_SWEEPS = {"tmp_ask", "caches_ask", "derived_ask"}
+ASK_SWEEPS = {"tmp_ask", "caches_ask", "derived_ask", "sims_ask", "worktree_ask"}
 DECISION_SCAN_EVERY = 30 * 60   # вопросы ищутся чаще, чем идёт поиск неучтённого
 DECISION_TTL = DAY
 DECISION_MAX = 3
@@ -3401,6 +3564,17 @@ def _decision_text(item, idle):
         return ("Удалить сборку Xcode?",
                 f"Сборка проекта «{derived_label(ws)}» занимает {size}, её не открывали {age(idle)}.",
                 "Исходники не трогаются. Xcode пересоберёт её при следующем запуске за несколько минут.")
+    if item.sweep == "sims_ask":
+        return ("Стереть симулятор?",
+                f"Симулятор «{item.meta.get('name', name)}» занимает {size}, не запускался {age(idle)}.",
+                "Устройство остаётся в списке; стираются установленные приложения и их данные."
+                " Выключен и никем не занят.")
+    if item.sweep == "worktree_ask":
+        return ("Удалить воркtree?",
+                f"Воркtree «{item.meta.get('name', name)}» занимает {size}: правок нет, всё выгружено,"
+                f" тишина {age(idle)}.",
+                "Ветка и коммиты остаются в репозитории. Сессия, работавшая в этой папке, в неё"
+                " уже не вернётся. git сам откажет, если появятся правки.")
     if item.sweep == "caches_ask":
         return ("Удалить кэш приложения?",
                 f"Кэш «{name}» занимает {size} и не обновлялся {age(idle)}. "
@@ -3543,6 +3717,15 @@ def maybe_discover(state, level, now, force=False):
                    f"{fmt(pending[0])} неопознанного, крупнее всего {pending[1]}. Автоуборка такое не"
                    f" трогает — DiskPulse → «Глубже…» или `diskcare.py audit`.")
             state["discovery_notified"] = {"ts": int(now), "path": pending[1]}
+    offers = fresh_offers(state, now)
+    total = sum(o["bytes"] for o in (offers or {}).get("items", []))
+    if offers and total >= 2 * GB and level in ("low", "refilling", "critical") and config().get("notify", True):
+        sent = state.get("offers_notified") or {}
+        if now - sent.get("ts", 0) >= DISCOVER_NOTIFY_EVERY:
+            top = ", ".join(f"{o['label']} {fmt(o['bytes'])}" for o in offers["items"][:3])
+            notify("Диск: нужно ваше решение",
+                   f"Данные, которые движок сам не удаляет: {top}. Как чистить — `diskcare.py status`.")
+            state["offers_notified"] = {"ts": int(now)}
     new = []
     if ask:
         state["decisions_ts"] = int(now)

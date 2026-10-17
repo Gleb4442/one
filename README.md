@@ -55,7 +55,7 @@ Create `~/Library/Application Support/diskcare/config.json` to add personal rule
 | `protect` | Extra folders DiskPulse must never touch |
 | `spm_store` | A shared SwiftPM checkout folder; duplicate copies in Xcode build data become links to it |
 | `agent_sim_prefix` | Name prefix of simulators your agents create (e.g. `myapp-`) |
-| `erase_idle_simulators` | Also erase large idle shared simulators (default `false`) |
+| `erase_idle_simulators` | Offer to erase large idle shared simulators — only with your consent, in the decision panel (default `false`) |
 | `notify` | macOS notifications when space runs low (default `true`) |
 | `auto_deep` | Also run "deep" automatically below 20 GB (default `false`) |
 | `emergency_deep` | Run "deep" in an emergency — below 3 GB or minutes before it (default `true`) |

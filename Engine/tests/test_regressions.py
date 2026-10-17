@@ -335,4 +335,98 @@ with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-idle-") as roo
     c.live = Held()
     check("worktree held by a process is never idle", dc.worktree_idle_for(c, wt) is None)
 
+
+# --- consent-only class: whole worktrees, shared simulators, data offers ------
+import json as _json
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-ask-") as root:
+    remote = os.path.join(root, "remote.git")
+    repo = os.path.join(root, "repo")
+    g = lambda *a: sp.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                          check=True, capture_output=True)
+    g("init", "-q", "--bare", remote)
+    g("init", "-q", repo)
+    touch(os.path.join(repo, "README"))
+    g("-C", repo, "add", "-A"); g("-C", repo, "commit", "-qm", "init")
+    g("-C", repo, "remote", "add", "origin", remote); g("-C", repo, "push", "-q", "origin", "HEAD:main")
+    landed = os.path.join(repo, ".claude", "worktrees", "landed")
+    dirty = os.path.join(repo, ".claude", "worktrees", "dirty")
+    g("-C", repo, "worktree", "add", "-q", "-b", "landed", landed)
+    g("-C", repo, "worktree", "add", "-q", "-b", "dirty", dirty)
+    touch(os.path.join(dirty, "new-work.txt"))
+    for w in (landed, dirty):
+        age_tree(w, day_ago - 3600)
+        gd = dc.git_dir(w)
+        for f in ("index", "HEAD", "logs/HEAD"):
+            if os.path.exists(os.path.join(gd, f)):
+                os.utime(os.path.join(gd, f), (day_ago - 3600,) * 2)
+
+    class AskCtx:
+        now = time.time()
+        live = QuietLive()
+        ask = True
+    with patch.object(dc, "repo_roots", return_value=[os.path.realpath(repo)]), \
+            patch.object(dc, "WORKTREE_ASK_MIN", 1):
+        items = list(dc.sweep_worktree_ask(AskCtx()))
+        targets = {i.target for i in items}
+        check("landed idle worktree is offered (ask tier only)",
+              targets == {os.path.realpath(landed)} and all(i.tier == "ask" for i in items))
+        check("worktree with new uncommitted file is not offered", os.path.realpath(dirty) not in targets)
+        title, explain, safe = dc._decision_text(items[0], 90000)
+        check("decision text names the worktree and keeps the branch",
+              title == "Удалить воркtree?" and "repo · landed" in explain and "Ветка" in safe)
+        dc.DRY_RUN = False
+        dc.APPROVED_IDENTITIES = None
+        dc.ASK_PATHS = None
+        with patch.object(dc, "guard_live", return_value=QuietLive()):
+            check("without consent the worktree is never removed",
+                  raises(dc.Skipped, items[0].action) and os.path.isdir(landed))
+            dc.APPROVED_IDENTITIES = {dc.canonical(landed): (0, 0, 0)}
+            check("consent for another inode is refused",
+                  raises(dc.Skipped, items[0].action) and os.path.isdir(landed))
+            dc.APPROVED_IDENTITIES = {dc.canonical(landed): dc.identity(os.lstat(landed))}
+            items[0].action()
+            dc.APPROVED_IDENTITIES = None
+        check("approved landed worktree removed by git worktree remove", not os.path.exists(landed))
+        branches = sp.run(["git", "-C", repo, "branch", "--list", "landed"], capture_output=True, text=True).stdout
+        check("its branch stays in the repository", "landed" in branches)
+        check("dirty worktree untouched", os.path.isfile(os.path.join(dirty, "new-work.txt")))
+        check("main checkout is never removed as a worktree",
+              raises((dc.Refused, dc.Skipped), lambda: dc.remove_worktree(repo, repo)))
+
+    devices = os.path.join(root, "Devices")
+    sims = {"shared": "AAAA-1111", "agentjob": "BBBB-2222", "booted": "CCCC-3333"}
+    for udid in sims.values():
+        touch(os.path.join(devices, udid, "device.plist"))
+        touch(os.path.join(devices, udid, "data", "x.db"), "y" * 4096)
+    age_tree(devices, day_ago)
+    listing = _json.dumps({"devices": {"rt": [
+        {"name": "Shared Phone", "udid": sims["shared"], "state": "Shutdown"},
+        {"name": "x job-0123abcd", "udid": sims["agentjob"], "state": "Shutdown"},
+        {"name": "Busy Phone", "udid": sims["booted"], "state": "Booted"}]}})
+
+    class SimCtx:
+        now = time.time()
+        live = QuietLive()
+        jobs = {}
+        sim_job_settle = 3600
+    with patch.object(dc, "SIM_DEVICES", devices), patch.object(dc, "run", return_value=listing), \
+            patch.object(dc, "du", return_value=2 * dc.GB), patch.object(dc, "ERASE_IDLE_SIMS", True):
+        asks = list(dc.sweep_sims_ask(SimCtx()))
+        deep = list(dc.sweep_sims(SimCtx()))
+        check("shared idle simulator is offered for erase, ask tier",
+              [(i.sweep, i.tier, os.path.basename(i.target)) for i in asks] == [("sims_ask", "ask", sims["shared"])])
+        check("shared simulator is never erased automatically (deep)",
+              not any("Shared Phone" in i.desc for i in deep))
+        check("decision text for simulator", dc._decision_text(asks[0], 7200)[0] == "Стереть симулятор?")
+    with patch.object(dc, "SIM_DEVICES", devices), patch.object(dc, "run", return_value=listing), \
+            patch.object(dc, "ERASE_IDLE_SIMS", False):
+        check("offer is off without erase_idle_simulators", list(dc.sweep_sims_ask(SimCtx())) == [])
+
+o = dc.offers_from_sizes({dc.ASK[0][0]: 5 * dc.GB, dc.ASK[1][0]: 100 * dc.MB})
+check("data offers: only >= 1 GB, with how-to", len(o["items"]) == 1 and o["items"][0]["how"])
+act0 = {"builds": 0, "booted_sims": 0, "live_jobs": 0, "claude_sessions": 0, "swap_used_bytes": 0, "orphans": []}
+check("advice proposes consent-only data when space is low",
+      any(t.startswith("С вашего согласия") for t in dc.advice("low", act0, None, offers=o)))
+check("no data offers when space is fine", dc.advice("tight", act0, None, offers=o) == [])
+
 sys.exit(check.done())

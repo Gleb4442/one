@@ -19,6 +19,7 @@ os.environ["DISKCARE_SHARED_TMP"] = SHARED
 os.environ["DISKCARE_SIGN_CLONES"] = CLONES
 os.environ["DISKCARE_REMOVED_LOG"] = os.path.join(box, "removed.jsonl")
 dc = _engine.load()
+dc.repo_roots = lambda: []   # настоящие воркtree машины тест не обходит
 GB, MB, H = dc.GB, dc.MB, dc.HOUR
 OLD = time.time() - 3 * 86400
 UID = os.getuid()
@@ -367,6 +368,8 @@ dd_dec = next((x for x in dc.load_decisions()["pending"] if x["path"] == os.path
 check("сборка: в очереди решений с названием проекта",
       dd_dec and dd_dec["title"] == "Удалить сборку Xcode?" and "Repo · quiet" in dd_dec["explain"])
 res = dc.answer_decision(dd_dec["id"], True)
+if not res.get("ok"):
+    print("     decision reply:", res)   # диагностика: под нагрузкой lsof может не ответить
 check("сборка: «удалить» убирает сборку, проект цел",
       res["ok"] and not os.path.exists(idle_dd) and os.path.exists(f"{idle_wt}/App.xcodeproj/project.pbxproj"))
 
