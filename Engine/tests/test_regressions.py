@@ -175,4 +175,131 @@ try:
     check("kernel process identity includes owned orphan", isinstance(token, str) and len(token) == 64)
 finally:
     os.kill(pid, 15)  # only the disposable child created by this test
+
+
+# --- 2026-10-17: freshness of large rebuildable caches -----------------------
+# .build with SwiftPM git checkouts, 40k+ entries and a slow scan made every
+# check "unknown", so deep removed nothing while 24.6 GB were planned.
+
+def age_tree(top, when):
+    for cur, dirs, files in os.walk(top, topdown=False):
+        for n in files + dirs:
+            os.utime(os.path.join(cur, n), (when, when), follow_symlinks=False)
+    os.utime(top, (when, when))
+
+
+def touch(path, data="x"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(data)
+
+
+class QuietLive:
+    lsof_ok = ps_ok = True
+    def busy(self, _): return False
+    def cmd_mentions(self, _): return False
+    def cmd_matches(self, _): return False
+
+
+day_ago = time.time() - 86400
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-fresh-") as root:
+    wt = os.path.join(root, "repo", ".claude", "worktrees", "landed")
+    build = os.path.join(wt, ".build")
+    for rel in ("checkouts/swift-x/.git/HEAD", "checkouts/swift-x/.git/objects/ab/cdef",
+                "checkouts/swift-x/Sources/X.swift", "repositories/swift-x-1234/HEAD",
+                "arm64-apple-macosx/debug/build.db", "arm64-apple-macosx/debug/description.json",
+                "workspace-state.json"):
+        touch(os.path.join(build, rel))
+    age_tree(os.path.join(root, "repo"), day_ago)
+    check("worktree .build is a disposable cache", dc.disposable_cache(build))
+    check("worktree root is never a disposable cache", not dc.disposable_cache(wt))
+    check(".build with SwiftPM checkouts/.git, all old → False", dc.recently_written(build) is False)
+    deep_obj = os.path.join(build, "checkouts/swift-x/.git/objects/ab/cdef")
+    os.utime(deep_obj, None)
+    check("one fresh object deep inside .git → True", dc.recently_written(build) is True)
+    os.utime(deep_obj, (day_ago, day_ago))
+
+    plain = os.path.join(root, "notcache")
+    touch(os.path.join(plain, "repo/.git/HEAD"))
+    age_tree(plain, day_ago)
+    check("git inside an ordinary folder stays unknown", dc.recently_written(plain) is None)
+
+    # 60k old entries: more than the old 20k limit.
+    big = os.path.join(build, "arm64-apple-macosx/debug/X.build")
+    os.makedirs(big)
+    for i in range(300):
+        d = os.path.join(big, f"m{i}")
+        os.mkdir(d)
+        for j in range(200):
+            open(os.path.join(d, f"o{j}.o"), "w").close()
+    age_tree(os.path.join(root, "repo"), day_ago)
+    t0 = time.monotonic()
+    check(".build with 60k old entries → False", dc.recently_written(build) is False)
+    print(f"     (scan of 60k entries took {time.monotonic() - t0:.1f} s)")
+    fresh_deep = os.path.join(big, "m299", "o199.o")
+    os.utime(fresh_deep, None)
+    check("one fresh file at the end of 60k entries → True", dc.recently_written(build) is True)
+    os.utime(fresh_deep, (day_ago, day_ago))
+    check("budget exhausted, markers old → False (cache)", dc.recently_written(build, limit=500) is False)
+    touch(os.path.join(build, "arm64-apple-macosx/debug/build.db"))
+    check("budget exhausted, fresh build.db marker → True", dc.recently_written(build, limit=500) is True)
+    age_tree(os.path.join(root, "repo"), day_ago)
+
+    # Race: an entry vanishes between readdir and stat — not "unknown".
+    real_scandir = os.scandir
+    class Ghost:
+        name, path = "ghost", "/nonexistent/ghost"
+        def stat(self, follow_symlinks=False): raise FileNotFoundError("gone")
+        def is_dir(self, follow_symlinks=False): return False
+    class Wrapped:
+        def __init__(self, p): self.it = real_scandir(p)
+        def __enter__(self): return self
+        def __exit__(self, *a): self.it.close()
+        def __iter__(self):
+            yield Ghost()
+            yield from self.it
+    with patch.object(dc.os, "scandir", side_effect=lambda p: Wrapped(p)):
+        check("entry removed during scan is skipped, not unknown", dc.recently_written(build) is False)
+
+    # Simulator device: big data/ tree, all old → False; without markers and
+    # with an exhausted budget → unknown.
+    devices = os.path.join(root, "Devices")
+    dev = os.path.join(devices, "0000-AAAA")
+    touch(os.path.join(dev, "device.plist"))
+    for i in range(50):
+        touch(os.path.join(dev, "data", "Containers", f"c{i}", "Library", "x.db"))
+    nomark = os.path.join(devices, "0000-BBBB")
+    for i in range(50):
+        touch(os.path.join(nomark, "other", f"d{i}", "f"))
+    age_tree(devices, day_ago)
+    with patch.object(dc, "SIM_DEVICES", devices), patch.object(dc, "_CACHE_RX", None):
+        check("simulator device is a disposable cache", dc.disposable_cache(dev))
+        check("old simulator device → False", dc.recently_written(dev) is False)
+        check("partial scan without markers stays unknown", dc.recently_written(nomark, limit=5) is None)
+        touch(os.path.join(dev, "data", "Containers", "c49", "Library", "x.db"))
+        check("fresh file deep in simulator data → True", dc.recently_written(dev) is True)
+    dc._CACHE_RX = None
+
+    # Removal: nested SwiftPM .git goes with the cache; an ordinary folder with
+    # a nested repository is still retained.
+    age_tree(os.path.join(root, "repo"), day_ago)
+    dc.DRY_RUN = False
+    dc.APPROVED_IDENTITIES = None
+    dc.MEASURED_IDENTITIES.clear()
+    with patch.object(dc, "guard_live", return_value=QuietLive()):
+        check("permitted worktree .build", dc.permitted(build) and dc.second_key(build))
+        dc.remove(build)
+        check(".build with nested checkouts/.git removed by the engine", not os.path.lexists(build))
+        other = os.path.join(root, "other-cache")
+        touch(os.path.join(other, "pkg/.git/HEAD"))
+        age_tree(other, day_ago)
+        dc.ALLOWED.append(dc._glob_re(other))
+        try:
+            with patch.object(dc, "last_look"):   # isolate the removal walk itself
+                dc.remove(other)
+            kept = False
+        except dc.Skipped:
+            kept = True
+        check("non-cache folder with nested repository retained", kept and os.path.exists(os.path.join(other, "pkg/.git/HEAD")))
+    check("worktree itself survives", os.path.isdir(wt))
 sys.exit(check.done())

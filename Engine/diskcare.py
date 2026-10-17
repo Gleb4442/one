@@ -410,7 +410,11 @@ def _open_directory(path):
         raise
 
 
-def _remove_at(parent, name, expected, device, empty_only=False):
+def _remove_at(parent, name, expected, device, empty_only=False, nested_git_ok=False, top=True):
+    """nested_git_ok — корень удаления сам пересоздаваемый кэш (disposable_cache):
+    служебные git-чекауты ГЛУБЖЕ корня (SwiftPM .build/checkouts/*/.git) уходят
+    вместе с ним. Прямо в корне .git не допускается никогда — это отсекает и
+    second_key, и проверка ниже на первом уровне."""
     current = os.stat(name, dir_fd=parent, follow_symlinks=False)
     if identity(current) != expected or current.st_dev != device:
         raise Skipped("Объект заменён или находится на другом томе")
@@ -425,7 +429,7 @@ def _remove_at(parent, name, expected, device, empty_only=False):
             if identity(os.fstat(fd)) != expected:
                 raise Skipped("Каталог заменён")
             children = os.listdir(fd)
-            if ".git" in children:
+            if ".git" in children and (top or not nested_git_ok):
                 raise Skipped("Внутри найден репозиторий")
             for child in children:
                 st = os.stat(child, dir_fd=fd, follow_symlinks=False)
@@ -434,7 +438,7 @@ def _remove_at(parent, name, expected, device, empty_only=False):
                 # A writer resumed after last_look; retain the remaining tree.
                 if st.st_mtime > time.time() - RECENT_WRITE:
                     raise Skipped("Во время удаления появилась свежая запись")
-                _remove_at(fd, child, identity(st), device)
+                _remove_at(fd, child, identity(st), device, nested_git_ok=nested_git_ok, top=False)
         finally:
             os.close(fd)
         if identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != expected:
@@ -470,7 +474,8 @@ def remove(path, empty_only=False):
     try:
         if os.fstat(fd).st_dev != before.st_dev:
             raise Skipped("Точка монтирования — удаление запрещено")
-        _remove_at(fd, os.path.basename(path), identity(before), before.st_dev, empty_only=empty_only)
+        _remove_at(fd, os.path.basename(path), identity(before), before.st_dev, empty_only=empty_only,
+                   nested_git_ok=disposable_cache(path))
     finally:
         os.close(fd)
     REMOVED_NOW.append(path)
@@ -544,7 +549,15 @@ def journal(ctx, item, paths, approved):
 
 GUARD_MAX_AGE = 30            # с: снимок lsof/ps старше — переснять
 RECENT_WRITE = 15 * 60        # внутри что-то менялось за 15 мин — значит, живое
-RECENT_SCAN_LIMIT = 20000     # сколько записей обойти в поисках свежей
+RECENT_SCAN_LIMIT = 20000     # сколько записей обойти в поисках свежей (обычный путь)
+RECENT_SCAN_SECONDS = 3.0
+# Пересоздаваемый кэш сборки (.build, DerivedData, симулятор) — это десятки и
+# сотни тысяч записей. Под свопом обход 40 тыс. записей шёл 7 с, и при прежних
+# 20 тыс./3 с проверка всегда отвечала «неизвестно»: весь deep был мёртв ровно
+# там, где место (2026-10: 24,6 ГБ в плане, 0 удалено). Для кэшей бюджет больше.
+CACHE_SCAN = (100_000, 10.0)          # safe
+CACHE_SCAN_DEEP = (500_000, 30.0)     # deep и авария
+SCAN_DEEP = False                     # ставит Ctx: идёт deep или аварийная уборка
 
 
 class Skipped(Exception):
@@ -596,8 +609,78 @@ def second_key(path):
     return True
 
 
-def recently_written(path, window=RECENT_WRITE, limit=RECENT_SCAN_LIMIT):
-    """True = fresh, False = fully checked, None = unknown. Unknown stays."""
+_CACHE_RX = None
+
+
+def disposable_cache(path):
+    """Пересоздаваемый кэш сборки целиком: .build и node_modules в воркtree,
+    проект DerivedData, устройство симулятора, пересобираемая часть сборки в
+    /private/tmp. Внутри таких кэшей git-чекауты — служебные (SwiftPM держит
+    .build/checkouts/*/.git и .build/repositories/*), а не работа человека.
+    Корень репозитория или воркtree сюда не попадает никогда."""
+    global _CACHE_RX
+    if _CACHE_RX is None:
+        _CACHE_RX = [_glob_re(p) for p in (
+            "**/.claude/worktrees/*/.build", "**/.claude/worktrees/*/Packages/*/.build",
+            "**/.claude/worktrees/*/node_modules", "**/.claude/worktrees/*/*/node_modules",
+            "**/.claude/worktrees/*/*/*/node_modules",
+            DERIVED + "/*", SIM_DEVICES + "/*")]
+    if not isinstance(path, str) or not path.startswith("/"):
+        return False
+    c = canonical(path)
+    if os.path.lexists(os.path.join(c, ".git")) or "/.git/" in c + "/":
+        return False   # корень репозитория или его история — никогда не кэш
+    if any(r.match(c) for r in _CACHE_RX):
+        return True
+    parent, name = os.path.split(c)
+    return os.path.dirname(parent) == SHARED_TMP and name in (XCODE_DD_PARTS | SPM_SCRATCH_PARTS) \
+        and is_tmp_build_root(parent)
+
+
+# Файлы, которые трогает любая сборка или запуск: build.db llbuild, описание
+# сборки SwiftPM, info.plist и логи Xcode, device.plist и data/ симулятора,
+# служебные файлы менеджеров пакетов. Дешёвый сигнал свежести сверху.
+CACHE_MARKERS = ("info.plist", "workspace-state.json", "*.json", "build.db", "*/build.db",
+                 "*/*/build.db", "*/*/description.json", "Logs/Build", "Build/Products",
+                 "Build/Intermediates.noindex/XCBuildData/build.db", "Index.noindex",
+                 "device.plist", "data", "data/Library", "data/Library/Preferences",
+                 ".package-lock.json", ".modules.yaml", ".yarn-state.yml")
+
+
+def cache_marker_stamps(path):
+    """mtime маркеров кэша (и git-индекса воркtree, в котором он лежит)."""
+    stamps = []
+    for rel in CACHE_MARKERS:
+        for p in glob.glob(os.path.join(glob.escape(path), rel)):
+            try:
+                stamps.append(os.lstat(p).st_mtime)
+            except OSError:
+                pass
+    wt = worktree_of(canonical(path))
+    if wt:
+        last = worktree_last_activity(wt)
+        if last:
+            stamps.append(last)
+    return stamps
+
+
+def scan_budget(cache):
+    if not cache:
+        return RECENT_SCAN_LIMIT, RECENT_SCAN_SECONDS
+    return CACHE_SCAN_DEEP if SCAN_DEEP else CACHE_SCAN
+
+
+def recently_written(path, window=RECENT_WRITE, limit=None, seconds=None):
+    """True = fresh, False = fully checked, None = unknown. Unknown stays.
+
+    Обход в ширину с выходом на первой свежей записи. Запись, исчезнувшая во
+    время обхода (гонка с удалением или сборкой), — не повод для «неизвестно».
+    Для пересоздаваемого кэша (disposable_cache): служебный .git внутри
+    обходится как обычная папка, бюджет больше, а если и его не хватило —
+    решают маркеры (build.db, info.plist, data/ …, git-индекс воркtree): все
+    старые и в пройденной части свежего нет → False. «Неизвестно» остаётся
+    только когда данных нет: обход не начался, нет прав, другой том, или у
+    недообойдённого каталога нет ни одного маркера."""
     cutoff = time.time() - window
     try:
         st = os.lstat(path)
@@ -605,31 +688,55 @@ def recently_written(path, window=RECENT_WRITE, limit=RECENT_SCAN_LIMIT):
         return None
     if st.st_mtime >= cutoff:
         return True
-    if os.path.islink(path) or not os.path.isdir(path):
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         return False
-    stack, seen = [path], 0
-    deadline = time.monotonic() + 3
+    cache = disposable_cache(path)
+    dl, ds = scan_budget(cache)
+    limit = dl if limit is None else limit
+    seconds = ds if seconds is None else seconds
+    stamps = cache_marker_stamps(path) if cache else []
+    if any(s >= cutoff for s in stamps):
+        return True
+    from collections import deque
+    queue, seen = deque([path]), 0
+    deadline = time.monotonic() + seconds
     device = st.st_dev
-    while stack:
+    complete = True
+    while queue and complete:
+        current = queue.popleft()
         try:
-            with os.scandir(stack.pop()) as it:
-                for e in it:
-                    if seen >= limit or time.monotonic() >= deadline:
-                        return None
-                    seen += 1
-                    try:
-                        est = e.stat(follow_symlinks=False)
-                    except OSError:
-                        return None
-                    if est.st_dev != device or e.name == ".git":
-                        return None
-                    if est.st_mtime >= cutoff:
-                        return True
-                    if e.is_dir(follow_symlinks=False):
-                        stack.append(e.path)
+            it = os.scandir(current)
+        except (FileNotFoundError, NotADirectoryError):
+            if current == path:
+                return None
+            continue   # подкаталог исчез во время обхода
         except OSError:
             return None
-    return False
+        with it:
+            for e in it:
+                if seen >= limit or time.monotonic() >= deadline:
+                    complete = False
+                    break
+                seen += 1
+                try:
+                    est = e.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue   # удалили между readdir и stat
+                except OSError:
+                    return None
+                if est.st_dev != device:
+                    return None
+                if e.name == ".git" and not cache:
+                    return None
+                if est.st_mtime >= cutoff:
+                    return True
+                if stat.S_ISDIR(est.st_mode):
+                    queue.append(e.path)
+    if complete:
+        return False
+    if cache and stamps:
+        return False   # пройденная часть и все маркеры старые
+    return None
 
 
 def last_look(path):
@@ -1085,8 +1192,9 @@ class Ctx:
         self.noplist_age = HOUR if emergency else 6 * HOUR
         self.sim_job_settle = 10 * 60 if emergency else HOUR
         self.deadline = self.now + budget if budget else None
-        global MEASURE_DEADLINE
+        global MEASURE_DEADLINE, SCAN_DEEP
         MEASURE_DEADLINE = self.deadline
+        SCAN_DEEP = bool(self.deep or emergency)   # бюджет проверки свежести кэшей
 
     def out_of_time(self):
         return self.deadline is not None and time.time() > self.deadline
@@ -1811,9 +1919,9 @@ def sweep_tmp_builds(ctx):
             continue
         # Свежесть — по удаляемым частям: в SourcePackages лежат .git, и проверка
         # корня целиком всегда «не проверено».
-        if any(recently_written(p, window=6 * HOUR, limit=60000) is not False for p in parts):
+        if any(recently_written(p, window=6 * HOUR) is not False for p in parts):
             continue   # пишут, или не удалось проверить — оставить
-        idle_day = all(recently_written(p, window=DAY, limit=60000) is False for p in parts)
+        idle_day = all(recently_written(p, window=DAY) is False for p in parts)
         tier = "safe" if idle_day else "deep"
         if tier == "deep" and not ctx.deep:
             continue
