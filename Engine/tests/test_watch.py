@@ -250,4 +250,36 @@ blk = {"last_clean": {"ts_epoch": now - 20 * 60, "blocked_bytes": 5 * GB, "block
 check("low, прошлый план заблокирован → повтор через 15 мин, не через 4 ч",
       dc.decide(blk, "low", 10 * GB, None, now)[0] == "clean")
 
+# --- сироты: сам завершает только сборщиков в удалённой папке и карантинные копии ---
+XB = "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -scheme A build"
+orph = [
+    (21, 1, 2 * H, XB),                                                       # сирота, папка удалена
+    (22, 1, 2 * H, "/usr/bin/swift-frontend -frontend -c x.swift"),           # сирота, папка жива
+    (23, 1, 30 * 60, "/opt/homebrew/bin/node vite.js"),                       # моложе часа
+    (24, 4242, 5 * H, "/opt/homebrew/bin/node server.js"),                    # родитель жив (сессия)
+    (25, 1, 5 * H, "/usr/bin/python3 server.py"),                             # не инструмент сборки
+    (26, 1, 3 * H, "/usr/bin/clang -c a.c"),                                  # сирота, папка удалена, PID сменился
+    (11, 1, 2 * H, procs[0][3]),                                              # карантинная копия
+]
+check("кандидаты: только сборщики-сироты старше часа",
+      [p[0] for p in dc.build_orphan_candidates(orph)] == [21, 22, 26])
+gone = {21, 26}
+signals = []
+cmds = {p[0]: p[3] for p in orph}
+cmds[26] = "/usr/bin/other-process"   # PID переиспользован другим процессом
+killed = dc.reap_orphans(orph, token=lambda pid: f"tok{pid}",
+                         kill=lambda pid, tok: signals.append((pid, tok)),
+                         cwd_gone=lambda pid: pid in gone, current_cmd=lambda pid: cmds[pid])
+check("завершены: сборщик в удалённой папке и карантинная копия",
+      sorted(k["pid"] for k in killed) == [11, 21] and sorted(signals) == [(11, "tok11"), (21, "tok21")])
+check("причина записана", {k["pid"]: k["why"] for k in killed}[21] == "рабочая папка удалена")
+signals.clear()
+killed = dc.reap_orphans(orph, token=lambda pid: None, kill=lambda pid, tok: signals.append(pid),
+                         cwd_gone=lambda pid: True, current_cmd=lambda pid: cmds[pid])
+check("нет сверки с ядром (чужой uid / не сирота) → сигнала нет", killed == [] and signals == [])
+def refusing(pid, tok): raise dc.Refused("changed")
+check("процесс сменился перед сигналом → не в списке завершённых",
+      dc.reap_orphans(orph, token=lambda pid: "t", kill=refusing, cwd_gone=lambda pid: True,
+                      current_cmd=lambda pid: cmds[pid]) == [])
+
 sys.exit(check.done())

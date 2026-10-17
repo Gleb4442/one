@@ -2959,6 +2959,80 @@ def process_token(pid):
         return None
 
 
+# Инструменты сборки, брошенные сиротами (PPID=1) в удалённой папке: воркtree
+# или временную сборку уже стёрли, а сборщик, компилятор или node продолжают
+# крутить CPU и держать удалённые файлы. Их автоуборка завершает сама — родителя
+# нет, рабочей папки нет, работы там быть не может.
+BUILD_TOOL_NAMES = {"xcode" + "build", "swift-build", "swift-frontend", "swift-test", "swift-package",
+                    "swift-driver", "clang", "clang++", "node"}
+ORPHAN_REAP_AGE = HOUR
+
+
+def process_cwd(pid):
+    """(путь, inode) рабочей папки процесса по lsof или None."""
+    out = run(["lsof", "-a", "-d", "cwd", "-p", str(pid), "-Fin"], timeout=20, any_code=True)
+    path = ino = None
+    for line in (out or "").splitlines():
+        if line.startswith("n"):
+            path = line[1:]
+        elif line.startswith("i"):
+            try:
+                ino = int(line[1:])
+            except ValueError:
+                ino = None
+    return (path, ino) if path else None
+
+
+def cwd_deleted(pid):
+    """True — рабочей папки процесса больше нет (или на её месте другой каталог).
+    Не удалось узнать — False: неизвестное не трогаем."""
+    info = process_cwd(pid)
+    if not info:
+        return False
+    path, ino = info
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return ino is not None and st.st_ino != ino
+
+
+def build_orphan_candidates(procs):
+    """Сироты-инструменты сборки старше часа — по снимку ps (cwd ещё не проверен)."""
+    return [(pid, et, cmd) for pid, ppid, et, cmd in procs or []
+            if ppid == 1 and et >= ORPHAN_REAP_AGE
+            and os.path.basename(cmd.split(" ", 1)[0]) in BUILD_TOOL_NAMES]
+
+
+def reap_orphans(procs, token=None, kill=None, cwd_gone=None, current_cmd=None):
+    """Сама завершает только два класса сирот (PPID=1, старше часа):
+    помощники карантинных копий, чьего приложения нет, и инструменты сборки,
+    чья рабочая папка удалена. Остальных только показывает. Сигнал — SIGTERM
+    после сверки с ядром (время старта, uid, команда): переиспользованный PID
+    не пострадает. Возвращает [{'pid', 'age_s', 'cmd', 'why'}]."""
+    token = token or process_token
+    kill = kill or terminate_orphan
+    cwd_gone = cwd_gone or cwd_deleted
+    current_cmd = current_cmd or (lambda pid: (run(["ps", "-o", "command=", "-p", str(pid)], timeout=5) or "").strip())
+    killed = []
+    cands = [(pid, et, cmd, "приложения на диске нет") for pid, et, cmd in dead_translocated(procs)]
+    cands += [(pid, et, cmd, "рабочая папка удалена") for pid, et, cmd in build_orphan_candidates(procs)]
+    for pid, et, cmd, why in cands:
+        tok = token(pid)   # uid свой и PPID=1, иначе None
+        if not tok or current_cmd(pid) != cmd.strip():
+            continue
+        if why == "рабочая папка удалена" and not cwd_gone(pid):
+            continue
+        try:
+            kill(pid, tok)
+        except (Refused, OSError):
+            continue
+        killed.append({"pid": pid, "age_s": int(et), "cmd": cmd[:160], "why": why})
+    return killed
+
+
 def terminate_orphan(pid, expected):
     assert_config()
     if not expected or process_token(pid) != expected:
@@ -3504,9 +3578,17 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
     if not quiet:
         print(f"Удаляю {len(items)} пунктов…")
     results = apply_items(ctx, items, quiet=quiet)
-    killed = []  # cleanup never sends process signals; termination is an explicit action
+    killed = []
+    reap = mode in ("watch", "hook", "clean", "scheduled") and cache_paths is None and approved_plan is None \
+        and not (only and "procs" not in only) and not (skip and "procs" in skip)
+    if reap and ctx.live.ps_ok:
+        try:
+            killed = reap_orphans(ctx.live.procs)
+        except Exception:
+            killed = []   # завершение сирот не должно ронять чистку
     if killed and not quiet:
-        print(f"  ✓ завершено сирот карантинных копий: {len(killed)}")
+        for k in killed:
+            print(f"  ✓ завершён сирота pid {k['pid']} ({k['why']}, {age(k['age_s'])}): {k['cmd'][:90]}")
     free_after = free_bytes()
     log_run(ctx, results, free_after)
     rec = record_clean(state, ctx, results, free_after, trigger, killed)

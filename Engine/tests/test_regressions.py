@@ -429,4 +429,21 @@ check("advice proposes consent-only data when space is low",
       any(t.startswith("С вашего согласия") for t in dc.advice("low", act0, None, offers=o)))
 check("no data offers when space is fine", dc.advice("tight", act0, None, offers=o) == [])
 
+# --- orphan reaper: the working directory check on a real (own) child --------
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-cwd-") as root:
+    work = os.path.join(root, "work")
+    os.mkdir(work)
+    child = sp.Popen(["sleep", "60"], cwd=work)
+    try:
+        time.sleep(0.5)
+        check("existing working directory is not 'deleted'", dc.cwd_deleted(child.pid) is False)
+        os.rmdir(work)
+        check("removed working directory is detected", dc.cwd_deleted(child.pid) is True)
+        os.mkdir(work)
+        check("a new folder at the same path is still 'deleted' (inode differs)", dc.cwd_deleted(child.pid) is True)
+    finally:
+        child.terminate()
+        child.wait()
+check("unknown process → not deleted (never kill the unknown)", dc.cwd_deleted(999999) is False)
+
 sys.exit(check.done())
