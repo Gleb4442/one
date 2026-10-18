@@ -635,6 +635,9 @@ def disposable_cache(path):
     if any(r.match(c) for r in _CACHE_RX):
         return True
     parent, name = os.path.split(c)
+    if os.path.basename(parent) == "tmp" and os.path.dirname(os.path.dirname(parent)) == canonical(JOBS) \
+            and job_tmp_cache(c):
+        return True
     return os.path.dirname(parent) == SHARED_TMP and name in (XCODE_DD_PARTS | SPM_SCRATCH_PARTS) \
         and is_tmp_build_root(parent)
 
@@ -768,8 +771,9 @@ def last_look(path):
         raise Skipped("внутри что-то менялось за последние 15 мин")
 
 
-def unsaved_git_work(root, depth=3):
-    """Репозиторий внутри root с незакоммиченным или неотправленным — путь к нему."""
+def unsaved_git_work(root, depth=3, skip=()):
+    """Репозиторий внутри root с незакоммиченным или неотправленным — путь к нему.
+    skip — пересоздаваемые кэши внутри: их git-чекауты служебные."""
     if not os.path.isdir(root) or os.path.islink(root):
         return None
     base = root.rstrip("/").count("/")
@@ -783,7 +787,8 @@ def unsaved_git_work(root, depth=3):
                         timeout=30)
             if st is None or ahead is None or st.strip() or ahead.strip() not in ("", "0"):
                 return cur   # не смогли проверить — тоже считаем ценным
-        dirs[:] = [d for d in dirs if d not in ("node_modules", ".build", "DerivedData")]
+        dirs[:] = [d for d in dirs if d not in ("node_modules", ".build", "DerivedData")
+                   and os.path.join(cur, d) not in skip]
     return None
 
 
@@ -1276,17 +1281,67 @@ def sweep_jobs_tmp(ctx):
             continue
         if ctx.live.busy(tmp) or ctx.live.cmd_mentions(job["dir"]):
             continue
-        if unsaved_git_work(tmp):
+        # Кэши сборок и моделей — отдельными пунктами: целиком tmp с DerivedData
+        # на сотни тысяч файлов проверка свежести не успевает обойти, и 18.10
+        # ~9 ГБ в tmp завершённых задач стояли с «не удалось проверить».
+        caches = job_tmp_caches(tmp)
+        if unsaved_git_work(tmp, skip=caches):
             continue   # там незакоммиченная или неотправленная работа — решает человек
-        size = du(tmp)
+        when = f"{job['state']} {age(job['idle'])} назад"
+        cached = 0
+        for c in caches:
+            size = du(c)
+            cached += size
+            if size >= MB:
+                yield Item("jobs_tmp", "safe",
+                           f"кэш {os.path.basename(c)} в tmp задачи {jid} ({when})",
+                           size, lambda j=jid, p=c: drop_job_tmp(ctx, j, p))
+        size = du(tmp) - cached
         if size < MB:
             continue
-        yield Item("jobs_tmp", "safe",
-                   f"tmp задачи {jid} ({job['state']} {age(job['idle'])} назад)",
+        yield Item("jobs_tmp", "safe", f"tmp задачи {jid} ({when})",
                    size, lambda j=jid, p=tmp: drop_job_tmp(ctx, j, p))
 
 
-def drop_job_tmp(ctx, jid, tmp):
+def job_tmp_cache(path):
+    """Пересоздаваемый кэш в tmp задачи: DerivedData (-derivedDataPath), SwiftPM
+    (--scratch-path, -clonedSourcePackagesDirPath), каталог с CACHEDIR.TAG
+    (uv, pip, cargo) или кэш HuggingFace (hub/models--*). Скриншоты, логи и
+    исходники сюда не попадают."""
+    try:
+        names = set(os.listdir(path))
+    except OSError:
+        return False
+    if _build_root_kind(names):
+        return True
+    if any(m in names for m in SOURCE_MARKERS):
+        return False
+    if {"checkouts", "repositories"} <= names:
+        return True
+    if "CACHEDIR.TAG" in names:
+        try:
+            with open(os.path.join(path, "CACHEDIR.TAG"), "rb") as fh:
+                if fh.read(43) == b"Signature: 8a477f597d28d172789f06886806bc55":
+                    return True
+        except OSError:
+            pass
+    try:
+        hub = os.listdir(os.path.join(path, "hub")) if "hub" in names else names
+    except OSError:
+        return False
+    return any(n.startswith(("models--", "datasets--")) for n in hub)
+
+
+def job_tmp_caches(tmp):
+    try:
+        entries = list(os.scandir(tmp))
+    except OSError:
+        return []
+    return sorted(e.path for e in entries
+                  if e.is_dir(follow_symlinks=False) and job_tmp_cache(e.path))
+
+
+def drop_job_tmp(ctx, jid, path):
     """Задачу могли продолжить, пока шёл план, — перечитать её состояние."""
     job = load_jobs().get(jid)
     if not job or not job["terminal"] or job["idle"] is None or job["idle"] < ctx.job_settle:
@@ -1295,9 +1350,9 @@ def drop_job_tmp(ctx, jid, tmp):
         live = guard_live()
         if live.cmd_mentions(job["dir"]) or live.cmd_mentions("jobs/" + jid):
             raise Skipped(f"задачу {jid} использует живой процесс")
-        if unsaved_git_work(tmp):
+        if not disposable_cache(path) and unsaved_git_work(path, skip=job_tmp_caches(path)):
             raise Skipped("в tmp появилась несохранённая работа в git")
-    remove(tmp)
+    remove(path)
 
 
 def derived_projects():

@@ -380,6 +380,38 @@ check("свежая отметка — спросит панель", dc.decision
 os.utime(dc.DECISIONS_UI, (time.time() - 3600, time.time() - 3600))
 check("отметка часовой давности — снова уведомление", not dc.decisions_ui_alive())
 
+# --- 7д. tmp завершённой задачи: кэши сборок и моделей — отдельными пунктами
+jobs_root = os.path.join(box, "jobs")
+jtmp = os.path.join(jobs_root, "0000feed", "tmp")
+make(f"{jtmp}/DD/info.plist"); make(f"{jtmp}/DD/Build/Products/a.o")
+make(f"{jtmp}/pkgs/workspace-state.json"); make(f"{jtmp}/pkgs/checkouts/Sparkle/.git/HEAD")
+make(f"{jtmp}/spm/checkouts/x/a"); make(f"{jtmp}/spm/repositories/x/b")
+make(f"{jtmp}/uv/CACHEDIR.TAG", b"Signature: 8a477f597d28d172789f06886806bc55\n"); make(f"{jtmp}/uv/w")
+make(f"{jtmp}/hf/hub/models--org--m/blob")
+make(f"{jtmp}/fake/CACHEDIR.TAG", b"not a cache tag"); make(f"{jtmp}/shots/a.png")
+make(f"{jtmp}/repo/Package.swift"); make(f"{jtmp}/repo/checkouts/x"); make(f"{jtmp}/repo/repositories/y")
+for d in ("DD", "pkgs", "spm", "uv", "hf", "shots"):
+    make(f"{jtmp}/{d}/blob.bin", b"x" * (2 * MB))
+age_tree(os.path.join(jobs_root, "0000feed"))
+with patch.object(dc, "JOBS", jobs_root):
+    found = {os.path.basename(p) for p in dc.job_tmp_caches(jtmp)}
+    check("tmp задачи: DerivedData, SwiftPM, CACHEDIR.TAG и HuggingFace — кэши; снимки, исходники, "
+          "поддельная метка — нет", found == {"DD", "pkgs", "spm", "uv", "hf"})
+    check("tmp задачи: кэш внутри — пересоздаваемый, сам tmp — нет",
+          dc.disposable_cache(f"{jtmp}/pkgs") and not dc.disposable_cache(jtmp)
+          and not dc.disposable_cache(f"{jtmp}/shots"))
+    check("tmp задачи: служебный git-чекаут кэша — не «несохранённая работа»",
+          dc.unsaved_git_work(jtmp, skip=dc.job_tmp_caches(jtmp)) is None)
+    jctx = FakeCtx()
+    jctx.job_settle = 2 * H
+    jctx.jobs = {"0000feed": {"dir": os.path.join(jobs_root, "0000feed"), "state": "done",
+                              "idle": 3 * H, "terminal": True, "alive": False}}
+    descs = [i.desc for i in dc.sweep_jobs_tmp(jctx)]
+    check("tmp задачи: по пункту на каждый кэш и остаток со снимками отдельно",
+          sum(d.startswith("кэш ") for d in descs) == 5 and descs[-1].startswith("tmp задачи 0000feed"))
+    jctx.jobs["0000feed"]["idle"] = 30 * 60
+    check("tmp задачи: завершилась полчаса назад — не трогать", not list(dc.sweep_jobs_tmp(jctx)))
+
 # --- 8. ручной clean --ask без поимённого согласия — отказ ---------------------
 engine = _engine.ENGINE
 env = dict(os.environ)
