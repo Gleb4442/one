@@ -782,7 +782,10 @@ def unsaved_git_work(root, depth=3, skip=()):
             dirs[:] = []
         if os.path.lexists(os.path.join(cur, ".git")):
             dirs[:] = []
-            st = run(["git", "-C", cur, "status", "--porcelain"], timeout=30)
+            # --no-optional-locks: иначе status обновляет индекс, .git получает
+            # свежий mtime, и last_look того же запуска видит «запись за 15 мин».
+            st = run(["git", "-C", cur, "-c", "core.fsmonitor=false", "--no-optional-locks",
+                      "status", "--porcelain"], timeout=30)
             ahead = run(["git", "-C", cur, "rev-list", "--count", "--branches", "--not", "--remotes"],
                         timeout=30)
             if st is None or ahead is None or st.strip() or ahead.strip() not in ("", "0"):

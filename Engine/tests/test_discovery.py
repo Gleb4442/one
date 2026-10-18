@@ -412,6 +412,20 @@ with patch.object(dc, "JOBS", jobs_root):
     jctx.jobs["0000feed"]["idle"] = 30 * 60
     check("tmp задачи: завершилась полчаса назад — не трогать", not list(dc.sweep_jobs_tmp(jctx)))
 
+# Проверка несохранённой работы не должна сама освежать .git: иначе last_look
+# того же запуска видит «запись за 15 мин» и пропускает tmp при каждом запуске.
+grepo = os.path.join(box, "jobs-git", "tmp", "src")
+make(f"{grepo}/a.txt")
+genv = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+            GIT_COMMITTER_EMAIL="t@t")
+for cmd in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"]):
+    subprocess.run(["git", "-C", grepo, *cmd], env=genv, capture_output=True)
+age_tree(os.path.join(box, "jobs-git"))
+before = os.stat(f"{grepo}/.git").st_mtime
+dc.unsaved_git_work(os.path.dirname(grepo))
+check("unsaved_git_work не меняет mtime .git", os.stat(f"{grepo}/.git").st_mtime == before
+      and dc.recently_written(os.path.dirname(grepo)) is not True)
+
 # --- 8. ручной clean --ask без поимённого согласия — отказ ---------------------
 engine = _engine.ENGINE
 env = dict(os.environ)
