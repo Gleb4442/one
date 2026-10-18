@@ -16,6 +16,8 @@
     diskcare.py scheduled                      старый ежечасный режим launchd (оставлен для совместимости)
     diskcare.py watch                          тик launchd раз в 5 мин: замер, тренд, чистка по необходимости
     diskcare.py status [--json]                статус и короткий отчёт (их же читает DiskPulse)
+    diskcare.py memory [--json] [--act]        оперативная память: уровень, прогноз, кто ест;
+                                               --act — завершить строгих сирот и спросить о прочем
 
 Флаги clean: --json (итог — статус JSON), --trigger app|manual|… (кто позвал, пишется в историю).
 
@@ -3490,6 +3492,7 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None):
                  "deep": config().get("auto_deep", False),
                  "emergency_deep": config().get("emergency_deep", True)},
         "unaccounted": disc if disc and time.time() - disc.get("ts", 0) <= 12 * HOUR else None,
+        "memory": memory_section(),
         "files": {"status": short(STATUS), "report": short(REPORT), "log": short(LOG),
                   "removed": short(REMOVED_LOG)},
     }
@@ -3523,6 +3526,11 @@ def render_report(s):
         lines.append(f"- заблокировано проверками: {fmt(bl['bytes'])} — это НЕ «мусора нет», план есть:")
         for b in bl["items"][:6]:
             lines.append(f"  - {fmt(b['bytes'])} {b['description']} — {b['reason']}")
+    mem = s.get("memory")
+    if mem:
+        lines.append(f"- {mem.get('headline')}")
+        for t in (mem.get("advice") or [])[:2]:
+            lines.append(f"  - {t}")
     if s.get("note"):
         lines.append(f"- решение: {s['note']}")
     for t in s["advice"]:
@@ -3734,7 +3742,7 @@ def scan_decisions(free, now=None, ctx=None):
     items = [i for i in collect(ctx, only=ASK_SWEEPS, quiet=True) if i.tier == "ask" and i.target]
     d = load_decisions()
     declined = {p: v for p, v in d["declined"].items() if now - v.get("ts", 0) < DECLINE_FORGET}
-    old = {x["path"]: x for x in d["pending"] if x.get("expires", 0) > now}
+    old = {x["path"]: x for x in d["pending"] if x.get("expires", 0) > now and not is_memory_decision(x)}
     pending, new = [], []
     for it in sorted(items, key=lambda i: -i.size):
         path = canonical(it.target)
@@ -3759,9 +3767,18 @@ def scan_decisions(free, now=None, ctx=None):
             new.append(entry)
         if len(pending) >= DECISION_MAX:
             break
-    d["pending"], d["declined"] = pending, declined
-    _write_atomic(DECISIONS, json.dumps(d, ensure_ascii=False, indent=1))
+    def merge(fresh):
+        # Поиск шёл до минуты: вопросы о памяти и ответы, пришедшие за это время, не стирать.
+        mem = [x for x in fresh["pending"] if is_memory_decision(x) and x.get("expires", 0) > now]
+        fresh["pending"] = mem + pending
+        fresh["declined"] = {p: v for p, v in fresh["declined"].items()
+                             if now - v.get("ts", 0) < DECLINE_FORGET}
+    update_decisions(merge)
     return new
+
+
+def is_memory_decision(x):
+    return str(x.get("sweep", "")).startswith("mem_")
 
 
 DECISIONS_UI = os.path.join(STATE_DIR, "decisions-ui")
@@ -3782,16 +3799,20 @@ def answer_decision(decision_id, approve, wait=90):
     x = next((p for p in d["pending"] if p.get("id") == decision_id), None)
     if x is None:
         raise Refused("Решение не найдено или уже принято")
+    if is_memory_decision(x):
+        return answer_memory_decision(x, approve)
     now = time.time()
+
+    def forget(fresh):
+        fresh["pending"] = [p for p in fresh["pending"] if p.get("id") != decision_id]
+        if not approve:
+            fresh["declined"][x["path"]] = {"ts": int(now), "bytes": x["bytes"], "identity": x["identity"]}
     if not approve:
-        d["pending"] = [p for p in d["pending"] if p.get("id") != decision_id]
-        d["declined"][x["path"]] = {"ts": int(now), "bytes": x["bytes"], "identity": x["identity"]}
-        _write_atomic(DECISIONS, json.dumps(d, ensure_ascii=False, indent=1))
+        update_decisions(forget)
         journal_note(x, "оставлено по решению человека")
         return {"ok": True, "kept": x["short"]}
     if now > x.get("expires", 0):
-        d["pending"] = [p for p in d["pending"] if p.get("id") != decision_id]
-        _write_atomic(DECISIONS, json.dumps(d, ensure_ascii=False, indent=1))
+        update_decisions(forget)
         raise Refused("Решение устарело — движок проверит и спросит заново")
     assert_config()
     lock = Lock()
@@ -3809,9 +3830,7 @@ def answer_decision(decision_id, approve, wait=90):
     finally:
         ASK_PATHS = None
         lock.release()
-    d = load_decisions()
-    d["pending"] = [p for p in d["pending"] if p.get("id") != decision_id]
-    _write_atomic(DECISIONS, json.dumps(d, ensure_ascii=False, indent=1))
+    update_decisions(forget)
     if results.get(x["sweep"]):
         return {"ok": True, "freed": results[x["sweep"]], "free_after": free_after, "path": x["short"]}
     why = next((s.split(": ", 1)[-1] for s in ctx.skipped + ctx.failed), None)
@@ -3881,8 +3900,962 @@ def maybe_discover(state, level, now, force=False):
     return disc
 
 
+# --- Оперативная память ------------------------------------------------------
+#
+# 2026-10-15/16: 16 ГБ при спросе ~31 ГБ — macOS показывала «В системе
+# закончилась память для программ» и сама завершала программы (четыре отчёта
+# JetsamEvent-*.ips за сутки). Своп лежит на диске (/System/Volumes/VM, доходил
+# до 12 ГБ): когда место кончается, своп расти не может, и окно появляется
+# раньше. Поэтому память оценивается вместе со свободным местом.
+#
+# Три уровня, как у уборки диска:
+#   safe  — строгие сироты (PPID=1, известное имя, клиента нет): SIGTERM после
+#           сверки с ядром, сам и только при давлении или прогнозе < 15 мин;
+#   ask   — закрыть приложение (как ⌘Q), выключить симулятор, остановить Docker
+#           без контейнеров: вопрос в decisions.json, решает человек;
+#   никогда — системные и чужие процессы, сессии Claude и их дети, окна и Dock,
+#           SIGKILL, purge и sudo.
+#
+# Только чтение: sysctl, vm_stat, ps, top, имена отчётов jetsam. Без sudo и сети.
+
+MEMORY = os.path.join(STATE_DIR, "memory.json")
+MEMORY_LOCK = os.path.join(STATE_DIR, "memory.lock")
+DECISIONS_LOCK = os.path.join(STATE_DIR, "decisions.lock")
+JETSAM_DIR = os.environ.get("DISKCARE_JETSAM_DIR") or "/Library/Logs/DiagnosticReports"
+SWAP_VOLUME = "/System/Volumes/VM"
+
+MEM_LEVELS = ["ok", "tight", "pressure", "critical"]
+MEM_TITLES = {"ok": "в порядке", "tight": "впритык", "pressure": "не хватает", "critical": "критично"}
+MEM_TIGHT_PCT = 25            # kern.memorystatus_level: свободно ≤ 25 % — впритык
+MEM_PRESSURE_PCT = 15         # ≤ 15 % — давление (macOS вот-вот предупредит)
+MEM_CRITICAL_PCT = 8          # ≤ 8 % — критично: jetsam начинает завершать программы
+SWAP_DISK_RESERVE = 2 * GB    # на диске меньше — своп расти не может, окно «закончилась память»
+SWAP_DISK_LOW = 5 * GB        # меньше — при тесной памяти это уже давление
+MEM_CALM = 3 * 60             # гистерезис: уровень снижается, только если лучше держится 3 мин
+MEM_HORIZON_MIN = 15          # прогноз до критики меньше — действовать заранее
+MEM_SAMPLE_KEEP = 30 * 60
+MEM_TREND_WINDOW = 15 * 60
+MEM_ORPHAN_SETTLE = 10 * 60   # сирота моложе — может ещё сама доделывать выход
+MEM_AUTO_ENOUGH = 512 * MB    # автоматика вернула меньше — человеку нужно предложить шаги
+MEM_ASK_MIN = GB              # приложение легче — не спрашивать
+MEM_SIM_ASK_MIN = 500 * MB
+MEM_SIM_IDLE = 30 * 60
+MEM_DECISION_TTL = 30 * 60    # память меняется быстро — вопрос живёт полчаса
+MEM_DECISION_MAX = 2
+MEM_DECLINE_FORGET = 4 * HOUR
+MEM_TOP = 8
+
+# Приложения, которые не предлагается закрывать: терминалы держат сессии
+# агентов, Finder/Dock — часть системы, Claude может держать сессии, Docker и
+# Simulator — своими путями (остановка Docker, выключение симулятора).
+TERMINAL_APPS = {"Terminal", "iTerm", "iTerm2", "Ghostty", "Warp", "WezTerm", "Alacritty", "kitty",
+                 "Hyper", "Tabby"}
+MEM_NEVER_QUIT = TERMINAL_APPS | {"Finder", "Dock", "DiskPulse", "Claude", "Simulator", "Docker",
+                                  "SystemUIServer", "loginwindow", "ControlCenter"}
+BROWSER_APPS = {"Google Chrome", "Google Chrome Canary", "Chromium", "Brave Browser", "Microsoft Edge",
+                "Arc", "Opera", "Vivaldi", "Firefox", "Safari", "Yandex", "Comet", "Dia", "Orion"}
+BUILDING_NAMES = {"xcode" + "build", "swift-build", "swift-frontend", "swift-driver", "clang", "clang++",
+                  "ld", "ibtool", "actool"}
+
+APP_PATH_RX = re.compile(r"^(/.*?\.app)/Contents/")
+SIM_APP_RX = re.compile(r"^(/.*?/Simulator\.app)/Contents/")
+LAUNCHD_SIM_RX = re.compile(r"(?:^|/)launchd_sim\s.*?/Devices/([0-9A-Fa-f-]{36})/")
+XPC_RX = re.compile(r"/([^/]+)\.xpc/Contents/MacOS/")
+SYSTEM_PREFIXES = ("/System/", "/usr/", "/bin/", "/sbin/", "/Library/Apple/", "/private/var/db/",
+                   "/Library/Developer/CoreSimulator/")
+
+# Служебные процессы агентов. MCP-серверы и языковые серверы говорят с клиентом
+# через stdio: клиент — тот, кто их запустил. PPID=1 значит, что он умер, и
+# говорить с сервером больше некому. SourceKitService сюда не входит: это
+# XPC-служба, у неё PPID=1 всегда, а клиенты (Xcode, sourcekit-lsp) живы.
+MCP_RX = re.compile(r"(?i)modelcontextprotocol|(?:^|[\s/@_-])mcp(?:[\s/._@-]|$)")
+LSP_NAMES = {"sourcekit-lsp", "typescript-language-server", "tsserver", "pyright-langserver",
+             "basedpyright-langserver", "pylsp", "gopls", "rust-analyzer", "clangd",
+             "vscode-json-language-server", "vscode-html-language-server", "vscode-css-language-server",
+             "vscode-eslint-language-server", "yaml-language-server", "bash-language-server",
+             "lua-language-server", "kotlin-language-server", "jdtls"}
+SCRIPT_HOSTS = {"node", "bun", "deno", "python", "python3", "uv", "uvx", "npx", "pnpm", "npm"}
+
+
+def _size_token(num, unit):
+    val = float(num.replace(",", "."))
+    return int(val * {"K": 1024, "M": MB, "G": GB, "T": 1024 * GB}.get(unit.upper(), 1))
+
+
+def parse_sysctl(text):
+    """`sysctl a b c` → {имя: значение строкой}."""
+    out = {}
+    for line in (text or "").splitlines():
+        if ":" in line:
+            key, val = line.split(":", 1)
+            out[key.strip()] = val.strip()
+    return out
+
+
+def parse_swapusage(text):
+    """`vm.swapusage`: «total = 3072,00M  used = 2024,06M  free = 1047,94M» (десятичная
+    запятая — от локали) → {'total', 'used', 'free'} в байтах или None."""
+    found = {k: _size_token(n, u) for k, n, u in
+             re.findall(r"(total|used|free) = ([\d.,]+)([KMGT])", text or "")}
+    return found if "used" in found else None
+
+
+def parse_vm_stat(text):
+    """vm_stat → байты сжатого и занятого компрессором, счётчики выгрузки."""
+    m = re.search(r"page size of (\d+) bytes", text or "")
+    page = int(m.group(1)) if m else 4096
+    vals = {}
+    for line in (text or "").splitlines()[1:]:
+        key, _, val = line.rpartition(":")
+        val = val.strip().rstrip(".")
+        if key and val.isdigit():
+            vals[key.strip().strip('"')] = int(val)
+    if not vals:
+        return None
+
+    def pages(key):
+        return vals[key] * page if key in vals else None
+    return {"page_size": page, "free_bytes": pages("Pages free"),
+            "compressed_bytes": pages("Pages stored in compressor"),
+            "compressor_bytes": pages("Pages occupied by compressor"),
+            "swapins": vals.get("Swapins"), "swapouts": vals.get("Swapouts"), "pageouts": vals.get("Pageouts")}
+
+
+def read_memory(runner=None, disk_free=None, now=None):
+    """Снимок памяти без прав и без сети. Отказ любой команды — None в поле, не ошибка."""
+    runner = runner or run
+    sc = parse_sysctl(runner(["sysctl", "kern.memorystatus_vm_pressure_level", "kern.memorystatus_level",
+                              "hw.memsize", "vm.swapusage"], timeout=10, any_code=True))
+
+    def num(key):
+        try:
+            return int(sc.get(key, "").split()[0])
+        except (ValueError, IndexError):
+            return None
+    pct = num("kern.memorystatus_level")
+    if pct is None:   # старые macOS: то же число печатает memory_pressure -Q (только чтение)
+        m = re.search(r"free percentage:\s*(\d+)", runner(["memory_pressure", "-Q"], timeout=10) or "")
+        pct = int(m.group(1)) if m else None
+    if disk_free is None:
+        try:
+            disk_free = shutil.disk_usage(SWAP_VOLUME if os.path.isdir(SWAP_VOLUME) else HOME).free
+        except OSError:
+            disk_free = free_bytes()
+    return {"ts": now or time.time(), "pressure": num("kern.memorystatus_vm_pressure_level"),
+            "free_pct": pct, "total": num("hw.memsize"), "swap": parse_swapusage(sc.get("vm.swapusage", "")),
+            "vm": parse_vm_stat(runner(["vm_stat"], timeout=10)), "disk_free": disk_free}
+
+
+def recent_jetsam(now=None, directory=None):
+    """macOS уже завершала программы из-за памяти: по именам JetsamEvent-*.ips (сами отчёты
+    принадлежат root и не читаются). None — каталог не открыть."""
+    now = now or time.time()
+    try:
+        names = os.listdir(directory or JETSAM_DIR)
+    except OSError:
+        return None
+    stamps = []
+    for name in names:
+        m = re.match(r"JetsamEvent-(\d{4}-\d{2}-\d{2}-\d{6})", name)
+        if m:
+            try:
+                stamps.append(dt.datetime.strptime(m.group(1), "%Y-%m-%d-%H%M%S").timestamp())
+            except ValueError:
+                pass
+    stamps.sort()
+    last = stamps[-1] if stamps else None
+    return {"count_24h": sum(1 for s in stamps if 0 <= now - s <= DAY),
+            "last_epoch": int(last) if last else None,
+            "last": dt.datetime.fromtimestamp(last).isoformat(timespec="seconds") if last else None,
+            "recent": bool(last and now - last <= HOUR)}
+
+
+def mem_ps(runner=None):
+    """[{pid, ppid, uid, bytes (RSS), age, cmd}] или None, если ps не ответил."""
+    out = (runner or run)(["ps", "-Ao", "pid=,ppid=,uid=,rss=,etime=,command="], timeout=20)
+    if out is None:
+        return None
+    procs = []
+    for line in out.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        try:
+            procs.append({"pid": int(parts[0]), "ppid": int(parts[1]), "uid": int(parts[2]),
+                          "bytes": int(parts[3]) * 1024, "age": etime_seconds(parts[4]), "cmd": parts[5]})
+        except ValueError:
+            continue
+    return procs
+
+
+def parse_top_mem(text):
+    """`top -l 1 -stats pid,mem` → {pid: байты}. MEM у top — «след» процесса, как в
+    Мониторинге системы: вместе со сжатым и выгруженным, которых не видит RSS."""
+    out = {}
+    for line in (text or "").splitlines():
+        m = re.match(r"\s*(\d+)\s+([\d.,]+)([BKMGT])[+-]?\s*$", line)
+        if m:
+            out[int(m.group(1))] = _size_token(m.group(2), m.group(3))
+    return out
+
+
+def mem_footprints(procs, runner=None):
+    """Подставить «след» из top вместо RSS, где он есть. top ~0,4 с; не ответил — остаётся RSS."""
+    fp = parse_top_mem((runner or run)(["top", "-l", "1", "-stats", "pid,mem"], timeout=15))
+    for p in procs:
+        if p["pid"] in fp:
+            p["bytes"] = fp[p["pid"]]
+    return bool(fp)
+
+
+def _chain(p, by_pid, limit=64):
+    """Сам процесс и его предки до launchd."""
+    out, cur = [], p
+    while cur is not None and len(out) < limit:
+        out.append(cur)
+        if cur["ppid"] in (0, 1) or cur["ppid"] == cur["pid"]:
+            break
+        cur = by_pid.get(cur["ppid"])
+    return out
+
+
+def mem_group(p, by_pid, uid=None):
+    """К какому приложению отнести процесс: все помощники Chrome — «Google Chrome», всё,
+    что запустили сессии Claude, — «Claude Code», процессы симулятора — по устройству."""
+    uid = os.getuid() if uid is None else uid
+    cmd = p["cmd"]
+    exe = cmd.split(" ", 1)[0]
+    if p["uid"] != uid:
+        return {"key": "other:" + os.path.basename(exe), "name": os.path.basename(exe) or exe, "kind": "system"}
+    chain = _chain(p, by_pid)
+    if any(CLAUDE_RX.search(q["cmd"]) for q in chain):
+        return {"key": "claude", "name": "Claude Code", "kind": "claude"}
+    for q in chain:
+        m = LAUNCHD_SIM_RX.search(q["cmd"])
+        if m:
+            return {"key": "sim:" + m.group(1).upper(), "name": "Симулятор", "kind": "sim",
+                    "udid": m.group(1).upper()}
+    if p["ppid"] == 1 and XPC_RX.search(cmd):
+        name = XPC_RX.search(cmd).group(1)
+        if "Virtualization.VirtualMachine" in name:
+            return {"key": "vm", "name": "Виртуальные машины", "kind": "vm"}
+        return {"key": "xpc:" + name, "name": name, "kind": "service"}
+    for q in chain:
+        m = SIM_APP_RX.match(q["cmd"]) or APP_PATH_RX.match(q["cmd"])
+        if m and not m.group(1).startswith("/System/"):
+            return {"key": "app:" + m.group(1), "name": os.path.basename(m.group(1))[:-4], "kind": "app",
+                    "path": m.group(1)}
+    name = os.path.basename(exe) or exe
+    kind = "system" if exe.startswith(SYSTEM_PREFIXES) or "/" not in exe and name in ("kernel_task", "launchd") \
+        else "proc"
+    return {"key": "proc:" + name, "name": name, "kind": kind}
+
+
+def memory_groups(procs, uid=None):
+    """Потребители, сгруппированные по приложению, по убыванию памяти."""
+    by_pid = {p["pid"]: p for p in procs}
+    groups = {}
+    for p in procs:
+        g = mem_group(p, by_pid, uid=uid)
+        cur = groups.setdefault(g["key"], dict(g, bytes=0, count=0, pids=[], main_pid=None))
+        cur["bytes"] += p["bytes"]
+        cur["count"] += 1
+        cur["pids"].append(p["pid"])
+        if g["kind"] == "app" and p["ppid"] == 1 and p["cmd"].startswith(g["path"] + "/Contents/MacOS/"):
+            cur["main_pid"] = p["pid"]
+    return sorted(groups.values(), key=lambda g: -g["bytes"])
+
+
+def mem_raw_level(snap):
+    """(уровень, причина) по одному снимку — без гистерезиса."""
+    p, pct, disk = snap.get("pressure"), snap.get("free_pct"), snap.get("disk_free")
+    used = (snap.get("swap") or {}).get("used") or 0
+    total = snap.get("total")
+    tight_pct = pct is not None and pct <= MEM_TIGHT_PCT
+    if p == 4:
+        return "critical", "macOS сообщает о критическом давлении памяти"
+    if pct is not None and pct <= MEM_CRITICAL_PCT:
+        return "critical", f"свободно {pct} % памяти"
+    if disk is not None and disk < SWAP_DISK_RESERVE and (p == 2 or tight_pct):
+        return "critical", f"своп упёрся в диск: свободно {fmt(disk)}"
+    if p == 2:
+        return "pressure", "macOS сообщает о давлении памяти"
+    if pct is not None and pct <= MEM_PRESSURE_PCT:
+        return "pressure", f"свободно {pct} % памяти"
+    if disk is not None and disk < SWAP_DISK_LOW and tight_pct:
+        return "pressure", f"памяти впритык, а своп может вырасти только на {fmt(disk)}"
+    if tight_pct:
+        return "tight", f"свободно {pct} % памяти"
+    if total and used >= total // 2:
+        return "tight", f"своп {fmt(used)} — половина объёма памяти"
+    return "ok", None
+
+
+def mem_hysteresis(st, raw, now):
+    """Хуже — сразу; лучше — только когда держится MEM_CALM: у порога уровень не дёргается."""
+    prev = st.get("level") if st.get("level") in MEM_LEVELS else "ok"
+    if MEM_LEVELS.index(raw) >= MEM_LEVELS.index(prev) or now - st.get("level_ts", 0) >= MEM_CALM:
+        st["level"], st["level_ts"] = raw, int(now)
+        return raw
+    return prev
+
+
+def _slope(points):
+    """Наклон (единиц/с) по наименьшим квадратам; None — мало точек."""
+    n = len(points)
+    if n < 2:
+        return None
+    mt = sum(t for t, _ in points) / n
+    mv = sum(v for _, v in points) / n
+    den = sum((t - mt) ** 2 for t, _ in points)
+    return sum((t - mt) * (v - mv) for t, v in points) / den if den > 0 else None
+
+
+def mem_sample(snap):
+    swap = snap.get("swap") or {}
+    vm = snap.get("vm") or {}
+    return {"t": int(snap["ts"]), "pct": snap.get("free_pct"), "swap": swap.get("used"),
+            "comp": vm.get("compressor_bytes"), "disk": snap.get("disk_free")}
+
+
+def mem_forecast(samples, snap, now):
+    """(минут до критики или None, причина, скорости). Две дороги к окну «закончилась
+    память»: тает свободная память или своп растёт, а места на диске под него нет."""
+    pts = [s for s in samples if now - s["t"] <= MEM_TREND_WINDOW]
+
+    def rate(key):
+        series = [(s["t"], s[key]) for s in pts if s.get(key) is not None]
+        if len(series) < 3 or series[-1][0] - series[0][0] < 120:
+            return None
+        return _slope(series)
+    rates = {k: rate(k) for k in ("pct", "swap", "comp", "disk")}
+    etas = []
+    pct = snap.get("free_pct")
+    if rates["pct"] is not None and rates["pct"] < 0 and pct is not None and pct > MEM_CRITICAL_PCT:
+        etas.append(((pct - MEM_CRITICAL_PCT) / -rates["pct"], f"свободная память тает: {pct} % → {MEM_CRITICAL_PCT} %"))
+    disk = snap.get("disk_free")
+    grow = max(rates["swap"] or 0, -(rates["disk"] or 0))
+    if grow > 0 and disk is not None:
+        etas.append((max(0, disk - SWAP_DISK_RESERVE) / grow,
+                     f"место под своп кончается: на диске {fmt(disk)}, тает {fmt(grow * 60)}/мин"))
+    if not etas:
+        return None, None, rates
+    secs, why = min(etas)
+    return round(secs / 60, 1), why, rates
+
+
+def helper_kind(cmd):
+    """'mcp' / 'lsp' / None — служебный сервер агента по командной строке."""
+    tokens = cmd.split()
+    if not tokens:
+        return None
+    exe = os.path.basename(tokens[0])
+    names = [re.sub(r"\.(?:[cm]?js|py)$", "", os.path.basename(t)) for t in tokens[:4]]
+    if any(n in LSP_NAMES for n in names):
+        return "lsp"
+    host = exe in SCRIPT_HOSTS or re.match(r"^python3(\.\d+)?$", exe)
+    if MCP_RX.search(cmd) and (host or "mcp" in exe.lower()):
+        return "mcp"
+    return None
+
+
+def mem_orphan_candidates(procs, uid=None, protect=()):
+    """Строгие сироты по снимку ps: PPID=1, свой uid, старше MEM_ORPHAN_SETTLE, не
+    приложение, не XPC-служба, не сессия Claude. [(процесс, правило, почему)]:
+    'stdio' — MCP/языковой сервер (клиентом был умерший родитель),
+    'job' — инструмент сборки (проверяется, что его задача Claude завершена)."""
+    uid = os.getuid() if uid is None else uid
+    out = []
+    for p in procs or []:
+        cmd = p["cmd"]
+        if p["ppid"] != 1 or p["uid"] != uid or p["age"] < MEM_ORPHAN_SETTLE or p["pid"] in protect:
+            continue
+        if ".app/Contents/MacOS/" in cmd or ".xpc/" in cmd or CLAUDE_RX.search(cmd):
+            continue   # окно, Dock или служба с живыми клиентами
+        kind = helper_kind(cmd)
+        if kind:
+            out.append((p, "stdio", ("MCP-сервер" if kind == "mcp" else "языковой сервер") +
+                        " без клиента: запустивший его процесс завершился"))
+        elif os.path.basename(cmd.split(" ", 1)[0]) in BUILD_TOOL_NAMES - {"node"}:
+            out.append((p, "job", "сборка без хозяина"))
+    return out
+
+
+def _lsof(args, empty_ok=False):
+    """(ответил ли lsof, вывод). Код 1 без вывода — «ничего не нашлось» (если empty_ok)."""
+    try:
+        r = subprocess.run(["lsof", "-n", "-P"] + args, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return False, ""
+    if r.returncode == 0:
+        return True, r.stdout
+    if empty_ok and r.returncode == 1 and not r.stdout.strip() and not r.stderr.strip():
+        return True, ""
+    return False, r.stdout
+
+
+def stdio_client_gone(pid, lsof=None):
+    """stdin — канал или сокет-пара (клиент говорил через stdio, а его уже нет) и
+    слушающих TCP-портов нет (иначе у сервера могут быть другие клиенты).
+    Не удалось проверить — False: неизвестное не трогаем."""
+    lsof = lsof or _lsof
+    ok, out = lsof(["-a", "-p", str(pid), "-d", "0", "-Ft"])
+    types = [line[1:] for line in out.splitlines() if line.startswith("t")] if ok else []
+    if not types or types[0] not in ("PIPE", "FIFO", "unix"):
+        return False
+    ok, out = lsof(["-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"], empty_ok=True)
+    return ok and not any(line.startswith("n") for line in out.splitlines())
+
+
+def job_finished_for(pid, jobs, cwd=None):
+    """Рабочая папка сборщика — внутри задачи Claude, и задача завершена (её процесса
+    нет, состояние терминальное). Возвращает id задачи или None."""
+    info = (cwd or process_cwd)(pid)
+    path = info[0] if info else None
+    prefix = os.path.realpath(JOBS) + "/"
+    if not path or not os.path.realpath(path).startswith(prefix):
+        return None
+    jid = os.path.realpath(path)[len(prefix):].split("/", 1)[0]
+    job = (jobs or {}).get(jid)
+    return jid if job and job.get("terminal") else None
+
+
+def own_ancestors(by_pid):
+    """Текущий процесс и его предки (сессия Claude, что позвала движок): их не трогаем."""
+    me = by_pid.get(os.getpid()) or {"pid": os.getpid(), "ppid": os.getppid(), "cmd": ""}
+    return {p["pid"] for p in _chain(me, by_pid)}
+
+
+def mem_reap(procs, jobs=None, dry=False, token=None, kill=None, stdio_check=None, job_check=None,
+             current_cmd=None, uid=None):
+    """Строгие сироты: проверить и (dry=False) завершить SIGTERM после сверки с ядром
+    (время старта, uid, PPID=1, команда). Возвращает [{'pid','bytes','cmd','why'}]."""
+    token = token or process_token
+    kill = kill or terminate_orphan
+    stdio_check = stdio_check or stdio_client_gone
+    job_check = job_check or (lambda pid: job_finished_for(pid, jobs))
+    current_cmd = current_cmd or (lambda pid: (run(["ps", "-o", "command=", "-p", str(pid)], timeout=5) or "").strip())
+    by_pid = {p["pid"]: p for p in procs or []}
+    done = []
+    for p, rule, why in mem_orphan_candidates(procs, uid=uid, protect=own_ancestors(by_pid)):
+        if rule == "stdio":
+            if not stdio_check(p["pid"]):
+                continue
+        else:
+            jid = job_check(p["pid"])
+            if not jid:
+                continue
+            why = f"сборка завершённой задачи Claude {jid}"
+        tok = token(p["pid"])   # свой uid и PPID=1, иначе None
+        if not tok or current_cmd(p["pid"]) != p["cmd"].strip():
+            continue
+        if not dry:
+            try:
+                kill(p["pid"], tok)
+            except (Refused, OSError):
+                continue
+        done.append({"pid": p["pid"], "bytes": p["bytes"], "cmd": p["cmd"][:160], "why": why})
+    return done
+
+
+def app_bundle_id(path):
+    try:
+        with open(os.path.join(path, "Contents", "Info.plist"), "rb") as fh:
+            bid = plistlib.load(fh).get("CFBundleIdentifier")
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return None
+    return bid if isinstance(bid, str) and re.match(r"^[A-Za-z0-9.-]+$", bid) else None
+
+
+def booted_sims(now=None, runner=None):
+    """{UDID: {'name', 'idle_s'}} загруженных симуляторов или None, если simctl не ответил."""
+    raw = (runner or run)(["xcrun", "simctl", "list", "devices", "booted", "-j"], timeout=30)
+    try:
+        catalog = json.loads(raw or "").get("devices", {})
+    except ValueError:
+        return None
+    now = now or time.time()
+    out = {}
+    for devices in catalog.values():
+        for dev in devices:
+            udid = (dev.get("udid") or "").upper()
+            if not udid or dev.get("state") != "Booted":
+                continue
+            last = newest_mtime(os.path.join(SIM_DEVICES, udid, "data"))
+            booted = dev.get("lastBootedAt")
+            if booted:
+                try:
+                    last = max(last, dt.datetime.strptime(booted, "%Y-%m-%dT%H:%M:%SZ")
+                               .replace(tzinfo=dt.timezone.utc).timestamp())
+                except ValueError:
+                    pass
+            out[udid] = {"name": dev.get("name") or udid[:8], "idle_s": int(now - last) if last else None}
+    return out
+
+
+def docker_idle(runner=None):
+    """True — Docker отвечает и запущенных контейнеров нет; False — есть; None — не узнать."""
+    exe = _find_bin("docker") or "/Applications/Docker.app/Contents/Resources/bin/docker"
+    if not os.path.exists(exe):
+        return None
+    out = (runner or run)([exe, "ps", "-q"], timeout=15)
+    if out is None:
+        return None
+    return not out.strip()
+
+
+def _quit_text(name, bytes_, count):
+    size = fmt(bytes_)
+    if name in BROWSER_APPS:
+        lost = ("Закрывается как ⌘Q. Вкладки вернутся, если в браузере включено «продолжить с того же"
+                " места»; несохранённое в формах на страницах пропадёт.")
+    elif name == "Xcode":
+        lost = ("Закрывается как ⌘Q: Xcode сам спросит о несохранённых файлах. Сборок сейчас не идёт."
+                " Проект откроется снова за минуту, индекс останется.")
+    else:
+        lost = ("Закрывается как ⌘Q: программа сама спросит о несохранённых документах — без вашего"
+                " ответа ничего не теряется.")
+    return (f"Закрыть {name}?", f"{name} занимает {size} памяти ({count} процессов).", lost)
+
+
+def mem_offers(groups, procs, mem_text="", sims=None, docker=None):
+    """Что предложить человеку (ask). Ничего не исполняет. sims — booted_sims(),
+    docker — функция docker_idle (зовётся, только если Docker запущен)."""
+    by_pid = {p["pid"]: p for p in procs}
+    pid_group = {}
+    for g in groups:
+        for pid in g["pids"]:
+            pid_group[pid] = g["key"]
+    claude_hosts = set()   # приложения, внутри которых живут сессии Claude (терминалы)
+    for p in procs:
+        if pid_group.get(p["pid"]) == "claude":
+            claude_hosts.update(pid_group.get(q["pid"]) for q in _chain(p, by_pid)[1:])
+    vm_bytes = sum(g["bytes"] for g in groups if g["kind"] == "vm")
+    offers = []
+    for g in groups:
+        if g["kind"] == "app" and g["name"] == "Docker" and g["main_pid"]:
+            if docker is None or g["bytes"] + vm_bytes < MEM_ASK_MIN:
+                continue
+            if docker() is not True:
+                continue   # контейнеры работают или Docker не ответил — не предлагаем
+            bid = app_bundle_id(g["path"]) or "com.docker.docker"
+            offers.append({"sweep": "mem_docker", "key": "mem_docker:" + bid, "name": "Docker",
+                           "bytes": g["bytes"] + vm_bytes, "path": g["path"], "verb": "Остановить",
+                           "target": {"pid": g["main_pid"], "bundle": bid},
+                           "title": "Остановить Docker?",
+                           "explain": f"Docker Desktop и его виртуальная машина занимают ≈{fmt(g['bytes'] + vm_bytes)}"
+                                      f" памяти; запущенных контейнеров нет. {mem_text}".strip(),
+                           "safe": "Образы, тома и контейнеры остаются на диске. Docker запустится снова,"
+                                   " когда вы его откроете."})
+        elif g["kind"] == "app":
+            if g["name"] in MEM_NEVER_QUIT or not g["main_pid"] or g["bytes"] < MEM_ASK_MIN:
+                continue
+            if g["key"] in claude_hosts:
+                continue   # закрыть — значит оборвать сессии агентов внутри
+            building = any(os.path.basename(p["cmd"].split(" ", 1)[0]) in BUILDING_NAMES
+                           and any(pid_group.get(q["pid"]) == g["key"] for q in _chain(p, by_pid))
+                           for p in procs)
+            if building:
+                continue   # идёт сборка — не предлагаем
+            bid = app_bundle_id(g["path"])
+            if not bid:
+                continue
+            title, explain, safe = _quit_text(g["name"], g["bytes"], g["count"])
+            offers.append({"sweep": "mem_quit", "key": "mem_quit:" + bid, "name": g["name"],
+                           "bytes": g["bytes"], "path": g["path"], "verb": "Закрыть",
+                           "target": {"pid": g["main_pid"], "bundle": bid},
+                           "title": title, "explain": f"{explain} {mem_text}".strip(), "safe": safe})
+        elif g["kind"] == "sim" and sims:
+            dev = sims.get(g["udid"])
+            if not dev or g["bytes"] < MEM_SIM_ASK_MIN or (dev["idle_s"] or 0) < MEM_SIM_IDLE:
+                continue
+            outside = [p for p in procs if g["udid"] in p["cmd"].upper() and pid_group.get(p["pid"]) != g["key"]]
+            if outside:
+                continue   # его упоминает сборка или тест — устройство занято
+            offers.append({"sweep": "mem_sim", "key": "mem_sim:" + g["udid"], "name": dev["name"],
+                           "bytes": g["bytes"], "path": os.path.join(SIM_DEVICES, g["udid"]),
+                           "verb": "Выключить", "target": {"udid": g["udid"], "name": dev["name"]},
+                           "title": f"Выключить симулятор «{dev['name']}»?",
+                           "explain": f"Загружен и занимает {fmt(g['bytes'])} памяти; по файлам устройства"
+                                      f" его не трогали {age(dev['idle_s'])}. {mem_text}".strip(),
+                           "safe": "Выключение не стирает данные: приложения и настройки остаются,"
+                                   " запустится снова за полминуты. Прогонов на нём сейчас не видно."})
+    return sorted(offers, key=lambda o: -o["bytes"])
+
+
+def mem_top(groups, offers, limit=MEM_TOP):
+    """Топ для статуса: имя, байты, можно ли закрыть и как."""
+    by_name = {(o["sweep"], o["name"]) for o in offers}
+    out = []
+    for g in groups[:limit]:
+        item = {"name": g["name"], "kind": g["kind"], "bytes": g["bytes"], "count": g["count"],
+                "can_close": False, "how": None, "hint": None}
+        if g["kind"] == "app" and ("mem_quit", g["name"]) in by_name:
+            item.update(can_close=True, how="quit", hint="закрыть с вашего согласия (как ⌘Q)")
+        elif g["kind"] == "app" and g["name"] == "Docker" and ("mem_docker", "Docker") in by_name:
+            item.update(can_close=True, how="docker", hint="остановить: контейнеров нет")
+        elif g["kind"] == "sim" and any(o["sweep"] == "mem_sim" and o["target"]["udid"] == g.get("udid")
+                                        for o in offers):
+            item.update(can_close=True, how="simctl", hint="выключить (данные остаются)")
+        elif g["kind"] == "claude":
+            item["hint"] = "сессии агентов: закрыть ненужные вручную; разговоры сохранятся"
+        elif g["kind"] == "sim":
+            item["hint"] = "недавно использовался или занят — не предлагается"
+        elif g["kind"] in ("service", "vm"):
+            item["hint"] = "служба — не трогается"
+        elif g["kind"] == "system":
+            item["hint"] = "системное — не трогается"
+        elif g["kind"] == "app" and g["name"] in MEM_NEVER_QUIT:
+            item["hint"] = "не закрывается автоматически"
+        out.append(item)
+    return out
+
+
+def _flock(path, blocking):
+    """Открытый файл с flock или None (занято / не открыть)."""
+    import fcntl
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        fh = open(path, "a+")
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except OSError:
+        fh.close()
+        return None
+
+
+def update_decisions(fn):
+    """decisions.json пишут поиск дисковых вопросов (watch, до минуты) и проверка памяти
+    (раз в минуту из DiskPulse): чтение-изменение-запись под своей блокировкой, чтобы
+    один не стёр вопросы другого."""
+    fh = _flock(DECISIONS_LOCK, blocking=True)
+    try:
+        d = load_decisions()
+        fn(d)
+        _write_atomic(DECISIONS, json.dumps(d, ensure_ascii=False, indent=1))
+        return d
+    finally:
+        if fh:
+            fh.close()
+
+
+def mem_sync_decisions(offers, now=None):
+    """Вопросы о памяти → decisions.json рядом с дисковыми. offers пуст — снять все
+    вопросы о памяти (давление прошло). Возвращает новые."""
+    now = now or time.time()
+    new = []
+
+    def apply(d):
+        keep = [x for x in d["pending"] if not str(x.get("sweep", "")).startswith("mem_")]
+        old = {x.get("key"): x for x in d["pending"] if str(x.get("sweep", "")).startswith("mem_")}
+        mine = []
+        for o in offers:
+            no = d["declined"].get("mem:" + o["key"])
+            if no and now - no.get("ts", 0) < MEM_DECLINE_FORGET:
+                continue   # человек сказал «оставить» — не дёргать несколько часов
+            ident = [o["target"].get("bundle") or o["target"].get("udid"), process_token(o["target"]["pid"])
+                     if "pid" in o["target"] else o["target"].get("name")]
+            if ident[1] is None:
+                continue   # процесс не сверить с ядром — не спрашивать
+            prev = old.get(o["key"])
+            same = prev and prev.get("identity") == ident
+            entry = {"id": prev["id"] if same else hashlib.sha1(f"{o['key']}:{ident}".encode()).hexdigest()[:12],
+                     "sweep": o["sweep"], "key": o["key"], "path": o["path"], "short": o["name"],
+                     "bytes": int(o["bytes"]), "idle_s": 0, "title": o["title"], "explain": o["explain"],
+                     "safe": o["safe"], "verb": o["verb"], "target": o["target"], "identity": ident,
+                     "created": prev["created"] if same else int(now), "expires": int(now + MEM_DECISION_TTL)}
+            mine.append(entry)
+            if not same:
+                new.append(entry)
+            if len(mine) >= MEM_DECISION_MAX:
+                break
+        d["pending"] = mine + keep
+    update_decisions(apply)
+    return new
+
+
+def journal_memory(trigger, sweep, tier, why, bytes_, what, approved):
+    """Действие с памятью — строкой в общий журнал (diskcare.py history)."""
+    try:
+        os.makedirs(os.path.dirname(REMOVED_LOG), exist_ok=True)
+        with open(REMOVED_LOG, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": dt.datetime.now().isoformat(timespec="seconds"), "trigger": trigger,
+                                 "sweep": sweep, "tier": tier, "why": why, "bytes": bytes_,
+                                 "approximate": True, "approved": approved, "memory": True, "n_paths": 1,
+                                 "paths": [what[:160]]}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def mem_headline(level, snap, eta, groups):
+    pct = snap.get("free_pct")
+    used = (snap.get("swap") or {}).get("used")
+    text = f"Память: {MEM_TITLES[level]}" + (f" — свободно {pct} %" if pct is not None else "") + \
+        (f", своп {fmt(used)}" if used else "")
+    if eta is not None and eta < 60:
+        text += f", до критики ~{max(1, round(eta))} мин"
+    big = [g for g in groups if g["kind"] not in ("system",)][:2]
+    if big and level != "ok":
+        text += "; больше всех: " + ", ".join(f"{g['name']} {fmt(g['bytes'])}" for g in big)
+    return text
+
+
+def mem_advice(level, groups, offers):
+    tips = []
+    if level in ("ok",):
+        return tips
+    for o in offers[:3]:
+        tips.append(f"{o['title']} Вернёт ≈{fmt(o['bytes'])}.")
+    claude = next((g for g in groups if g["kind"] == "claude"), None)
+    if claude and claude["bytes"] >= 1.5 * GB:
+        tips.append(f"Сессии Claude Code занимают {fmt(claude['bytes'])} ({claude['count']} процессов) — закрыть"
+                    f" ненужные вручную; разговор сохранится, незаконченный ответ прервётся.")
+    return tips
+
+
+def maybe_notify_memory(st, level, head, tips, now):
+    """Уведомление о памяти: уровень ухудшился до pressure/critical, а автоматика не
+    помогла; тот же уровень повторно — не чаще NOTIFY_REPEAT, как у диска."""
+    if level not in ("pressure", "critical") or not config().get("notify", True):
+        return False
+    last = st.get("notified") or {}
+    worse = MEM_LEVELS.index(level) > MEM_LEVELS.index(last.get("level", "ok")) \
+        if last.get("level") in MEM_LEVELS else True
+    if not worse and now - last.get("ts", 0) < NOTIFY_REPEAT:
+        return False
+    where = "" if decisions_ui_alive() else " Ответить: `diskcare.py decisions`."
+    notify("Память: " + ("критично — macOS скоро начнёт закрывать программы" if level == "critical"
+                         else "не хватает"),
+           head + (". Предлагаю: " + " ".join(tips[:2]) if tips else "") + where)
+    st["notified"] = {"ts": int(now), "level": level}
+    return True
+
+
+def memory_section():
+    """Последняя секция памяти для status.json (не старше 15 мин) или None."""
+    sec = _read_json(MEMORY, {}).get("section")
+    if not isinstance(sec, dict) or time.time() - sec.get("updated_epoch", 0) > 15 * 60:
+        return None
+    return sec
+
+
+def _patch_status(section):
+    """Секцию памяти — в уже записанный status.json; поля диска не трогаются."""
+    s = _read_json(STATUS, {})
+    if not s.get("level"):
+        return
+    s["memory"] = section
+    _write_atomic(STATUS, json.dumps(s, ensure_ascii=False, indent=1))
+    try:
+        _write_atomic(REPORT, render_report(s))
+    except (KeyError, TypeError):
+        pass
+
+
+def memory_tick(act=False, trigger="manual", now=None, snap=None, procs=None, jobs=None,
+                sims=None, docker=None, reap=None):
+    """Замер памяти и (act=True) безрисковые действия + вопросы человеку.
+    Без act — только отчёт: что сделал бы. Возвращает секцию для status.json
+    или None, если проверка уже идёт в другом процессе."""
+    fh = _flock(MEMORY_LOCK, blocking=False)
+    if fh is None:
+        return None
+    try:
+        now = now or time.time()
+        st = _read_json(MEMORY, {})
+        snap = snap or read_memory(now=now)
+        if procs is None:
+            procs = mem_ps() or []
+            mem_footprints(procs)
+        samples = [s for s in st.get("samples", []) if now - s.get("t", 0) <= MEM_SAMPLE_KEEP]
+        samples.append(mem_sample(snap))
+        st["samples"] = samples[-120:]
+        raw, reason = mem_raw_level(snap)
+        level = mem_hysteresis(st, raw, now)
+        eta, eta_why, rates = mem_forecast(st["samples"], snap, now)
+        urgent = level in ("pressure", "critical") or (eta is not None and eta < MEM_HORIZON_MIN)
+        groups = memory_groups(procs)
+        if jobs is None:
+            jobs = load_jobs()
+        do = act and urgent and not CFG.get("invalid")
+        # Строгие сироты: свои новые правила и прежние (карантинные копии, сборщики
+        # в удалённой папке — reap_orphans, a50da40).
+        if reap is None:
+            def reap(dry):
+                found = mem_reap(procs, jobs, dry=dry)
+                if dry:
+                    old = reap_orphans(ps_procs(), kill=lambda pid, tok: None)
+                else:
+                    assert_config()
+                    old = reap_orphans(ps_procs())
+                sizes = {p["pid"]: p["bytes"] for p in procs}
+                seen = {k["pid"] for k in found}
+                return found + [dict(k, bytes=sizes.get(k["pid"], 0)) for k in old if k["pid"] not in seen]
+        auto = reap(dry=not do)
+        actions = st.get("actions", [])
+        for k in auto if do else []:
+            journal_memory(trigger, "memory", "safe", f"завершён сирота pid {k['pid']}: {k['why']}",
+                           k["bytes"], k["cmd"], approved=False)
+            actions.append({"ts": int(now), "what": f"завершён сирота pid {k['pid']} ({k['why']})",
+                            "bytes": k["bytes"], "ok": True, "auto": True})
+        st["actions"] = actions[-20:]
+        # simctl и docker — секунда-другая: в фоне только при тревоге, в отчёте — всегда.
+        look = urgent or not act
+        has_sims = look and any(g["kind"] == "sim" for g in groups)
+        has_docker = look and any(g["kind"] == "app" and g["name"] == "Docker" for g in groups)
+        pct = snap.get("free_pct")
+        used = (snap.get("swap") or {}).get("used")
+        mem_text = (f"Свободно {pct} % памяти" if pct is not None else "") + \
+            (f", своп {fmt(used)}." if used else ("." if pct is not None else ""))
+        if sims is None and has_sims:
+            sims = booted_sims(now)
+        for g in groups:
+            if g["kind"] == "sim" and g["udid"] in (sims or {}):
+                g["name"] = f"Симулятор «{sims[g['udid']]['name']}»"
+        offers = mem_offers(groups, procs, mem_text=mem_text, sims=sims,
+                            docker=docker if docker is not None else (docker_idle if has_docker else None))
+        asked = []
+        if act:
+            freed = sum(k["bytes"] for k in auto) if do else 0
+            need = urgent and freed < MEM_AUTO_ENOUGH
+            asked = mem_sync_decisions(offers if need else [], now)
+        head = mem_headline(level, snap, eta, groups)
+        tips = mem_advice(level, groups, offers)
+        if act and urgent and (sum(k["bytes"] for k in auto) if do else 0) < MEM_AUTO_ENOUGH:
+            maybe_notify_memory(st, level, head, tips, now)
+        swap = snap.get("swap") or {}
+        vm = snap.get("vm") or {}
+        pending = [x for x in load_decisions()["pending"] if str(x.get("sweep", "")).startswith("mem_")]
+        section = {
+            "updated_epoch": int(now),
+            "level": level, "raw_level": raw, "reason": reason, "headline": head,
+            "pressure": snap.get("pressure"),
+            "pressure_label": {1: "норма", 2: "предупреждение", 4: "критично"}.get(snap.get("pressure")),
+            "free_percent": pct, "total_bytes": snap.get("total"),
+            "swap_total_bytes": swap.get("total"), "swap_used_bytes": swap.get("used"),
+            "compressor_bytes": vm.get("compressor_bytes"), "compressed_bytes": vm.get("compressed_bytes"),
+            "disk_free_bytes": snap.get("disk_free"),
+            "swap_rate_bytes_per_min": int(rates["swap"] * 60) if rates.get("swap") is not None else None,
+            "free_percent_per_min": round(rates["pct"] * 60, 2) if rates.get("pct") is not None else None,
+            "eta_minutes": eta, "eta_reason": eta_why, "urgent": urgent,
+            "jetsam": recent_jetsam(now),
+            "top": mem_top(groups, offers),
+            "auto": [{"pid": k["pid"], "bytes": k["bytes"], "why": k["why"], "cmd": k["cmd"][:120]} for k in auto],
+            "auto_done": bool(do),
+            "offers": [{"title": o["title"], "bytes": o["bytes"], "verb": o["verb"], "sweep": o["sweep"]}
+                       for o in offers[:5]],
+            "asked": [{"id": x["id"], "title": x["title"], "bytes": x["bytes"]} for x in pending],
+            "actions": st["actions"][-10:],
+            "advice": tips,
+        }
+        st["section"] = section
+        _write_atomic(MEMORY, json.dumps(st, ensure_ascii=False))
+        _patch_status(section)
+        return section
+    finally:
+        fh.close()
+
+
+def answer_memory_decision(x, approve, now=None):
+    """Ответ человека на вопрос о памяти. Всё перепроверяется прямо перед действием:
+    тот же процесс (время старта, uid), то же устройство, контейнеров по-прежнему нет."""
+    now = now or time.time()
+    key = x.get("key") or x["path"]
+
+    def drop(d):
+        d["pending"] = [p for p in d["pending"] if p.get("id") != x["id"]]
+        if not approve:
+            d["declined"]["mem:" + key] = {"ts": int(now), "bytes": x["bytes"], "identity": x.get("identity")}
+    update_decisions(drop)
+    if not approve:
+        journal_memory("decision", x["sweep"], "ask", "оставлено по решению человека: " + x["title"],
+                       x["bytes"], x["short"], approved=False)
+        return {"ok": True, "kept": x["short"]}
+    if now > x.get("expires", 0):
+        raise Refused("Вопрос устарел — проверю память и спрошу заново")
+    assert_config()
+    target = x.get("target") or {}
+    if x["sweep"] in ("mem_quit", "mem_docker"):
+        pid, bundle = target.get("pid"), target.get("bundle") or ""
+        if not isinstance(pid, int) or not re.match(r"^[A-Za-z0-9.-]+$", bundle):
+            raise Refused("Непонятная цель")
+        if process_token(pid) != (x.get("identity") or [None, None])[1]:
+            raise Refused("Приложение перезапустилось или уже закрыто — ничего не сделано")
+        if x["sweep"] == "mem_docker" and docker_idle() is not True:
+            raise Refused("В Docker появились запущенные контейнеры — не останавливаю")
+        if run(["osascript", "-e", f'tell application id "{bundle}" to quit'], timeout=60) is None:
+            raise Refused("Приложение не закрылось: нет разрешения на управление или оно отказалось")
+        for _ in range(20):   # закрытие может ждать ответа «сохранить?»
+            if process_token(pid) is None:
+                break
+            time.sleep(0.5)
+        gone = process_token(pid) is None
+        what = f"закрыто {x['short']}" if gone else f"{x['short']}: отправлен запрос закрыть"
+    elif x["sweep"] == "mem_sim":
+        udid = target.get("udid") or ""
+        sims = booted_sims(now)
+        if sims is None:
+            raise Refused("simctl не ответил")
+        if udid not in sims or sims[udid]["name"] != target.get("name"):
+            raise Refused("Симулятор уже выключен или это другое устройство")
+        if any(udid in p["cmd"].upper() and not LAUNCHD_SIM_RX.search(p["cmd"]) and "/CoreSimulator/" not in p["cmd"]
+               for p in mem_ps() or []):
+            raise Refused("Симулятор сейчас использует сборка или тест")
+        checked_run(["xcrun", "simctl", "shutdown", udid], timeout=120)
+        gone, what = True, f"выключен симулятор {x['short']}"
+    else:
+        raise Refused("Неизвестный вопрос о памяти")
+    journal_memory("decision", x["sweep"], "ask", what, x["bytes"], x["short"], approved=True)
+    st = _read_json(MEMORY, {})
+    st["actions"] = (st.get("actions", []) + [{"ts": int(now), "what": what, "bytes": x["bytes"],
+                                               "ok": True, "auto": False}])[-20:]
+    _write_atomic(MEMORY, json.dumps(st, ensure_ascii=False))
+    return {"ok": True, "freed": x["bytes"] if gone else 0, "path": x["short"],
+            "reason": None if gone else "Приложение ещё закрывается — возможно, ждёт ответа в своём окне"}
+
+
+def memory_lines(sec):
+    """Текстовый отчёт команды memory."""
+    if not sec:
+        return ["Проверка памяти уже идёт в другом процессе — повторите через минуту."]
+    lines = [sec["headline"]]
+    lines.append(f"  давление macOS: {sec.get('pressure_label') or '?'}; сжато {fmt(sec.get('compressed_bytes'))}"
+                 f" (занято компрессором {fmt(sec.get('compressor_bytes'))}); на диске под своп {fmt(sec.get('disk_free_bytes'))}")
+    if sec.get("reason"):
+        lines.append(f"  причина уровня: {sec['reason']}")
+    if sec.get("eta_minutes") is not None:
+        lines.append(f"  прогноз: до критики ~{sec['eta_minutes']} мин — {sec.get('eta_reason')}")
+    j = sec.get("jetsam") or {}
+    if j.get("last"):
+        lines.append(f"  jetsam: последний {j['last']}, за сутки {j.get('count_24h', 0)}")
+    lines.append("  больше всех:")
+    for t in sec.get("top", []):
+        lines.append(f"    {fmt(t['bytes']):>9}  {t['name']} ({t['count']})" + (f" — {t['hint']}" if t.get("hint") else ""))
+    verb = "сделано автоматически" if sec.get("auto_done") else (
+        "сделал бы сам" + ("" if sec.get("urgent") else " (только при давлении или прогнозе < 15 мин)"))
+    lines.append(f"  {verb}: " + ("ничего — строгих сирот нет" if not sec.get("auto") else ""))
+    for k in sec.get("auto", []):
+        lines.append(f"    SIGTERM pid {k['pid']} ({fmt(k['bytes'])}) — {k['why']}: {k['cmd'][:90]}")
+    lines.append("  спросил бы человека" + ("" if sec.get("urgent") else " (при давлении)") + ": " +
+                 ("ничего" if not sec.get("offers") else ""))
+    for o in sec.get("offers", []):
+        lines.append(f"    {o['title']} ≈{fmt(o['bytes'])}")
+    for t in sec.get("advice", []):
+        lines.append(f"  надо: {t}")
+    return lines
+
+
 def watch():
     """Один тик launchd. Дёшево, когда чистить не нужно."""
+    # Память — первой и мимо блокировки уборки: давление растёт за секунды, а
+    # чистка диска может идти минутами. Без DiskPulse только этот тик и следит.
+    try:
+        memory_tick(act=True, trigger="watch")
+    except Exception:
+        pass   # проверка памяти не должна ронять тик диска
     state = load_state()
     now = time.time()
     lock = Lock()
@@ -4012,7 +4985,7 @@ def main():
     ap = argparse.ArgumentParser(description="Аудит и безопасная чистка диска.")
     ap.add_argument("cmd", choices=["audit", "plan", "clean", "hook", "scheduled", "watch", "status",
                                     "configure", "terminate", "guard", "discover", "history",
-                                    "decisions", "decide"])
+                                    "decisions", "decide", "memory"])
     ap.add_argument("--deep", action="store_true", help="включить deep независимо от свободного места")
     ap.add_argument("--ask", action="store_true",
                     help="plan/clean: включить пункты «с согласия» (человек уже подтвердил их)")
@@ -4028,7 +5001,9 @@ def main():
     ap.add_argument("--skip", default="", help="пропустить эти уборки")
     ap.add_argument("--budget", type=int, default=None, help="предел времени на удаление, сек")
     ap.add_argument("--big", action="store_true", help="audit: искать файлы > 1 ГБ")
-    ap.add_argument("--json", action="store_true", help="clean/status: вывести статус JSON")
+    ap.add_argument("--json", action="store_true", help="clean/status/memory: вывести JSON")
+    ap.add_argument("--act", action="store_true",
+                    help="memory: завершить строгих сирот и задать вопросы (без него — только отчёт)")
     ap.add_argument("--trigger", default=None, help="clean: кто позвал (app — кнопка DiskPulse)")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--cache-path", action="append", default=None)
@@ -4046,6 +5021,15 @@ def main():
 
     if args.cmd == "guard":
         guard()
+        return
+    if args.cmd == "memory":
+        if args.act:
+            assert_config()
+        sec = memory_tick(act=args.act, trigger=args.trigger or ("app" if args.json else "manual"))
+        if args.json:
+            print(json.dumps(sec if sec is not None else {"busy": True}, ensure_ascii=False, indent=1))
+        else:
+            print("\n".join(memory_lines(sec)))
         return
     if args.cmd == "discover":
         state = load_state()
