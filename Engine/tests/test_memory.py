@@ -374,6 +374,24 @@ with patch.object(dc, "booted_sims", lambda now=None: {UDID: {"name": "Друг�
     check("симулятор подменён (другое имя) → отказ", raises(dc.Refused, lambda: dc.answer_memory_decision(sim, True)))
 check("simctl не вызывался", osa == [])
 
+# старая панель DiskPulse (отметка «1») показала бы «Удалить» — вопросы о памяти не кладутся
+with open(dc.DECISIONS_UI, "w") as fh:
+    fh.write("1")
+with patch.object(dc, "notify", lambda t, x: notes.append((t, x))), \
+        patch.object(dc, "process_token", lambda pid: f"tok{pid}"), patch.object(dc, "run", guarded_run):
+    dc.memory_tick(act=True, now=NOW + 900, snap=S(pct=5), procs=WORLD, jobs={}, sims={},
+                   docker=lambda: True, reap=lambda dry: [])
+    check("старая панель: вопросов о памяти нет, только уведомление",
+          not any(dc.is_memory_decision(x) for x in dc.load_decisions()["pending"])
+          and notes[-1][0].startswith("Память: критично"))
+    with open(dc.DECISIONS_UI, "w") as fh:
+        fh.write("2")
+    dc.memory_tick(act=True, now=NOW + 960, snap=S(pct=5), procs=WORLD, jobs={}, sims={},
+                   docker=lambda: True, reap=lambda dry: [])
+    check("новая панель: вопросы о памяти есть",
+          any(dc.is_memory_decision(x) for x in dc.load_decisions()["pending"]))
+os.unlink(dc.DECISIONS_UI)
+
 # --- 7. общий decisions.json: поиск дисковых вопросов не стирает вопросы о памяти
 dc.update_decisions(lambda d: d.update(pending=[{"id": "m1", "sweep": "mem_quit", "expires": time.time() + 600,
                                                  "path": "/x", "short": "x", "bytes": GB}]))
@@ -391,7 +409,8 @@ check("вопрос о памяти пережил поиск дисковых",
 status = dc.write_status({}, 40 * GB, None, "ok", None,
                          {"builds": 0, "booted_sims": 0, "live_jobs": 0, "claude_sessions": 0,
                           "swap_used_bytes": GB, "orphans": [], "dead_translocated": 0})
-check("write_status: memory из последнего замера", status["memory"] and status["memory"]["level"] == "ok")
+check("write_status: memory из последнего замера",
+      status["memory"] and status["memory"]["updated_epoch"] == NOW + 960 and status["memory"]["level"] == "critical")
 check("старые поля на месте", status["level"] == "ok" and "activity" in status and "headline" in status)
 old = json.load(open(dc.STATUS, encoding="utf-8"))
 dc._patch_status({"level": "pressure", "headline": "Память: не хватает", "advice": []})

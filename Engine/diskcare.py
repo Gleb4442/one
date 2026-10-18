@@ -4634,6 +4634,19 @@ def maybe_notify_memory(st, level, head, tips, now):
     return True
 
 
+def memory_panel_ok():
+    """Можно ли класть вопросы о памяти в decisions.json. Панель DiskPulse старше этой
+    версии показала бы «Закрыть Chrome?» с кнопкой «Удалить» — тогда только уведомление.
+    Новая панель пишет в отметку «2»; нет живой панели — вопрос ждёт `decisions`."""
+    if not decisions_ui_alive():
+        return True
+    try:
+        with open(DECISIONS_UI, encoding="utf-8") as fh:
+            return int(fh.read().strip() or 0) >= 2
+    except (OSError, ValueError):
+        return False
+
+
 def memory_section():
     """Последняя секция памяти для status.json (не старше 15 мин) или None."""
     sec = _read_json(MEMORY, {}).get("section")
@@ -4720,7 +4733,7 @@ def memory_tick(act=False, trigger="manual", now=None, snap=None, procs=None, jo
         asked = []
         if act:
             freed = sum(k["bytes"] for k in auto) if do else 0
-            need = urgent and freed < MEM_AUTO_ENOUGH
+            need = urgent and freed < MEM_AUTO_ENOUGH and memory_panel_ok()
             asked = mem_sync_decisions(offers if need else [], now)
         head = mem_headline(level, snap, eta, groups)
         tips = mem_advice(level, groups, offers)

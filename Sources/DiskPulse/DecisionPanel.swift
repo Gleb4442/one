@@ -236,7 +236,8 @@ final class DecisionPresenter {
     private static func heartbeat() {
         let path = EngineConfig.stateDir + "/decisions-ui"
         try? FileManager.default.createDirectory(atPath: EngineConfig.stateDir, withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: path, contents: Data("1".utf8))
+        // «2» — панель понимает вопросы о памяти (кнопка «Закрыть», а не «Удалить»).
+        FileManager.default.createFile(atPath: path, contents: Data("2".utf8))
     }
 
     private func update(_ list: [DiskDecision]) {
