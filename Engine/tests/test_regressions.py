@@ -481,4 +481,43 @@ with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-pip-") as root
     touch(os.path.join(pip, "http-v2", "fresh"))
     check("cache written within the hour is kept", pip_items(PipCtx()) == [])
 
+# --- SwiftPM module cache (clang/ModuleCache next to $TMPDIR) ------------------
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-clangmc-") as root:
+    mc = os.path.join(root, "ModuleCache")
+    touch(os.path.join(mc, "OLDHASH", "SwiftShims-X.pcm"), "p" * 4096)
+    touch(os.path.join(mc, "Swift-OLD.swiftmodule"), "m" * 4096)
+    touch(os.path.join(mc, "NEWHASH", "Foundation-Y.pcm"), "p" * 4096)
+    touch(os.path.join(mc, "HELD", "UIKit-Z.pcm"), "p" * 4096)
+    age_tree(mc, time.time() - 3 * 86400)
+    touch(os.path.join(mc, "NEWHASH", "fresh.pcm"))
+    held = os.path.join(mc, "HELD")
+
+    class HeldLive(QuietLive):
+        def busy(self, p): return p == held
+
+    class McCtx:
+        now = time.time()
+        live = HeldLive()
+    with patch.object(dc, "CLANG_MODULE_CACHE", mc), \
+            patch.object(dc, "MODULE_CACHE", os.path.join(root, "no-xcode-cache")):
+        items = list(dc.sweep_module_cache(McCtx()))
+    check("one SwiftPM module-cache item", len(items) == 1 and "SwiftPM" in items[0].desc and items[0].tier == "safe")
+    check("old hash dir and old top-level .swiftmodule are planned",
+          items and "2 записей" in items[0].desc)
+    dc.ALLOWED.append(dc._glob_re(mc + "/*"))
+    dc.DRY_RUN = False
+    saved_roots = list(dc.DELETE_ROOTS)
+    dc.DELETE_ROOTS.append(os.path.realpath(mc)); dc.NEVER_ROOTS = None
+    with patch.object(dc, "last_look"):
+        items[0].action()
+    check("old entries removed", not os.path.exists(os.path.join(mc, "OLDHASH"))
+          and not os.path.exists(os.path.join(mc, "Swift-OLD.swiftmodule")))
+    check("fresh hash dir kept", os.path.isfile(os.path.join(mc, "NEWHASH", "fresh.pcm")))
+    check("entry held open by a process kept", os.path.isdir(held))
+    check("cache root itself is never a deletion target",
+          not dc.second_key(os.path.realpath(mc)) and os.path.isdir(mc))
+    dc.DELETE_ROOTS[:] = saved_roots; dc.NEVER_ROOTS = None
+check("real SwiftPM module cache sits under the per-user C folder",
+      dc.CLANG_MODULE_CACHE is None or dc.CLANG_MODULE_CACHE.endswith("/C/clang/ModuleCache"))
+
 sys.exit(check.done())

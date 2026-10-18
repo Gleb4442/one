@@ -188,7 +188,12 @@ SHARED_TMP = os.path.realpath(os.environ.get("DISKCARE_SHARED_TMP") or "/private
 _USER_VAR = os.path.dirname(TMPDIR) if os.path.basename(TMPDIR) == "T" else None
 SIGN_CLONES = os.environ.get("DISKCARE_SIGN_CLONES") or (os.path.join(_USER_VAR, "X") if _USER_VAR else None)
 SIGN_CLONES = os.path.realpath(SIGN_CLONES) if SIGN_CLONES else None
-DELETE_ROOTS = [r for r in (HOME, TMPDIR, SHARED_TMP, SIGN_CLONES) if r]
+# Кэш модулей clang/Swift для сборок вне Xcode (SwiftPM, swiftc): C рядом с $TMPDIR.
+# 2026-10-19 — 2,4 ГБ, из них 1,9 ГБ не трогали больше двух суток.
+CLANG_MODULE_CACHE = os.environ.get("DISKCARE_CLANG_MODULE_CACHE") or (
+    os.path.join(_USER_VAR, "C", "clang", "ModuleCache") if _USER_VAR else None)
+CLANG_MODULE_CACHE = os.path.realpath(CLANG_MODULE_CACHE) if CLANG_MODULE_CACHE else None
+DELETE_ROOTS = [r for r in (HOME, TMPDIR, SHARED_TMP, SIGN_CLONES, CLANG_MODULE_CACHE) if r]
 
 THRESHOLD_GB = 20      # ниже — deep, если разрешён auto_deep
 EMERGENCY_GB = 3       # ниже — audit советует --emergency
@@ -268,7 +273,8 @@ ALLOWED = [_glob_re(p) for p in [
     SHARED_TMP + "/*/*",                 # части сборок в /private/tmp (tmp_builds)
     SHARED_TMP + "/*",                   # временная папка целиком — только с согласия (tmp_ask)
     H("Library/Caches/*"),               # кэш приложения целиком — только с согласия (caches_ask)
-] + ([SIGN_CLONES + "/*.code_sign_clone/code_sign_clone.*"] if SIGN_CLONES else [])]
+] + ([SIGN_CLONES + "/*.code_sign_clone/code_sign_clone.*"] if SIGN_CLONES else [])
+  + ([CLANG_MODULE_CACHE + "/*"] if CLANG_MODULE_CACHE else [])]
 
 # Контекст сессий и чужие данные. Префиксы: сам путь и всё под ним.
 PROTECTED = [p for p in [
@@ -1440,20 +1446,26 @@ def sweep_pif(ctx):
 
 def sweep_module_cache(ctx):
     """ModuleCache.noindex: записи старше двух суток. При открытом Xcode безопасно
-    (проверено 2026-09-12 на параллельной сборке — BUILD SUCCEEDED)."""
-    if not os.path.isdir(MODULE_CACHE):
-        return
+    (проверено 2026-09-12 на параллельной сборке — BUILD SUCCEEDED). То же правило
+    для кэша модулей SwiftPM (clang/ModuleCache): пропавший .pcm компилятор
+    собирает заново, а открытые прямо сейчас записи не трогаем."""
     cutoff = ctx.now - 2 * DAY
-    old = []
-    with os.scandir(MODULE_CACHE) as it:
-        for e in it:
-            if e.is_dir(follow_symlinks=False) and newest_mtime(e.path) < cutoff:
-                old.append(e.path)
-    if old:
-        size = sum(du(p) for p in old)
-        yield Item("module_cache", "safe",
-                   f"ModuleCache.noindex: {len(old)} записей старше 2 дн.",
-                   size, lambda ps=old: [remove(p) for p in ps])
+    for root, label in ((MODULE_CACHE, "ModuleCache.noindex"),
+                        (CLANG_MODULE_CACHE, "кэш модулей SwiftPM (clang/ModuleCache)")):
+        if not root or not os.path.isdir(root) or os.path.islink(root):
+            continue
+        old = []
+        with os.scandir(root) as it:
+            for e in it:
+                if e.is_symlink() or (root == MODULE_CACHE and not e.is_dir(follow_symlinks=False)):
+                    continue
+                if newest_mtime(e.path) < cutoff and not ctx.live.busy(e.path):
+                    old.append(e.path)
+        if old:
+            size = sum(du(p) for p in old)
+            yield Item("module_cache", "safe",
+                       f"{label}: {len(old)} записей старше 2 дн.",
+                       size, lambda ps=old: [remove(p) for p in ps])
 
 
 def _nsird_scan(cutoff, deadline=None, delete=False):
