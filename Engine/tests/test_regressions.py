@@ -446,4 +446,39 @@ with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-cwd-") as root
         child.wait()
 check("unknown process → not deleted (never kill the unknown)", dc.cwd_deleted(999999) is False)
 
+
+# --- pip download cache: safe only while pip is idle ---------------------------
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-pip-") as root:
+    pip = os.path.join(root, "pip")
+    touch(os.path.join(pip, "http-v2", "a", "b", "body"), "z" * 4096)
+    touch(os.path.join(pip, "wheels", "built.whl"))
+    age_tree(pip, day_ago)
+
+    class PipCtx:
+        now = time.time()
+        live = QuietLive()
+        deep = False
+
+    class PipRunning(QuietLive):
+        def cmd_matches(self, pattern):
+            import re
+            return bool(re.search(pattern, "/usr/bin/python3 -m pip install x"))
+
+    def pip_items(ctx):
+        with patch.object(dc, "PIP_CACHE", pip), patch.object(dc, "run", return_value=""), \
+                patch.object(dc, "DEVICE_SUPPORT", os.path.join(root, "none")), \
+                patch.object(dc, "du", return_value=200 * dc.MB):
+            return [i for i in dc.sweep_tool_caches(ctx) if "pip" in i.desc]
+    items = pip_items(PipCtx())
+    check("idle pip http cache is a safe item", [(i.tier, i.desc) for i in items] == [("safe", "кэш загрузок pip (http-v2)")])
+    check("pip wheels (local builds) are never offered", not any("wheels" in i.desc for i in items))
+    check("pip http cache is in ALLOWED, the pip folder itself is not",
+          any(r.match(dc.H("Library/Caches/pip/http-v2")) for r in dc.ALLOWED)
+          and not any(r.match(dc.H("Library/Caches/pip/wheels/x")) for r in dc.ALLOWED))
+    PipCtx.live = PipRunning()
+    check("running pip keeps its cache", pip_items(PipCtx()) == [])
+    PipCtx.live = QuietLive()
+    touch(os.path.join(pip, "http-v2", "fresh"))
+    check("cache written within the hour is kept", pip_items(PipCtx()) == [])
+
 sys.exit(check.done())

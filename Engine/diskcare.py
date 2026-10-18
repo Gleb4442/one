@@ -92,6 +92,7 @@ DERIVED = H("Library/Developer/Xcode/DerivedData")
 MODULE_CACHE = os.path.join(DERIVED, "ModuleCache.noindex")
 SIM_DEVICES = H("Library/Developer/CoreSimulator/Devices")
 DEVICE_SUPPORT = H("Library/Developer/Xcode/iOS DeviceSupport")
+PIP_CACHE = H("Library/Caches/pip")
 
 # --- Состояние и личные настройки ------------------------------------------
 # Всё, что движок пишет, лежит здесь (DISKCARE_STATE_DIR — для тестов).
@@ -258,6 +259,7 @@ ALLOWED = [_glob_re(p) for p in [
     H("Library/Caches/Google/Chrome-headless"),
     H(".npm/_cacache"),
     H(".npm/_npx/*"),
+    PIP_CACHE + "/http", PIP_CACHE + "/http-v2",   # скачанные колёса; wheels (сборки) не трогаем
     "**/.claude/worktrees/*/Packages/*/.build",
     "**/.claude/worktrees/*/.build",
     "**/.claude/worktrees/*/node_modules",
@@ -1624,6 +1626,15 @@ def sweep_tool_caches(ctx):
             size = du(p)
             if size > 50 * MB:
                 yield Item("tool_caches", "safe", label, size, lambda p=p: remove(p))
+    # HTTP-кэш pip: только скачанные архивы, pip скачает их снова. Старый pip из
+    # Xcode не знает про http-v2 и «pip cache purge» его не чистит.
+    if not ctx.live.cmd_matches(r"(^|/)pip3?(\.\d+)?(\s|$)|-m\s+pip(\s|$)"):
+        for p in (PIP_CACHE + "/http", PIP_CACHE + "/http-v2"):
+            if os.path.isdir(p) and ctx.now - newest_mtime(p) > HOUR and not ctx.live.busy(p):
+                size = du(p)
+                if size > 50 * MB:
+                    yield Item("tool_caches", "safe", f"кэш загрузок pip ({os.path.basename(p)})",
+                               size, lambda p=p: remove(p))
     if os.path.isdir(DEVICE_SUPPORT):
         vers = sorted((os.path.join(DEVICE_SUPPORT, v) for v in os.listdir(DEVICE_SUPPORT)),
                       key=newest_mtime, reverse=True)
