@@ -10,6 +10,10 @@ import Combine
 // весит, почему удаление безопасно — и две кнопки. Панель не забирает фокус у
 // текущего окна. Сам DiskPulse ничего не удаляет: «Удалить» отправляет ответ
 // движку, тот всё перепроверяет и удаляет только тот же объект, что был показан.
+//
+// Вопросы о памяти (sweep mem_*) идут той же панелью: «Закрыть» программу как ⌘Q,
+// «Выключить» симулятор, «Остановить» Docker. Движок перепроверяет, что это тот же
+// процесс (время старта) или то же устройство, и только тогда действует.
 
 enum DecisionState: Equatable {
     case ask
@@ -123,6 +127,9 @@ struct DecisionCard: View {
         switch sweep {
         case "caches_ask": return "shippingbox"
         case "derived_ask": return "hammer"
+        case "mem_quit": return "memorychip"
+        case "mem_sim": return "iphone"
+        case "mem_docker": return "shippingbox.circle"
         default: return "folder.badge.questionmark"
         }
     }
@@ -140,13 +147,13 @@ struct DecisionCard: View {
             HStack(spacing: 8) {
                 Button("Оставить", action: onKeep)
                     .buttonStyle(PulseButtonStyle(prominent: false, height: 32))
-                Button("Удалить · " + Self.size(decision.bytes), action: onDelete)
+                Button((decision.verb ?? "Удалить") + " · " + Self.size(decision.bytes), action: onDelete)
                     .buttonStyle(PulseButtonStyle(prominent: true, height: 32))
             }
         case .working:
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("Проверяю ещё раз и удаляю…")
+                Text(decision.isMemory ? "Проверяю ещё раз…" : "Проверяю ещё раз и удаляю…")
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
             }
@@ -304,7 +311,16 @@ final class DecisionPresenter {
         render()
         care.answer(decision, delete: true) { [weak self] reply in
             guard let self, self.current?.id == decision.id else { return }
-            if reply.ok {
+            if reply.ok, decision.isMemory {
+                self.state = .done(reply.reason ?? ("Готово — вернётся ≈" + DecisionCard.size(reply.freed ?? decision.bytes) + " памяти"))
+                self.render()
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard let self, self.current?.id == decision.id else { return }
+                    self.hide()
+                    self.update(self.care.decisions)
+                }
+            } else if reply.ok {
                 self.state = .done("Удалено — освобождено ≈" + DecisionCard.size(reply.freed ?? decision.bytes))
                 self.render()
                 Task { @MainActor [weak self] in
@@ -314,7 +330,8 @@ final class DecisionPresenter {
                     self.update(self.care.decisions)
                 }
             } else {
-                self.state = .failed("Не удалено: " + (reply.reason ?? "движок отказал") + ". Ничего не тронуто.")
+                self.state = .failed((decision.isMemory ? "Не сделано: " : "Не удалено: ")
+                                     + (reply.reason ?? "движок отказал") + ". Ничего не тронуто.")
                 self.render()
             }
         }

@@ -63,6 +63,43 @@ public struct DiskCareStatus: Decodable, Sendable {
     public let history: [Clean]?
     public let auto: Auto
     public let updated_epoch: Double
+    /// Оперативная память (`diskcare.py memory`); в status.json старых версий её нет.
+    public var memory: MemoryStatus? = nil
+}
+
+/// Секция `memory` в status.json: уровень, своп, прогноз, кто ест память.
+public struct MemoryStatus: Decodable, Sendable {
+    public struct Consumer: Decodable, Sendable, Identifiable {
+        public var id: String { name + kind }
+        public let name: String
+        public let kind: String
+        public let bytes: Int64
+        public let count: Int
+        public let can_close: Bool
+        public let how: String?
+        public let hint: String?
+    }
+    public struct Action: Decodable, Sendable {
+        public let ts: Double
+        public let what: String
+        public let bytes: Int64?
+        public let auto: Bool?
+    }
+    /// ok / tight / pressure / critical.
+    public let level: String
+    public let headline: String
+    public let updated_epoch: Double
+    public var pressure: Int? = nil
+    public var free_percent: Int? = nil
+    public var swap_used_bytes: Int64? = nil
+    public var disk_free_bytes: Int64? = nil
+    public var eta_minutes: Double? = nil
+    public var eta_reason: String? = nil
+    public var top: [Consumer]? = nil
+    public var actions: [Action]? = nil
+    public var advice: [String]? = nil
+
+    public var needsAttention: Bool { level == "pressure" || level == "critical" }
 }
 
 private struct BusyReply: Decodable { let busy: Bool; let error: String? }
@@ -79,6 +116,11 @@ public struct DiskDecision: Decodable, Sendable, Identifiable, Equatable {
     public let explain: String
     public let safe: String
     public let expires: Double
+    /// Глагол кнопки согласия: «Закрыть», «Выключить», «Остановить»; нет — «Удалить».
+    public var verb: String? = nil
+
+    /// Вопрос о памяти: согласие закрывает программу или выключает устройство, а не удаляет файлы.
+    public var isMemory: Bool { sweep.hasPrefix("mem_") }
 
     public var isFresh: Bool { expires > Date().timeIntervalSince1970 }
 }
@@ -190,6 +232,7 @@ public final class DiskCareBridge: ObservableObject {
     ]
 
     private var pollTask: Task<Void, Never>?
+    private var memoryCheckRunning = false
 
     public init() {
         engineMissing = !FileManager.default.fileExists(atPath: script)
@@ -261,6 +304,22 @@ public final class DiskCareBridge: ObservableObject {
         Task.detached(priority: .utility) {
             let out = try? Self.runPython([script, "status", "--json"])
             await MainActor.run { self.apply(out) }
+        }
+    }
+
+    /// Проверка памяти: `memory --act --json`. Движок сам решает, действовать ли:
+    /// завершает только строгих сирот и только при давлении или прогнозе < 15 мин,
+    /// остальное кладёт вопросом в decisions.json. Не ждёт уборку диска.
+    public func checkMemory() {
+        guard !engineMissing, !memoryCheckRunning else { return }
+        memoryCheckRunning = true
+        let args = [script, "memory", "--act", "--json", "--trigger", "app"]
+        Task.detached(priority: .userInitiated) {
+            _ = try? Self.runPython(args, timeout: 90)
+            await MainActor.run {
+                self.memoryCheckRunning = false
+                self.loadFromDisk()   // движок дописал секцию memory в status.json
+            }
         }
     }
 

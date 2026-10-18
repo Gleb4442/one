@@ -132,3 +132,37 @@ import Testing
     #expect(drained.first?.title == "Заголовок")
 }
 
+
+
+/// Секция memory — только добавление: новый status.json с ней и старый без неё
+/// оба декодируются; вопрос о памяти несёт свой глагол.
+@Test func memorySectionDecodesAndIsOptional() throws {
+    let base = #"{"level":"ok","headline":"h","free_bytes":1,"rate_bytes_per_hour":null,"eta_hours_to_critical":null,"activity":{"builds":0,"booted_sims":0,"live_jobs":0,"claude_sessions":0,"swap_used_bytes":null,"orphans":[]},"advice":[],"note":null,"running":null,"last_clean":null,"history":[],"auto":{"installed":false,"notify":true},"updated_epoch":1"#
+    let old = try JSONDecoder().decode(DiskCareStatus.self, from: Data((base + "}").utf8))
+    #expect(old.memory == nil)
+
+    let memory = #","memory":{"updated_epoch":2,"level":"pressure","raw_level":"pressure","headline":"Память: не хватает","pressure":2,"free_percent":12,"swap_used_bytes":5368709120,"eta_minutes":7.5,"eta_reason":"x","top":[{"name":"Google Chrome","kind":"app","bytes":3221225472,"count":23,"can_close":true,"how":"quit","hint":"закрыть"},{"name":"Claude Code","kind":"claude","bytes":1,"count":3,"can_close":false,"how":null,"hint":null}],"actions":[{"ts":1,"what":"завершён сирота","bytes":1,"ok":true,"auto":true}],"advice":["a"],"future_field":1}}"#
+    let fresh = try JSONDecoder().decode(DiskCareStatus.self, from: Data((base + memory).utf8))
+    #expect(fresh.memory?.level == "pressure")
+    #expect(fresh.memory?.needsAttention == true)
+    #expect(fresh.memory?.top?.first?.can_close == true)
+    #expect(fresh.memory?.top?.last?.how == nil)
+
+    let decision = #"{"id":"a","sweep":"mem_quit","path":"/Applications/Example.app","short":"Example","bytes":1,"idle_s":0,"title":"Закрыть Example?","explain":"e","safe":"s","expires":1,"verb":"Закрыть"}"#
+    let d = try JSONDecoder().decode(DiskDecision.self, from: Data(decision.utf8))
+    #expect(d.isMemory && d.verb == "Закрыть")
+    let disk = decision.replacingOccurrences(of: #","verb":"Закрыть""#, with: "").replacingOccurrences(of: "mem_quit", with: "tmp_ask")
+    let dd = try JSONDecoder().decode(DiskDecision.self, from: Data(disk.utf8))
+    #expect(!dd.isMemory && dd.verb == nil)
+}
+
+/// Лёгкий замер решает, звать ли движок: предупреждение системы или мало свободной памяти.
+@Test func memoryAlarmThresholds() {
+    #expect(!DiskMonitor.memoryNeedsCheck(pressureLevel: 1, freePercent: 55))
+    #expect(DiskMonitor.memoryNeedsCheck(pressureLevel: 2, freePercent: 55))
+    #expect(DiskMonitor.memoryNeedsCheck(pressureLevel: 4, freePercent: nil))
+    #expect(DiskMonitor.memoryNeedsCheck(pressureLevel: 1, freePercent: 18))
+    #expect(!DiskMonitor.memoryNeedsCheck(pressureLevel: nil, freePercent: nil))
+    let (level, free) = DiskMonitor.memoryProbe()
+    #expect(level != nil && free != nil)
+}

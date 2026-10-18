@@ -40,14 +40,71 @@ public final class DiskMonitor: ObservableObject {
     
     public var dashboardVisible = false
     private var pollTask: Task<Void, Never>?
-    
+    private var memorySource: DispatchSourceMemoryPressure?
+    private var lastMemoryCheck = Date.distantPast
+
     public init() {
         refreshQuickStats()
         startPolling()
+        startMemoryWatch()
     }
     
     deinit {
         pollTask?.cancel()
+        memorySource?.cancel()
+    }
+
+    // MARK: - Оперативная память
+    // launchd-тик раз в 5 минут слишком медленный: давление растёт за секунды.
+    // Система сама сообщает о предупреждении и критике; между событиями — лёгкий
+    // sysctl раз в 15 с. На тревогу — проверка движком не чаще раза в минуту.
+
+    /// Не чаще: движок зовёт ps и top (~0,5 с).
+    public static let memoryDebounce: TimeInterval = 60
+    /// Проверять заранее, когда свободной памяти меньше (kern.memorystatus_level).
+    nonisolated public static let memoryEarlyPercent = 20
+
+    private func startMemoryWatch() {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.memoryAlarm() }
+        }
+        source.resume()
+        memorySource = source
+    }
+
+    /// Нужна ли проверка движком по лёгкому замеру: 1 норма, 2 предупреждение, 4 критично.
+    nonisolated public static func memoryNeedsCheck(pressureLevel: Int?, freePercent: Int?) -> Bool {
+        if let level = pressureLevel, level >= 2 { return true }
+        if let free = freePercent, free <= memoryEarlyPercent { return true }
+        return false
+    }
+
+    /// (уровень давления, свободно %) из sysctl — без процессов и прав.
+    nonisolated public static func memoryProbe() -> (Int?, Int?) {
+        func read(_ name: String) -> Int? {
+            var value: Int32 = 0
+            var size = MemoryLayout<Int32>.size
+            return sysctlbyname(name, &value, &size, nil, 0) == 0 ? Int(value) : nil
+        }
+        return (read("kern.memorystatus_vm_pressure_level"), read("kern.memorystatus_level"))
+    }
+
+    /// И системное событие, и опрос идут через один дебаунс.
+    private func memoryAlarm() {
+        let now = Date()
+        guard now.timeIntervalSince(lastMemoryCheck) >= Self.memoryDebounce else { return }
+        lastMemoryCheck = now
+        care.checkMemory()
+    }
+
+    private func pollMemory(counter: Int) {
+        if counter % 5 == 0 {   // ≈15 с
+            let (level, free) = Self.memoryProbe()
+            if Self.memoryNeedsCheck(pressureLevel: level, freePercent: free) { memoryAlarm(); return }
+        }
+        // Панель открыта — строка «Память» свежая раз в минуту.
+        if dashboardVisible && counter % 20 == 0 { memoryAlarm() }
     }
     
     private func startPolling() {
@@ -59,6 +116,7 @@ public final class DiskMonitor: ObservableObject {
                 self.refreshQuickStats()
                 PulseNotificationManager.shared.drainQueue()
                 counter += 1
+                self.pollMemory(counter: counter)
                 // Expensive scans only while visible; low space gets a shorter interval.
                 let interval = self.diskInfo.freeBytes < 20 * 1024 * 1024 * 1024 ? 10 : 20
                 if self.dashboardVisible && counter % interval == 0 { self.refreshFullScan() }

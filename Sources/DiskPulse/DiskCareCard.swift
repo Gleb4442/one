@@ -22,6 +22,7 @@ struct DiskCareCard: View {
                         .foregroundColor(.secondary)
                         .lineLimit(2)
                 }
+                memoryLine
                 adviceList
                 orphanList
                 buttons
@@ -64,6 +65,24 @@ struct DiskCareCard: View {
             .labelsHidden()
             .padding(.top, 2)
             .help("Фоновая уборка раз в 5 минут через launchd — работает и при закрытом DiskPulse, без токенов")
+        }
+    }
+
+    /// «Память: …» — уровень, своп и кто ест больше всех. Вопросы о закрытии
+    /// программ приходят панелью решений; здесь только состояние.
+    @ViewBuilder
+    private var memoryLine: some View {
+        if let m = care.status?.memory {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: m.needsAttention ? "memorychip.fill" : "memorychip")
+                    .font(.system(size: 9))
+                    .foregroundColor(m.needsAttention ? .dpSignal : .secondary)
+                Text(m.headline)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(m.needsAttention ? .primary : .secondary)
+                    .lineLimit(2)
+            }
+            .help((m.advice ?? []).joined(separator: "\n"))
         }
     }
 
