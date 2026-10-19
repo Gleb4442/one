@@ -51,6 +51,18 @@ import Testing
      "advice":[],"auto":{"installed":false,"notify":true},"updated_epoch":1}
     """.utf8)
     #expect(try JSONDecoder().decode(DiskCareStatus.self, from: old).memory == nil)
+    #expect(try JSONDecoder().decode(DiskCareStatus.self, from: old).attribution == nil)
+
+    let smart = Data("""
+    {"level":"low","headline":"h","activity":{"builds":0,"booted_sims":0,"live_jobs":0,"orphans":[]},
+     "advice":[],"auto":{"installed":false,"notify":true},"updated_epoch":1,
+     "attribution":{"since_s":1200,"top":[{"label":"DerivedData (Xcode)","category":"agent","delta_bytes":15032385536,"size_bytes":20}]},
+     "pins":{"paths":["~/Developer/x"],"jobs":["abc12345"]}}
+    """.utf8)
+    let s = try JSONDecoder().decode(DiskCareStatus.self, from: smart)
+    #expect(s.attribution?.top.first?.label == "DerivedData (Xcode)")
+    #expect(s.pins?.jobs == ["abc12345"])
+    #expect(EnginePresentation.advice(s, original: "").contains("DerivedData"))
 }
 
 /// "Clear cache" buttons may only ever empty real caches.

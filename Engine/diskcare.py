@@ -108,6 +108,22 @@ HEARTBEAT_FRESH = 30   # с: дольше — приложение не разб
 
 GUARD_GB = 5           # guard: тяжёлые команды ниже этого не запускаются
 
+# Эвристики с режимом off/shadow/on (config.json → heuristics). shadow — ничего не
+# меняют, только пишут в diskcare-shadow.jsonl, что сделали бы. memory_link
+# (память critical + диск tight → обычная safe-уборка раньше) по умолчанию on:
+# так она и задокументирована в SAFETY.md.
+HEURISTICS = {"memory_link": "on"}
+PIN_ID_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def pin_kind(value):
+    """("path", абсолютный путь) | ("job", id) | (None, None) — для закрепления в config.json."""
+    value = value.strip()
+    if "/" in value or value.startswith("~"):
+        full = os.path.expanduser(value)
+        return ("path", os.path.realpath(full)) if os.path.isabs(full) else (None, None)
+    return ("job", value) if PIN_ID_RX.match(value) else (None, None)
+
 
 def load_config():
     """config.json — необязательные личные правила этой машины:
@@ -127,6 +143,11 @@ def load_config():
       hotspots                [[подпись, путь]] ещё места для отчёта audit
       orphan_patterns         [str] ещё куски команд долгоживущих dev-процессов,
                                     которые показывать как сирот (например "run-ui.sh")
+      pin                     [str] закрепить: путь (абсолютный или ~/...) — как protect, плюс
+                                    виден в статусе; голый id задачи Claude — задача считается
+                                    живой всегда, её tmp и симуляторы не трогаются
+      heuristics              {имя: "off"|"shadow"|"on"} режим эвристик (memory_link: on);
+                                    shadow — только пишет в diskcare-shadow.jsonl, что сделала бы
     """
     cfg = {"notify": True, "auto_deep": False, "emergency_deep": True, "guard_gb": GUARD_GB}
     try:
@@ -151,6 +172,16 @@ def load_config():
             raise ValueError("invalid guard_gb")
         if "hotspots" in data and not isinstance(data["hotspots"], list):
             raise ValueError("invalid hotspots")
+        if "pin" in data:
+            if not isinstance(data["pin"], list) or not all(isinstance(p, str) and p.strip() for p in data["pin"]):
+                raise ValueError("invalid pin")
+            if any(pin_kind(p)[0] is None for p in data["pin"]):
+                raise ValueError("invalid pin entry")
+        if "heuristics" in data:
+            h = data["heuristics"]
+            if (not isinstance(h, dict) or set(h) - set(HEURISTICS)
+                    or not all(v in ("off", "shadow", "on") for v in h.values())):
+                raise ValueError("invalid heuristics")
         cfg.update(data)
     except FileNotFoundError:
         pass  # optional config; an unreadable or malformed existing one is different
@@ -182,6 +213,9 @@ def _cfg_path(value):
 # DerivedData/*/SourcePackages, и его самого не трогает ни одна уборка.
 SPM_CANONICAL = _cfg_path(CFG.get("spm_store"))
 EXTRA_PROTECTED = [p for p in map(_cfg_path, CFG.get("protect") or []) if p]
+_PINS = [pin_kind(p) for p in (CFG.get("pin") or []) if isinstance(p, str)]
+PIN_PATHS = [v for k, v in _PINS if k == "path"]   # защищены как protect, с подпапками
+PIN_JOBS = {v for k, v in _PINS if k == "job"}     # такая задача считается живой всегда
 DELTAS = H("Library/Containers/com.apple.CoreDevice.CoreDeviceService/Data/"
            "Library/Caches/AppInstallationBinaryDeltas")
 DOCKER_INSTALL = H("Library/Application Support/com.docker.install/in_progress")
@@ -308,6 +342,7 @@ PROTECTED = [p for p in [
     H("Library/Keychains"), H("Library/Mail"), H("Library/Messages"),
     H("Documents"), H("Desktop"), H("Pictures"), H("Movies"), H("Music"),
     *EXTRA_PROTECTED,              # личные пути из config.json → protect
+    *PIN_PATHS,                    # закреплённое: config.json → pin
 ] if p]
 PROTECTED_RE = [_glob_re(p) for p in [
     JOBS + "/*",                                   # каталог задачи целиком
@@ -1186,7 +1221,7 @@ def load_jobs():
                 state = json.load(fh).get("state")
         except (OSError, ValueError):
             pass
-        alive = live is None or entry in live
+        alive = live is None or entry in live or entry in PIN_JOBS   # pin: всегда живая
         # «Завершена» = терминальное состояние И процесса сессии больше нет.
         terminal = isinstance(state, str) and state.lower() in TERMINAL_STATES and not alive
         jobs[entry] = {"dir": os.path.realpath(path), "state": state,
@@ -3575,6 +3610,123 @@ def eta_to_low_h(free, rate):
     return (free - THRESHOLD_GB * GB) / -rate / HOUR
 
 
+# --- журнал shadow: что сделала бы эвристика в режиме shadow -----------------
+#
+# Эвристика в режиме shadow не действует, а пишет сюда «я бы сделала X, а на деле Y».
+# По журналу видно, права ли она; режим меняет человек: config.json → heuristics.
+
+SHADOW_LOG = H("Library/Logs/diskcare-shadow.jsonl")
+SHADOW_MAX = 512 * 1024
+SHADOW_REPEAT = 30 * 60   # то же событие чаще раза в 30 минут не пишем
+
+
+def heuristic_mode(name, cfg=None):
+    mode = ((cfg if cfg is not None else CFG).get("heuristics") or {}).get(name, HEURISTICS[name])
+    return mode if mode in ("off", "shadow", "on") else HEURISTICS[name]
+
+
+def shadow_log(event, now, **data):
+    """Дописывает событие в журнал. Повтор того же события — не чаще SHADOW_REPEAT
+    (по хвосту самого файла: watch каждый раз новый процесс). Ошибки молча глотаем."""
+    try:
+        os.makedirs(os.path.dirname(SHADOW_LOG), exist_ok=True)
+        tail = ""
+        try:
+            with open(SHADOW_LOG, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - 32768))
+                tail = fh.read().decode("utf-8", "replace")
+        except OSError:
+            size = 0
+        for line in reversed(tail.splitlines()):
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("event") == event:
+                if now - rec.get("epoch", 0) < SHADOW_REPEAT:
+                    return False
+                break
+        if size > SHADOW_MAX:   # оставить вторую половину, не раздувать диск
+            with open(SHADOW_LOG, "rb") as fh:
+                fh.seek(size // 2)
+                fh.readline()
+                keep = fh.read()
+            with open(SHADOW_LOG, "wb") as fh:
+                fh.write(keep)
+        with open(SHADOW_LOG, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": dt.datetime.fromtimestamp(now).isoformat(timespec="seconds"),
+                                 "epoch": int(now), "event": event, **data}, ensure_ascii=False) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+# --- атрибуция: кто съел место --------------------------------------------------
+#
+# Когда место тает или его мало, раз в ATTR_EVERY замеряем «рабочие» каталоги и
+# сравниваем с прошлым замером: что выросло сильнее всего. Только du, ничего не
+# удаляется. Берём категории agent/cache/work: личные папки с защитой TCC из фонового
+# агента не трогаем, чтобы не вызвать системный запрос доступа. Не измерилось
+# (du вернул 0) — это «неизвестно», а не «стало меньше».
+
+ATTR_EVERY = 15 * 60
+ATTR_BUDGET = 90           # с на все замеры; не успели — часть каталогов «неизвестна»
+ATTR_RATE = GB / HOUR      # тает быстрее — повод мерить даже при ok/tight
+ATTR_MIN_DELTA = 512 * MB
+ATTR_MAX_AGE = 3 * HOUR
+ATTR_CATEGORIES = {"agent", "cache", "work"}
+
+
+def attribution_due(state, level, rate, now):
+    distress = level in ("low", "refilling", "critical") or (rate is not None and rate < -ATTR_RATE)
+    return distress and now - (state.get("attrib") or {}).get("ts", 0) >= ATTR_EVERY
+
+
+def attribute_growth(prev, sizes, now):
+    """Топ-3 роста между прошлым и этим замером или None, если сравнивать не с чем."""
+    if not prev or now - prev.get("ts", 0) > ATTR_MAX_AGE:
+        return None
+    top = []
+    for label, path, cat in HOTSPOTS:
+        if cat not in ATTR_CATEGORIES:
+            continue
+        before, after = (prev.get("sizes") or {}).get(path), sizes.get(path)
+        if before and after and after - before >= ATTR_MIN_DELTA:
+            top.append({"label": label, "category": cat, "delta_bytes": after - before, "size_bytes": after})
+    top.sort(key=lambda t: -t["delta_bytes"])
+    return {"since_s": int(now - prev["ts"]), "top": top[:3]}
+
+
+def run_attribution(state, now):
+    global MEASURE_DEADLINE
+    paths = [h[1] for h in HOTSPOTS if h[2] in ATTR_CATEGORIES]
+    MEASURE_DEADLINE = time.time() + ATTR_BUDGET
+    try:
+        measured = measure_all(paths)
+    finally:
+        MEASURE_DEADLINE = None
+    sizes = {k: v for k, v in measured.items() if v}
+    prev = state.get("attrib")
+    state["attrib"] = {"ts": int(now), "sizes": sizes, "result": attribute_growth(prev, sizes, now)}
+
+
+def current_attribution(state, now):
+    a = state.get("attrib") or {}
+    res = a.get("result")
+    return res if res and res.get("top") and now - a.get("ts", 0) <= ATTR_MAX_AGE else None
+
+
+def attribution_tip(state, now):
+    """Строка «за N мин сильнее всего выросло: …» или None."""
+    res = current_attribution(state, now)
+    if not res:
+        return None
+    return (f"За ~{max(1, round(res['since_s'] / 60))} мин сильнее всего выросло: "
+            + ", ".join(f"{t['label']} +{fmt(t['delta_bytes'])}" for t in res["top"]) + ".")
+
+
 def decide(state, level, free, eta_h, now, rate=None, mem=None):
     """(режим чистки или None, причина). Паузы считаются от чисток автоуборки:
     хук сессии чистит safe-уровнем и не должен откладывать аварийную чистку.
@@ -3806,6 +3958,9 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None, 
     mem = memory_section()
     offers = fresh_offers(state, now)
     tips = advice(level, act, rate, disc=disc, blocked=blocked, offers=offers, mem=mem)
+    tip = attribution_tip(state, now) if level in ("low", "refilling", "critical") else None
+    if tip:
+        tips.insert(0, tip)
     status = {
         "version": 1,
         "updated": dt.datetime.now().isoformat(timespec="seconds"),
@@ -3831,6 +3986,8 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None, 
                  "emergency_deep": cfg.get("emergency_deep", True)},
         "unaccounted": disc if disc and time.time() - disc.get("ts", 0) <= 12 * HOUR else None,
         "memory": mem,
+        "attribution": current_attribution(state, now),
+        "pins": {"paths": [short(p) for p in PIN_PATHS], "jobs": sorted(PIN_JOBS)},
         "files": {"status": short(STATUS), "report": short(REPORT), "log": short(LOG),
                   "removed": short(REMOVED_LOG)},
     }
@@ -3850,6 +4007,13 @@ def render_report(s):
     lines.append(f"- сейчас: сборок {a['builds']}, симуляторов {a['booted_sims']}, "
                  f"сессий Claude {a.get('claude_sessions', 0)} (фоновых задач {a['live_jobs']}), "
                  f"своп {fmt(a['swap_used_bytes'])}")
+    at = s.get("attribution")
+    if at and at.get("top"):
+        lines.append(f"- выросло за ~{max(1, round(at['since_s'] / 60))} мин: "
+                     + ", ".join(f"{t['label']} +{fmt(t['delta_bytes'])}" for t in at["top"]))
+    pins = s.get("pins") or {}
+    if pins.get("paths") or pins.get("jobs"):
+        lines.append(f"- закреплено: путей {len(pins.get('paths', []))}, задач {len(pins.get('jobs', []))}")
     if s.get("running"):
         lines.append(f"- идёт чистка ({s['running'].get('trigger')}) с {s['running'].get('since')}")
     lc = s.get("last_clean")
@@ -3943,7 +4107,8 @@ def refresh_status(state, note=None, running=None, procs=None, jobs=None, persis
     head = headline(level, free, rate, act, disc=state.get("discovery"),
                     blocked=blocked_summary(state.get("last_clean"), now))
     if persist:
-        maybe_notify(state, level, head, now)
+        tip = attribution_tip(state, now) if level in ("low", "refilling", "critical") else None
+        maybe_notify(state, level, head + (" " + tip if tip else ""), now)
         state["level"] = level
         save_state(state)
     return write_status(state, free, rate, level, eta_h, act, note=note, running=running,
@@ -5247,7 +5412,15 @@ def watch():
     if CFG.get("invalid"):
         refresh_status(state, note="Настройки повреждены — очистка запрещена")
         return
-    mode, why = decide(state, level, free, eta_h, now, rate, mem)
+    if attribution_due(state, level, rate, now):
+        run_attribution(state, now)
+    link = heuristic_mode("memory_link")
+    mode, why = decide(state, level, free, eta_h, now, rate, mem if link == "on" else None)
+    if link == "shadow":
+        alt_mode, alt_why = decide(state, level, free, eta_h, now, rate, mem)
+        if alt_mode != mode:
+            shadow_log("memory_link", now, would=alt_mode, actual=mode, why=alt_why,
+                       free_bytes=free, memory=(mem or {}).get("level"))
     if mode is None:
         maybe_discover(state, level, now)   # статус ниже подхватит находку
         refresh_status(state, note=why)
@@ -5510,6 +5683,8 @@ def main():
     ap.add_argument("--cache-path", action="append", default=None)
     ap.add_argument("--auto-deep", choices=["on", "off"])
     ap.add_argument("--notify", choices=["on", "off"])
+    ap.add_argument("--pin", help="configure: закрепить путь или id задачи (не трогать никогда)")
+    ap.add_argument("--unpin", help="configure: снять закрепление")
     ap.add_argument("--pid", type=int)
     ap.add_argument("--identity")
     ap.add_argument("--plan-id")
@@ -5643,11 +5818,21 @@ def main():
         return
     if args.cmd == "configure":
         assert_config()
-        if args.auto_deep is None and args.notify is None:
-            ap.error("configure needs --auto-deep or --notify")
+        if args.auto_deep is None and args.notify is None and not args.pin and not args.unpin:
+            ap.error("configure needs --auto-deep, --notify, --pin or --unpin")
         cfg = dict(CFG)
         if args.auto_deep is not None: cfg["auto_deep"] = args.auto_deep == "on"
         if args.notify is not None: cfg["notify"] = args.notify == "on"
+        pins = list(cfg.get("pin") or [])
+        if args.pin:
+            if pin_kind(args.pin)[0] is None:
+                raise Refused("pin: нужен абсолютный путь (или ~/...) либо id задачи")
+            if args.pin.strip() not in pins:
+                pins.append(args.pin.strip())
+        if args.unpin:
+            pins = [p for p in pins if p != args.unpin.strip()]
+        if args.pin or args.unpin:
+            cfg["pin"] = pins
         if not _write_atomic(CONFIG, json.dumps(cfg, ensure_ascii=False)):
             raise Refused("Не удалось сохранить настройки")
         print(json.dumps(refresh_status(load_state()), ensure_ascii=False))

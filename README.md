@@ -67,6 +67,8 @@ Create `~/Library/Application Support/diskcare/config.json` to add personal rule
 | `auto_deep` | Also run "deep" automatically below 20 GB (default `false`) |
 | `emergency_deep` | Run "deep" in an emergency — below 3 GB or minutes before it (default `true`) |
 | `guard_gb` | Below this many GB the `guard` hook refuses builds and installs (default `5`, `0` turns it off) |
+| `pin` | Paths (absolute or `~/…`) protected like `protect`, or Claude job ids that always count as alive. Also `diskcare.py configure --pin … / --unpin …` |
+| `heuristics` | `{"memory_link": "on"\|"shadow"\|"off"}` — `shadow` only logs to `~/Library/Logs/diskcare-shadow.jsonl` what it would do |
 
 ## Stop builds before the disk hits zero (Claude Code)
 

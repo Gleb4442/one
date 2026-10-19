@@ -21,6 +21,10 @@ enum EnginePresentation {
         if let m = status.memory, m.level == "critical" {
             return Self.memoryAdvice(m)
         }
+        if ["low", "refilling", "critical"].contains(status.level),
+           let at = status.attribution, let top = at.top.first {
+            return L("За \(max(1, at.since_s / 60)) мин сильнее всего выросло: \(top.label) (+\(DiskCareBridge.bytes(top.delta_bytes))).")
+        }
         if a.builds >= 2 { return L("Параллельных сборок: \(a.builds). Остановите ненужные.") }
         if a.booted_sims > 0 { return L("Запущенных симуляторов: \(a.booted_sims). Закройте ненужные.") }
         let sessions = max(a.live_jobs, a.claude_sessions ?? 0)

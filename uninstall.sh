@@ -24,7 +24,7 @@ fi
 read -r -p "Also delete DiskPulse settings, history and logs? [y/N] " answer
 if [ "$answer" = "y" ] || [ "$answer" = "Y" ]; then
     rm -rf "$STATE"
-    rm -f "$HOME/Library/Logs/diskcare.jsonl" "$HOME/Library/Logs/diskcare-scheduled.log"
+    rm -f "$HOME/Library/Logs/diskcare.jsonl" "$HOME/Library/Logs/diskcare-scheduled.log" "$HOME/Library/Logs/diskcare-shadow.jsonl"
     defaults delete com.sverkaus.diskpulse 2>/dev/null || true
     defaults delete com.local.diskpulse 2>/dev/null || true      # builds before 1.2
     rm -rf "$HOME/Library/Caches/com.sverkaus.diskpulse"
