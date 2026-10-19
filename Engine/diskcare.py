@@ -981,6 +981,14 @@ class Live:
         self.ps_ok = procs is not None
         self.procs = procs or []
         self.by_pid = {p[0]: p for p in self.procs}
+        # Свой вызов не «упоминает» пути: `clean --ask-path <папка>` и оболочка,
+        # которая его запустила, содержат эту папку в командной строке. Пропускаем
+        # себя и родителей, пока в их команде есть diskcare — не дальше.
+        self.own = {os.getpid()}
+        pid = os.getppid()
+        while pid > 1 and pid in self.by_pid and "diskcare" in self.by_pid[pid][3]:
+            self.own.add(pid)
+            pid = self.by_pid[pid][1]
 
         # Все открытые файлы и cwd процессов этого пользователя. lsof выходит
         # с кодом 1, если до какого-то процесса не достучался, — вывод при
@@ -1026,7 +1034,8 @@ class Live:
         needles = [needle] + [alias + needle[len(real):] for real, alias in
                               (("/private/tmp/", "/tmp/"), ("/private/var/", "/var/"))
                               if needle.startswith(real)]
-        return any(n in p[3] for p in self.procs for n in needles)
+        own = getattr(self, "own", ())
+        return any(n in p[3] for p in self.procs if p[0] not in own for n in needles)
 
     def cmd_matches(self, pattern):
         if not self.ps_ok:

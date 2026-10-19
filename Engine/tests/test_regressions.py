@@ -563,4 +563,18 @@ with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-paused-") as r
               os.path.isfile(os.path.join(jobs["paused01"]["dir"], "tmp", "shots", "after.png")))
         dc.DELETE_ROOTS[:] = saved; dc.NEVER_ROOTS = None
 
+# --- own --ask-path invocation does not count as a live user of the path ------
+me, parent = os.getpid(), os.getppid()
+fake_ps = [(me, parent, 5, "python3 -I diskcare.py clean --ask --ask-path /x/jobs/J1/tmp/spm"),
+           (parent, 4242, 5, "/bin/zsh -c python3 -I diskcare.py clean --ask-path /x/jobs/J1/tmp/spm"),
+           (4242, 1, 900, "claude --resume /x/jobs/J1/notes"),
+           (777, 1, 60, "swift-build --scratch-path /x/jobs/J2/tmp/spm")]
+with patch.object(dc, "ps_procs", return_value=fake_ps), \
+        patch.object(dc, "snapshot_open_files", return_value=("", True, None)):
+    lv = dc.Live()
+check("engine's own command line and its diskcare shell are not 'live users'",
+      lv.own == {me, parent})
+check("a real process mentioning the job still holds it", lv.cmd_mentions("/x/jobs/J2"))
+check("an ancestor without diskcare in its command still counts", lv.cmd_mentions("/x/jobs/J1/notes"))
+
 sys.exit(check.done())
