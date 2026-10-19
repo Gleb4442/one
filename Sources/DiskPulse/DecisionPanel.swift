@@ -31,13 +31,11 @@ struct DecisionCard: View {
     var onLater: () -> Void = {}
     var onReveal: () -> Void = {}
 
-    @Environment(\.colorScheme) private var scheme
-
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
 
-            Text(decision.explain)
+            Text(Self.explain(decision))
                 .font(.system(size: 12))
                 .foregroundColor(.primary.opacity(0.88))
                 .lineSpacing(1.5)
@@ -57,7 +55,7 @@ struct DecisionCard: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundColor(.secondary)
-                .help("Показать в Finder")
+                .help(L("Показать в Finder"))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -67,7 +65,7 @@ struct DecisionCard: View {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "checkmark.shield")
                     .font(.system(size: 11))
-                Text(decision.safe)
+                Text(Self.safe(decision))
                     .font(.system(size: 10.5))
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -77,14 +75,7 @@ struct DecisionCard: View {
         }
         .padding(16)
         .frame(width: 340)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.dpSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.white.opacity(scheme == .dark ? 0.08 : 0.35), lineWidth: 0.5)
-        )
+        .pulseSurface(radius: 16)
     }
 
     private var header: some View {
@@ -100,11 +91,11 @@ struct DecisionCard: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     Circle().fill(Color.dpSignal).frame(width: 5, height: 5)
-                    Text("DiskPulse · нужно ваше решение" + (more > 0 ? " · ещё \(more)" : ""))
+                    Text("DiskPulse · " + L("нужно ваше решение") + (more > 0 ? " · " + L("ещё \(more)") : ""))
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundColor(.secondary)
                 }
-                Text(decision.title)
+                Text(Self.title(decision))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.primary)
             }
@@ -118,7 +109,7 @@ struct DecisionCard: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundColor(.secondary)
-                .help("Спросить позже")
+                .help(L("Спросить позже"))
             }
         }
     }
@@ -134,8 +125,47 @@ struct DecisionCard: View {
         }
     }
 
-    /// Как в тексте движка: двоичные гигабайты, «2,1 ГБ».
-    static func size(_ bytes: Int64) -> String {
+    // Текст вопроса пишет движок по-русски, с точными подробностями. На других
+    // языках — короткий перевод из полей вопроса: что, сколько, сколько не трогали.
+    static func title(_ d: DiskDecision, language: InterfaceLanguage = .current) -> String {
+        if language == .russian { return d.title }
+        switch d.sweep {
+        case "mem_quit": return L("Закрыть «\(d.short)»?", language: language)
+        case "mem_sim": return L("Выключить симулятор «\(d.short)»?", language: language)
+        case "mem_docker": return L("Остановить Docker?", language: language)
+        case "tmp_ask": return L("Удалить временную папку?", language: language)
+        case "caches_ask": return L("Удалить кэш приложения?", language: language)
+        case "derived_ask": return L("Удалить сборку Xcode?", language: language)
+        case "sims_ask": return L("Стереть симулятор?", language: language)
+        case "worktree_ask": return L("Удалить воркtree?", language: language)
+        case "jobs_cache_ask", "tmp_builds_ask": return L("Удалить кэш сборки?", language: language)
+        default: return L("Удалить «\(d.short)»?", language: language)
+        }
+    }
+
+    static func explain(_ d: DiskDecision, language: InterfaceLanguage = .current) -> String {
+        if language == .russian { return d.explain }
+        if d.isMemory { return L("Занимает ≈\(size(d.bytes, language: language)) памяти.", language: language) }
+        let days = max(1, d.idle_s / 86_400)
+        return d.idle_s >= 86_400
+            ? L("Занимает \(size(d.bytes, language: language)), не использовалось \(days) дн.", language: language)
+            : L("Занимает \(size(d.bytes, language: language)), давно не использовалось.", language: language)
+    }
+
+    static func safe(_ d: DiskDecision, language: InterfaceLanguage = .current) -> String {
+        if language == .russian { return d.safe }
+        return d.isMemory
+            ? L("Перед действием DiskPulse проверит, что это та же программа; иначе ничего не тронет.", language: language)
+            : L("Перед удалением DiskPulse всё перепроверит; если объект изменился, ничего не тронет. Удаляется навсегда.", language: language)
+    }
+
+    static func verb(_ d: DiskDecision) -> String {
+        L(PulseString(key: d.verb ?? "Удалить"))
+    }
+
+    /// По-русски — как в тексте движка: двоичные гигабайты, «2,1 ГБ».
+    static func size(_ bytes: Int64, language: InterfaceLanguage = .current) -> String {
+        if language != .russian { return DiskCareBridge.bytes(bytes) }
         let gb = Double(bytes) / 1_073_741_824
         let text = gb >= 1 ? String(format: "%.1f ГБ", gb) : String(format: "%.0f МБ", gb * 1024)
         return text.replacingOccurrences(of: ".", with: ",")
@@ -145,15 +175,15 @@ struct DecisionCard: View {
         switch state {
         case .ask:
             HStack(spacing: 8) {
-                Button("Оставить", action: onKeep)
+                Button(L("Оставить"), action: onKeep)
                     .buttonStyle(PulseButtonStyle(prominent: false, height: 32))
-                Button((decision.verb ?? "Удалить") + " · " + Self.size(decision.bytes), action: onDelete)
+                Button(Self.verb(decision) + " · " + Self.size(decision.bytes), action: onDelete)
                     .buttonStyle(PulseButtonStyle(prominent: true, height: 32))
             }
         case .working:
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text(decision.isMemory ? "Проверяю ещё раз…" : "Проверяю ещё раз и удаляю…")
+                Text(decision.isMemory ? L("Проверяю ещё раз…") : L("Проверяю ещё раз и удаляю…"))
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
             }
@@ -172,7 +202,7 @@ struct DecisionCard: View {
                     .font(.system(size: 11))
                     .foregroundColor(.dpSignal)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("Закрыть", action: onLater)
+                Button(L("Закрыть"), action: onLater)
                     .buttonStyle(PulseButtonStyle(prominent: false, height: 30))
             }
         }
@@ -313,7 +343,8 @@ final class DecisionPresenter {
         care.answer(decision, delete: true) { [weak self] reply in
             guard let self, self.current?.id == decision.id else { return }
             if reply.ok, decision.isMemory {
-                self.state = .done(reply.reason ?? ("Готово — вернётся ≈" + DecisionCard.size(reply.freed ?? decision.bytes) + " памяти"))
+                self.state = .done(reply.reason.map(localizedDiagnostic)
+                                   ?? L("Готово — вернётся ≈\(DecisionCard.size(reply.freed ?? decision.bytes)) памяти"))
                 self.render()
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -322,7 +353,7 @@ final class DecisionPresenter {
                     self.update(self.care.decisions)
                 }
             } else if reply.ok {
-                self.state = .done("Удалено — освобождено ≈" + DecisionCard.size(reply.freed ?? decision.bytes))
+                self.state = .done(L("Удалено — освобождено ≈\(DecisionCard.size(reply.freed ?? decision.bytes))"))
                 self.render()
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -331,8 +362,9 @@ final class DecisionPresenter {
                     self.update(self.care.decisions)
                 }
             } else {
-                self.state = .failed((decision.isMemory ? "Не сделано: " : "Не удалено: ")
-                                     + (reply.reason ?? "движок отказал") + ". Ничего не тронуто.")
+                let why = reply.reason.map(localizedDiagnostic) ?? L("движок отказал")
+                self.state = .failed(decision.isMemory ? L("Не сделано: \(why). Ничего не тронуто.")
+                                                       : L("Не удалено: \(why). Ничего не тронуто."))
                 self.render()
             }
         }

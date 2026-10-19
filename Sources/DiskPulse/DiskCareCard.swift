@@ -70,12 +70,12 @@ struct DiskCareCard: View {
                 Image(systemName: m.needsAttention ? "memorychip.fill" : "memorychip")
                     .font(.system(size: 9.5))
                     .foregroundColor(m.needsAttention ? .dpSignal : .secondary)
-                Text(m.headline)
+                Text(EnginePresentation.memoryHeadline(m))
                     .font(.system(size: 10.5))
                     .foregroundColor(m.needsAttention ? .primary : .secondary)
                     .lineLimit(2)
             }
-            .help((m.advice ?? []).joined(separator: "\n"))
+            .help(InterfaceLanguage.current == .russian ? (m.advice ?? []).joined(separator: "\n") : "")
         }
     }
 
