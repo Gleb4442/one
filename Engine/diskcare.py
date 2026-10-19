@@ -1547,12 +1547,20 @@ def drop_job_tmp(ctx, jid, path):
     remove(path)
 
 
+XCODE_SHARED_DIRS = {"SDKExplicitPrecompiledModules", "ModuleCache", "SymbolCache", "SDKStatCaches",
+                     "CompilationCache", "Index", "SwiftExplicitPrecompiledModules"}
+
+
 def derived_projects():
     if not os.path.isdir(DERIVED):
         return
     for entry in sorted(os.listdir(DERIVED)):
         path = os.path.join(DERIVED, entry)
         if entry.endswith(".noindex") or os.path.islink(path) or not os.path.isdir(path):
+            continue
+        # Сборка проекта — всегда «Имя-хеш». Общие кэши Xcode (SDKExplicitPrecompiledModules
+        # и др.) без дефиса: 19.10 такой ушёл как «сирота без info.plist» при идущих сборках.
+        if "-" not in entry or entry in XCODE_SHARED_DIRS:
             continue
         info = os.path.join(path, "info.plist")
         ws, accessed, has_plist = None, None, os.path.isfile(info)

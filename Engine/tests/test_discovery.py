@@ -463,4 +463,16 @@ check("старая сборка остаётся за tmp_builds, не вопр
       all("old-build" not in i.target for i in asks))
 check("tmp_builds_ask — уборка решений", "tmp_builds_ask" in dc.ASK_SWEEPS)
 
+# --- 7ж. общие кэши Xcode в DerivedData — не «сборка проекта без info.plist» ---
+shared_sdk = os.path.join(DD, "SDKExplicitPrecompiledModules")
+make(f"{shared_sdk}/iphonesimulator/UIKit.pcm"); age_tree(shared_sdk)
+orphan_like = os.path.join(DD, "Gone-abcdefghijklmnopqrstuvwxyzab")
+make(f"{orphan_like}/Build/x.o"); age_tree(orphan_like)
+oc = FakeCtx(); oc.noplist_age = 3600
+orphans = {os.path.basename(i.key) for i in dc.sweep_derived_orphans(oc)}
+check("общий кэш SDKExplicitPrecompiledModules не считается сиротой", "SDKExplicitPrecompiledModules" not in orphans)
+check("сборка «Имя-хеш» без info.plist — по-прежнему сирота", "Gone-abcdefghijklmnopqrstuvwxyzab" in orphans)
+check("общие кэши Xcode не числятся проектами",
+      not any(d["name"] == "SDKExplicitPrecompiledModules" for d in dc.derived_projects()))
+
 sys.exit(check.done())

@@ -47,7 +47,8 @@ for cmd in ["grep xcodebuild file.txt", "echo 'run swift build later'",
             "git log --grep='cargo build'", "xcodebuild -version", "swift --version",
             "docker ps", "brew list", "xcrun simctl list"]:
     check(f"guard passes: {cmd}", g(cmd) is None)
-check("guard still honours threshold", g("swift build", 8 * GB) is None)
+# Порог проверяем без чужих сборок этой машины: running_builds() видит настоящие процессы.
+check("guard still honours threshold", dc.guard_verdict("swift build", 8 * GB, {}, builds=lambda: 0) is None)
 try:
     g("echo 'oops && swift build")
     g("swift build \\")
