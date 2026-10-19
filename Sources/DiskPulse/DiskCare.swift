@@ -19,6 +19,21 @@ public struct DiskCareStatus: Decodable, Sendable {
         public let swap_used_bytes: Int64?
         public let orphans: [Orphan]
     }
+    /// Which working directories grew the most between two engine measurements (read-only).
+    public struct Attribution: Decodable, Sendable {
+        public struct Grower: Decodable, Sendable {
+            public let label: String
+            public let category: String
+            public let delta_bytes: Int64
+            public let size_bytes: Int64
+        }
+        public let since_s: Int
+        public let top: [Grower]
+    }
+    public struct Pins: Decodable, Sendable {
+        public let paths: [String]
+        public let jobs: [String]
+    }
     public struct Orphan: Decodable, Sendable, Identifiable {
         public var id: Int { pid }
         public let pid: Int
@@ -56,6 +71,8 @@ public struct DiskCareStatus: Decodable, Sendable {
     public let rate_bytes_per_hour: Int64?
     public let eta_hours_to_critical: Double?
     public let activity: Activity
+    public var attribution: Attribution? = nil
+    public var pins: Pins? = nil
     public let advice: [String]
     public let note: String?
     public let running: Running?
@@ -437,6 +454,11 @@ public final class DiskCareBridge: ObservableObject {
     }
 
     public func setAuto(_ on: Bool) {
+        // The background agent points at this app's path: from a disk image or Downloads it would break.
+        if on && AppLocation.isTemporary(Bundle.main.bundleURL) {
+            lastMessage = L("Сначала переместите DiskPulse в «Программы»")
+            return
+        }
         runSchedule([on ? "install" : "uninstall"])
     }
 

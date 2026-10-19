@@ -35,6 +35,15 @@ gh repo edit Gleb4442/diskpulse --visibility public --accept-visibility-change-c
 - Settings → Code security → включить **Private vulnerability reporting**: тогда о проблемах безопасности будут писать закрыто, как сказано в SECURITY.md.
 - На главной странице репозитория → ⚙️ рядом с About → темы: `macos`, `menu-bar`, `disk-cleanup`, `swiftui`, `developer-tools`.
 
+## 5. Первый релиз и сайт
+
+1. Разовая настройка подписи и ключа обновлений — `docs/UPDATES.md` → «Releasing».
+2. `python3 scripts/release.py build`, затем `python3 scripts/release.py publish`.
+3. Homebrew: создать публичный репозиторий `Gleb4442/homebrew-tap` и положить туда `dist/<версия>/diskpulse.rb` как `Casks/diskpulse.rb`.
+4. Сайт: в `sverkaus-website/diskpulse/index.html` поставить `"released": true`, `"repoPublic": true` (и `"repoPublic": true` в `help.html`, `privacy.html`), затем выложить сайт.
+
+Подробно о том, что видит человек после скачивания, — `docs/DISTRIBUTION.md`.
+
 ## Если вы меняли визуал в других сессиях
 
 Работайте в `~/DiskPulse` как обычно. Каждый коммит проверяется автоматически: если в него попадёт личное, коммит не пройдёт и покажет, что именно мешает. Перед публикацией просто отправьте изменения: `git push`.

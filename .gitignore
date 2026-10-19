@@ -5,6 +5,7 @@
 /.build
 /Packages
 /build
+/dist
 xcuserdata/
 DerivedData/
 .swiftpm/

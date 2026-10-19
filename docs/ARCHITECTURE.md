@@ -14,6 +14,7 @@ DiskPulse has three layers. The split exists so that the look of the app can cha
 │ DiskScanner.swift   disk/app/tab scanning; reviewed-cache discovery               │
 │ Models.swift        data types                                                    │
 │ DiskCare.swift      bridge to the engine + EngineConfig (paths, protected list)   │
+│ Updates/            signed self-update from GitHub Releases (docs/UPDATES.md)     │
 └──────────────────────────────────────┬────────────────────────────────────────────┘
                                        │ runs /usr/bin/python3, reads status.json
 ┌──────────────────────────────── Engine (Python) ──────────────────────────────────┐
@@ -27,7 +28,7 @@ DiskPulse has three layers. The split exists so that the look of the app can cha
 You can restyle, rearrange and reword anything in the frontend files. Keep these four rules and nothing else can break:
 
 1. **No deleting from views.** Views never call `FileManager.removeItem`, `Process`, `kill` or the engine directly. They call `DiskMonitor` / `DiskCareBridge` actions, which carry the guards.
-2. **No network.** No `AsyncImage(url:)`, `URLSession` or web links that load content. The app is local-only by promise.
+2. **No network.** No `AsyncImage(url:)`, `URLSession` or web links that load content. The only exception is the updater's `UpdateTransport.swift` (GitHub Releases, opt-in, signed; see [UPDATES.md](UPDATES.md)).
 3. **No personal data.** No real paths, names, project names or screenshots of your own Mac in strings, previews or docs. The pre-commit privacy check blocks most of it.
 4. **Keep confirmation for destructive actions** (`ConfirmSheet`) wherever something is deleted or a process ends.
 

@@ -36,4 +36,16 @@ with tempfile.TemporaryDirectory(prefix="diskpulse-privacy-") as folder:
     (root / "unsafe.txt").write_text(private)
     merged_files = subprocess.run([sys.executable, str(checker), "--authors", "--author-ref", head], cwd=folder, capture_output=True)
     assert merged_files.returncode == 1, "author selection must not bypass file privacy"
+    (root / "unsafe.txt").unlink()
+
+    # Network code: allowed only in the updater transport, refused anywhere else.
+    sources = root / "Sources" / "DiskPulse" / "Updates"
+    sources.mkdir(parents=True)
+    (sources / "UpdateTransport.swift").write_text("let s = URLSession.shared\n")
+    allowed = subprocess.run([sys.executable, str(checker)], cwd=folder, capture_output=True)
+    assert allowed.returncode == 0, "the updater transport is the one allowed network file"
+    (sources / "UpdateCore.swift").write_text("let s = URLSession.shared\n")
+    refused = subprocess.run([sys.executable, str(checker)], cwd=folder, capture_output=True)
+    assert refused.returncode == 1 and b"UpdateCore.swift" in refused.stdout, "network elsewhere must fail"
+print("PASS network allow-list (updater transport only)")
 print("PASS default author protection, PR revision selection, and merged-tree file protection")

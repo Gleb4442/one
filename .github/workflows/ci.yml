@@ -31,6 +31,7 @@ jobs:
           python3 Engine/tests/test_audit_fixes.py
           python3 Engine/tests/test_discovery.py
           python3 Engine/tests/test_memory.py
+          python3 Engine/tests/test_smart.py
 
       - name: Engine dry run on a clean Mac
         run: |
@@ -42,5 +43,19 @@ jobs:
           swift build -c release
           swift test
 
-      - name: Package the app
-        run: ./build_app.sh
+      - name: Package the app (universal, unsigned)
+        env:
+          DISKPULSE_UNIVERSAL: "1"
+        run: |
+          ./build_app.sh
+          lipo -archs build/DiskPulse.app/Contents/MacOS/DiskPulse
+          plutil -extract CFBundleShortVersionString raw build/DiskPulse.app/Contents/Info.plist
+
+      - name: Release tooling
+        run: |
+          python3 scripts/release.py notes
+          swiftc -O -o /tmp/update-signer scripts/update_signer.swift
+          /tmp/update-signer generate > /dev/null
+          swift scripts/make_dmg_background.swift /tmp/dmg-art
+          bash -n Packaging/get.sh
+          python3 -c "import ast; ast.parse(open('Packaging/dmg_settings.py').read())"

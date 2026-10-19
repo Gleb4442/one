@@ -13,6 +13,7 @@ struct ManagementView: View {
                         Text(L("Обзор, настройки и история. Быстрые действия — в строке меню."))
                             .foregroundStyle(.secondary)
                     }
+                    UpdateBanner()
                     HStack(alignment: .top, spacing: 16) {
                         VStack(alignment: .leading, spacing: 14) {
                             Label(L("Обзор диска"), systemImage: "internaldrive")

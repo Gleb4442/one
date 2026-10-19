@@ -6,6 +6,7 @@ struct SettingsView: View {
     @ObservedObject var care: DiskCareBridge
     @AppStorage("showInDock") private var showInDock = false
     @AppStorage("interfaceLanguage") private var interfaceLanguage = "system"
+    @State private var openAtLogin = false
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -66,9 +67,15 @@ struct SettingsView: View {
                             set: { care.setNotify($0) }))
             }
 
+            group(L("Обновления")) {
+                UpdateSettingsRows()
+            }
+
             group(L("Панель")) {
                 Text(L("Очистка, закрытие вкладок и завершение процессов всегда требуют подтверждения."))
                     .font(.system(size: 10)).foregroundColor(.secondary)
+                row(L("Открывать при входе"), L("DiskPulse появится в строке меню после перезагрузки"),
+                    Binding(get: { openAtLogin }, set: { LoginItem.set($0); openAtLogin = LoginItem.isEnabled }))
                 row(L("Иконка в Dock"), L("Иначе только в строке меню"),
                     Binding(get: { showInDock },
                             set: {
@@ -86,11 +93,19 @@ struct SettingsView: View {
                 }
             }
             .buttonStyle(PulseButtonStyle(prominent: false))
+
+            Button(L("Показать знакомство")) {
+                NotificationCenter.default.post(name: Notification.Name("DiskPulse.showWelcome"), object: nil)
+            }
+            .buttonStyle(PulseButtonStyle(prominent: false, height: 26, expand: false))
         }
         .padding(22)
         .frame(width: 380)
         .background(Color.dpWindow)
-        .onAppear { care.refresh() }
+        .onAppear {
+            care.refresh()
+            openAtLogin = LoginItem.isEnabled
+        }
     }
 
     private func group<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {

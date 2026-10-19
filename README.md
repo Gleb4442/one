@@ -6,31 +6,30 @@
 
 DiskPulse is built for developer Macs where Xcode, simulators, npm and AI coding agents (like Claude Code) quietly fill the disk until builds start failing. It watches free space, explains where it went, and cleans only what is provably safe to rebuild.
 
-- 🔒 **100 % local.** No network, no accounts, no analytics. Read [PRIVACY.md](docs/PRIVACY.md).
+- 🔒 **Local.** No accounts, no analytics; your data never leaves the Mac. The only network request is an opt-in daily update check against GitHub. Read [PRIVACY.md](docs/PRIVACY.md).
+- ⬆️ **Signed updates.** «Update and relaunch» in one click, with release notes; every update is verified by signature before it is installed. Read [UPDATES.md](docs/UPDATES.md).
 - 🧹 **Safe automatic cleanup** every 5 minutes (off until you turn it on). Only an allow-list of caches; never your files. Read [SAFETY.md](docs/SAFETY.md).
 - 🧠 **Swap and memory:** app memory and swap usage, plus real browser tab titles. Per-tab RAM is shown as unknown until it can be measured reliably.
 - ⌨️ Open with **Control + Option + D**, the menu-bar item, or Spotlight.
 
-> The interface is currently in Russian. English localization is very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+> Interface languages: English, Russian, Spanish, French, German, Chinese, Hindi, Arabic. Fixes to translations are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Install (3 minutes)
+## Install (2 minutes)
 
-You need **macOS 15 or newer** and Apple's free **Command Line Tools** (they bring Swift and Python).
+You need **macOS 15 or newer**. Every way installs the same app, signed with a Developer ID and notarized by Apple.
 
-```bash
-xcode-select --install          # skip if you already have Xcode or the tools
-git clone https://github.com/Gleb4442/diskpulse.git
-cd diskpulse
-./install.sh
-```
+| | |
+|---|---|
+| **Download** | [DiskPulse.dmg](https://github.com/Gleb4442/diskpulse/releases/latest/download/DiskPulse.dmg) → open it → drag DiskPulse onto Applications. Product page: [sverkaus.com/diskpulse](https://sverkaus.com/diskpulse/) |
+| **Homebrew** | `brew install --cask gleb4442/tap/diskpulse` |
+| **Terminal** | `curl -fsSL https://github.com/Gleb4442/diskpulse/releases/latest/download/get.sh \| bash` (checks checksum, signature and notarization; no sudo) |
+| **From source** | `xcode-select --install`, then `git clone https://github.com/Gleb4442/diskpulse.git && cd diskpulse && ./install.sh` |
 
-`install.sh` builds the app from source on your Mac and puts it into `/Applications`. Building it yourself means there is no unsigned download to trust and no Gatekeeper warning.
+On first launch DiskPulse offers to move itself into Applications if you opened it from the disk image or Downloads, then a short welcome sets up automatic cleanup, notifications, update checks and «Open at login». Cleanup uses Apple's free **Command Line Tools** (Python); if they are missing, the welcome installs them with one click. Step by step: [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md).
 
-**Turn on automatic cleanup:** open the panel → the «Автоуборка» card → switch it on. It runs in the background every 5 minutes, even when the panel is closed, and cleans only when space is running low (plus a light routine pass every 6 hours).
+**Automatic cleanup** runs in the background every 5 minutes, even when the panel is closed, and cleans only when space is running low (plus a light routine pass every 6 hours).
 
-**Start at login (optional):** System Settings → General → Login Items → `+` → DiskPulse.
-
-**Update:** `git pull && ./install.sh`
+**Update:** release builds update themselves (Settings → Updates, or the app menu → «Check for Updates…»). A copy built with `install.sh` shows new versions too; update it with `git pull && ./install.sh`. What changed: [CHANGELOG.md](CHANGELOG.md).
 **Uninstall:** `./uninstall.sh` (asks before deleting settings and logs).
 
 ## What gets cleaned
@@ -82,7 +81,7 @@ Cleaning cannot outrun three parallel Xcode builds. `guard` is a `PreToolUse` ho
 
 - The app (Swift/SwiftUI) shows things and asks; the engine (`Engine/diskcare.py`, Python standard library only) decides and deletes. See [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - The engine also works from the terminal: `python3 Engine/diskcare.py audit` (what takes space), `plan` (what would be cleaned — dry run), `clean`, `status`.
-- Tests: `swift test` and `python3 Engine/tests/test_safety.py && python3 Engine/tests/test_watch.py && python3 Engine/tests/test_regressions.py`.
+- Tests: `swift test` and `for t in safety watch regressions audit_fixes smart; do python3 Engine/tests/test_$t.py; done`.
 
 ## License
 

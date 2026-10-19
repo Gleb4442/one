@@ -49,7 +49,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: FloatingPanel?
     private var managementWindow: NSWindow?
     private var decisions: DecisionPresenter?
+    private var updateWindow: NSWindow?
+    private var welcomeWindow: NSWindow?
+    private var moveController: MoveToApplicationsController?
     let monitor = DiskMonitor()
+    let updates = UpdateController.shared
     private var updateTask: Task<Void, Never>?
     private var activity: NSObjectProtocol?
     private var hotKeyRef: EventHotKeyRef?
@@ -71,6 +75,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             renderSnapshot(to: out)
             return
         }
+        // End-to-end updater check: no menu bar, no hotkey, no notification prompt (docs/UPDATES.md).
+        if let mode = ProcessInfo.processInfo.environment["DISKPULSE_UPDATE_SELFTEST"] {
+            runUpdateSelfTest(mode: mode)
+            return
+        }
         let showInDock = UserDefaults.standard.bool(forKey: "showInDock")
         NSApp.setActivationPolicy(showInDock ? .regular : .accessory)
         
@@ -89,7 +98,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(openQuickPanel),
             name: Notification.Name("DiskPulse.openQuickPanel"), object: nil)
         setupNotifications()
-        showManagement()
+        setupUpdates()
+        startFirstRunFlow()
         
         NotificationCenter.default.addObserver(
             self,
@@ -99,6 +109,129 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
     
+    /// After a download: offer «Move to Applications», then the welcome, then the usual window.
+    private func startFirstRunFlow() {
+        let bundle = Bundle.main.bundleURL
+        let original = AppLocation.originalURL(of: bundle)
+        if FirstRun.shouldOfferMove(bundle: bundle, original: original) {
+            let controller = MoveToApplicationsController(bundle: bundle, original: original)
+            controller.onDecline = { [weak self] in
+                self?.welcomeWindow?.close()
+                self?.welcomeWindow = nil
+                self?.continueAfterMove()
+            }
+            moveController = controller
+            presentFirstRunWindow(title: "DiskPulse", MoveToApplicationsView(controller: controller))
+        } else {
+            continueAfterMove()
+        }
+    }
+
+    @objc private func replayWelcome() {
+        UserDefaults.standard.removeObject(forKey: FirstRun.welcomeKey)
+        welcomeWindow?.close()
+        continueAfterMove()
+    }
+
+    private func continueAfterMove() {
+        guard FirstRun.shouldShowWelcome() else { showManagement(); return }
+        presentFirstRunWindow(title: L("Добро пожаловать в DiskPulse"), WelcomeView(care: monitor.care, onFinish: { [weak self] in
+            guard let self else { return }
+            self.welcomeWindow?.close()
+            self.welcomeWindow = nil
+            if let button = self.statusItem?.button { self.showNearButton(button) } else { self.showCentered() }
+        }))
+    }
+
+    private func presentFirstRunWindow<V: View>(title: String, _ view: V) {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 500),
+                              styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.title = title
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isReleasedWhenClosed = false
+        window.contentViewController = NSHostingController(rootView: LocalizedRoot { view })
+        window.center()
+        welcomeWindow = window
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func setupUpdates() {
+        LegacyDefaultsMigration.run()
+        NotificationCenter.default.addObserver(self, selector: #selector(openUpdateWindow),
+            name: .diskPulseOpenUpdate, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(replayWelcome),
+            name: Notification.Name("DiskPulse.showWelcome"), object: nil)
+        updates.isBusyElsewhere = { [weak self] in self?.monitor.care.isCleaning ?? false }
+        updates.notify = { title, body in
+            PulseNotificationManager.shared.post(title: title, body: body, identifier: "diskpulse-update")
+        }
+        updates.recordLaunch()
+        updates.start()
+    }
+
+    /// End-to-end check of the real pipeline against a local feed (docs/UPDATES.md → «Проверка»).
+    /// Only runs when both DISKPULSE_UPDATE_SELFTEST=1 and a feed override are set.
+    private func runUpdateSelfTest(mode: String) {
+        let env = ProcessInfo.processInfo.environment
+        let report = env["DISKPULSE_UPDATE_SELFTEST_REPORT"] ?? ""
+        let log = { (text: String) in
+            FileHandle.standardError.write(Data(("update-selftest: " + text + "\n").utf8))
+            if !report.isEmpty, let handle = FileHandle(forWritingAtPath: report) ?? {
+                FileManager.default.createFile(atPath: report, contents: nil); return FileHandle(forWritingAtPath: report) }() {
+                handle.seekToEndOfFile(); handle.write(Data((text + "\n").utf8)); try? handle.close()
+            }
+        }
+        if mode == "relaunched" {
+            updates.recordLaunch()
+            log("relaunched \(updates.currentVersionText) from \(Bundle.main.bundlePath) history=\(updates.history.map { "\($0.from)->\($0.to)" })")
+            exit(0)
+        }
+        guard mode == "1", env["DISKPULSE_UPDATE_FEED"] != nil else { log("needs DISKPULSE_UPDATE_FEED"); exit(2) }
+        updates.recordLaunch()
+        updates.relaunch = { bundle, staging in
+            try UpdateInstaller().relaunch(bundle, staging: staging, after: getpid(), environment: [
+                "DISKPULSE_UPDATE_SELFTEST": "relaunched", "DISKPULSE_UPDATE_SELFTEST_REPORT": report])
+        }
+        log("running \(updates.currentVersionText)")
+        Task { @MainActor in
+            updates.checkNow(userInitiated: true)
+            await updates.waitForWork()
+            log("check -> \(updates.phase) offered=\(updates.manifest?.version ?? "-")")
+            guard updates.manifest != nil else { exit(updates.phase == .upToDate ? 0 : 3) }
+            if let blocker = updates.installBlocker { log("blocked: \(blocker)"); exit(4) }
+            updates.terminate = { log("installed, relaunching"); exit(0) }
+            updates.install()
+            await updates.waitForWork()
+            log("install -> \(updates.phase)")
+            exit(5)
+        }
+    }
+
+    @objc func openUpdateWindow() {
+        closePanel()
+        if updateWindow == nil {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 520),
+                                  styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            window.title = L("Обновление DiskPulse")
+            window.isReleasedWhenClosed = false
+            window.minSize = NSSize(width: 480, height: 440)
+            window.contentViewController = NSHostingController(rootView: LocalizedRoot { [weak self] in
+                UpdateWindowView(onClose: { self?.updateWindow?.close() })
+            })
+            window.center()
+            updateWindow = window
+        }
+        updateWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func checkForUpdatesFromMenu() {
+        if updates.manifest == nil { updates.checkNow(userInitiated: true) }
+        openUpdateWindow()
+    }
+
     private func setupNotifications() {
         PulseNotificationManager.shared.setup()
         PulseNotificationManager.shared.onNotificationClicked = { [weak self] in
@@ -122,7 +255,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     try? png.write(to: URL(fileURLWithPath: target))
                 }
             }
+            let demo = await UpdateSnapshotDemo.controller()
             for dark in [false, true] {
+                let snapshotScheme: ColorScheme = dark ? .dark : .light
+                let snapshotSuffix = dark ? "-dark.png" : ".png"
+                save(UpdateBanner(updates: demo).frame(width: 408).padding(16)
+                        .background(Color.dpWindow).environment(\.colorScheme, snapshotScheme),
+                     path.replacingOccurrences(of: ".png", with: "-update-banner" + snapshotSuffix))
+                save(UpdateWindowView(updates: demo).frame(width: 520, height: 520)
+                        .environment(\.colorScheme, snapshotScheme),
+                     path.replacingOccurrences(of: ".png", with: "-update-window" + snapshotSuffix))
+                let mover = MoveToApplicationsController(bundle: URL(fileURLWithPath: "/Volumes/DiskPulse/DiskPulse.app"),
+                                                         original: URL(fileURLWithPath: "/Volumes/DiskPulse/DiskPulse.app"))
+                save(MoveToApplicationsView(controller: mover).environment(\.colorScheme, snapshotScheme),
+                     path.replacingOccurrences(of: ".png", with: "-install-move" + snapshotSuffix))
+                for welcomeStep in 0..<3 {
+                    save(WelcomeView(care: care, updates: demo, initialStep: welcomeStep).environment(\.colorScheme, snapshotScheme),
+                         path.replacingOccurrences(of: ".png", with: "-welcome-\(welcomeStep)" + snapshotSuffix))
+                }
+                save(ReleaseNotesText(text: demo.manifest?.notes(for: .current) ?? "").frame(width: 460).padding(14)
+                        .pulseSurface().padding(16).background(Color.dpWindow).environment(\.colorScheme, snapshotScheme),
+                     path.replacingOccurrences(of: ".png", with: "-update-notes" + snapshotSuffix))
+                save(UpdateSettingsRows(updates: demo).frame(width: 336).padding(22)
+                        .background(Color.dpWindow).environment(\.colorScheme, snapshotScheme),
+                     path.replacingOccurrences(of: ".png", with: "-update-settings" + snapshotSuffix))
                 let scheme: ColorScheme = dark ? .dark : .light
                 let suffix = dark ? "-dark.png" : ".png"
                 save(DiskCareCard(care: care, onAction: { _ in })
@@ -425,6 +581,7 @@ struct DiskPulseApp: App {
             CommandGroup(after: .appInfo) {
                 Button(L("Открыть DiskPulse")) { appDelegate.showManagement() }
                     .keyboardShortcut("0", modifiers: .command)
+                Button(L("Проверить обновления…")) { appDelegate.checkForUpdatesFromMenu() }
             }
         }
     }

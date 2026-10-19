@@ -42,6 +42,9 @@ EMAIL_OK = re.compile(r"@(?:users\.noreply\.github\.com|example\.(?:com|org)|ant
 NETWORK = re.compile(r"URLSession|AsyncImage\s*\(\s*url|NWConnection|URLRequest|WKWebView|"
                      r"\burllib\b|http\.client|\bsocket\.|\brequests\.")
 CODE = re.compile(r"^(Sources|Engine)/.*\.(swift|py|sh)$")
+# The one exception: the updater fetches its signed manifest and archive from GitHub Releases.
+# Nothing else may talk to the network; see docs/UPDATES.md and docs/PRIVACY.md.
+NETWORK_ALLOWED = {"Sources/DiskPulse/Updates/UpdateTransport.swift"}
 
 FORBIDDEN_NAMES = re.compile(
     r"(^|/)(\.env(\..*)?|.*\.(pem|p12|key|mobileprovision|sqlite|db|jsonl|log))$", re.I)
@@ -109,7 +112,7 @@ def main():
                         if label == "email" and EMAIL_OK.search(m.group(0)):
                             continue
                         problems.append(f"{path}:{no}: {label}: {m.group(0)}")
-            if CODE.search(path) and NETWORK.search(line):
+            if CODE.search(path) and path not in NETWORK_ALLOWED and NETWORK.search(line):
                 problems.append(f"{path}:{no}: network API — DiskPulse must stay local-only")
             for word, rx in words:
                 if rx.search(line):

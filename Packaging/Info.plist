@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>DiskPulse</string>
+    <key>CFBundleDisplayName</key>
+    <string>DiskPulse</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.sverkaus.diskpulse</string>
+    <key>CFBundleVersion</key>
+    <string>__BUILD__</string>
+    <key>CFBundleShortVersionString</key>
+    <string>__VERSION__</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleExecutable</key>
+    <string>DiskPulse</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>MIT License · DiskPulse contributors</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>DiskPulse reads browser tab titles and URLs to list open tabs. Per-tab memory is not measured. Nothing leaves your Mac.</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>DPUpdateFeedURL</key>
+    <string>__FEED__</string>
+    <key>DPUpdatePublicKey</key>
+    <string>__PUBLIC_KEY__</string>
+</dict>
+</plist>

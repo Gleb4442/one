@@ -162,6 +162,10 @@ public struct ContentView: View {
                 topWindowBar
                     .padding(.horizontal, 16)
                     .padding(.top, 14)
+
+                // Обновление DiskPulse (появляется только когда есть что сказать)
+                UpdateBanner()
+                    .padding(.horizontal, 16)
                 
                 // 2. Цельная карточка памяти (Hero Card)
                 storageHeroCard
