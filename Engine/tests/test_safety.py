@@ -108,7 +108,7 @@ check("config: агентский симулятор по префиксу", pc.
 check("config: стирание общих симуляторов включено", pc.ERASE_IDLE_SIMS)
 
 # 9. без config.json — самые осторожные значения
-check("по умолчанию: склада SPM нет", dc.SPM_CANONICAL is None and list(dc.sweep_spm(None)) == [])
+check("по умолчанию: склада SPM нет", dc.SPM_CANONICAL is None and "spm_dedupe" not in [n for n, *_ in dc.SWEEPS])
 check("по умолчанию: общие симуляторы не стираются", not dc.ERASE_IDLE_SIMS)
 check("по умолчанию: «iPhone 16» — не агентский", not dc.AGENT_SIM.search("iPhone 16"))
 check("по умолчанию: агентский — только с id задачи", dc.AGENT_SIM.search("ui-job-1234abcd"))

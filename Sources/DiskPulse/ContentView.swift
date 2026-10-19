@@ -30,57 +30,57 @@ enum DestructiveAction: Identifiable {
     var title: String {
         switch self {
         case .closeTab:
-            return "Закрыть вкладку?"
+            return L("Закрыть вкладку?")
         case .cleanApp(let app):
-            return "Очистить кэш «\(app.name)»?"
+            return L("Очистить кэш «\(app.name)»?")
         case .cleanDev(let dev):
-            return "Очистить кэш «\(dev.name)»?"
+            return L("Очистить кэш «\(dev.name)»?")
         case .cleanAll:
-            return "Почистить безопасно?"
+            return L("Почистить безопасно?")
         case .cleanDeep:
-            return "Почистить глубже?"
+            return L("Почистить глубже?")
         case .killOrphan(let o):
-            return "Завершить процесс \(o.pid)?"
+            return L("Завершить процесс \(o.pid)?")
         }
     }
     
     var message: String {
         switch self {
         case .closeTab(let tab):
-            return "Вкладка «\(tab.title)» будет закрыта в \(tab.browserName).\n\nОбъём освобождаемой памяти заранее неизвестен. Несохраненные данные на странице могут быть потеряны."
+            return L("Вкладка «\(tab.title)» будет закрыта в \(tab.browserName).\n\nОбъём освобождаемой памяти заранее неизвестен. Несохраненные данные на странице могут быть потеряны.")
         case .cleanApp:
-            return "Удаляются только поддерживаемые кэши после проверки. Если приложение работает, очистка будет пропущена. Данные Telegram очищайте в его настройках."
+            return L("Удаляются только поддерживаемые кэши после проверки. Если приложение работает, очистка будет пропущена. Данные Telegram очищайте в его настройках.")
         case .cleanDev(let dev):
             if dev.cleanedByEngine {
-                return "Уйдут только сборки удалённых воркtree, старый PIFCache и ModuleCache. Сборки, которые идут или нужны живым сессиям, останутся."
+                return L("Уйдут только сборки удалённых воркtree, старый PIFCache и ModuleCache. Сборки, которые идут или нужны живым сессиям, останутся.")
             }
-            return "Кандидаты будут проверены движком. Неподдерживаемые, занятые и защищённые объекты останутся."
+            return L("Кандидаты будут проверены движком. Неподдерживаемые, занятые и защищённые объекты останутся.")
         case .cleanAll:
-            return "Только мусор по белому списку: tmp завершённых задач Claude, сборки удалённых воркtree, старые кэши Xcode, npm, Docker.\n\nЖивые сборки, сессии и память агентов, склады SPM и личные файлы не трогаются."
+            return L("Только мусор по белому списку: tmp завершённых задач Claude, сборки удалённых воркtree, старые кэши Xcode, npm, Docker.\n\nЖивые сборки, сессии и память агентов, склады SPM и личные файлы не трогаются.")
         case .cleanDeep:
-            return "Плюс сборки воркtree без активности сутки, симуляторы завершённых задач, .build и node_modules неактивных воркtree. Следующая сборка там будет полной — дольше обычного."
+            return L("Плюс сборки воркtree без активности сутки, симуляторы завершённых задач, .build и node_modules неактивных воркtree. Следующая сборка там будет полной — дольше обычного.")
         case .killOrphan(let o):
-            return "Сирота (родитель умер) работает \(DiskCareCard.age(o.age_s)):\n\(o.cmd)\n\nЗавершайте, только если это не чужая живая задача."
+            return L("Сирота (родитель умер) работает \(DiskCareCard.age(o.age_s)):\n\(o.cmd)\n\nЗавершайте, только если это не чужая живая задача.")
         }
     }
     
     var confirmButtonText: String {
         switch self {
-        case .closeTab: return "Закрыть вкладку"
-        case .cleanApp: return "Очистить файлы"
-        case .cleanDev: return "Очистить кэш"
-        case .cleanAll: return "Почистить"
-        case .cleanDeep: return "Почистить глубже"
-        case .killOrphan: return "Завершить"
+        case .closeTab: return L("Закрыть вкладку")
+        case .cleanApp: return L("Очистить файлы")
+        case .cleanDev: return L("Очистить кэш")
+        case .cleanAll: return L("Почистить")
+        case .cleanDeep: return L("Почистить глубже")
+        case .killOrphan: return L("Завершить")
         }
     }
     
     /// Строка под заголовком окна.
     var subtitle: String? {
         switch self {
-        case .cleanAll: return "Только мусор по белому списку — пересоздаётся сам"
-        case .cleanDeep: return "Безопасная уборка плюс то, что давно не трогали"
-        case .cleanDev(let dev) where dev.cleanedByEngine: return "Через движок автоуборки, мимо живых сборок"
+        case .cleanAll: return L("Только мусор по белому списку — пересоздаётся сам")
+        case .cleanDeep: return L("Безопасная уборка плюс то, что давно не трогали")
+        case .cleanDev(let dev) where dev.cleanedByEngine: return L("Через движок автоуборки, мимо живых сборок")
         default: return nil
         }
     }
@@ -89,17 +89,17 @@ enum DestructiveAction: Identifiable {
     var removes: [String] {
         switch self {
         case .cleanAll:
-            return ["tmp закрытых задач Claude (процесса нет 2+ часа)",
-                    "Сборки удалённых воркtree",
-                    "Старые кэши Xcode, npm, VS Code, Docker",
-                    "Зависшие копии приложений из Загрузок"]
+            return [L("tmp закрытых задач Claude (процесса нет 2+ часа)"),
+                    L("Сборки удалённых воркtree"),
+                    L("Старые кэши Xcode, npm, VS Code, Docker"),
+                    L("Зависшие копии приложений из Загрузок")]
         case .cleanDeep:
-            return ["Всё из безопасной уборки",
-                    "Сборки и .build/node_modules воркtree без активности сутки",
-                    "Выключенные симуляторы завершённых задач"]
+            return [L("Всё из безопасной уборки"),
+                    L("Сборки и .build/node_modules воркtree без активности сутки"),
+                    L("Выключенные симуляторы завершённых задач")]
         case .cleanDev(let dev) where dev.cleanedByEngine:
-            return ["Сборки удалённых воркtree",
-                    "PIFCache старше суток, ModuleCache старше 2 дней"]
+            return [L("Сборки удалённых воркtree"),
+                    L("PIFCache старше суток, ModuleCache старше 2 дней")]
         default:
             return []
         }
@@ -108,9 +108,9 @@ enum DestructiveAction: Identifiable {
     var keeps: [String] {
         switch self {
         case .cleanAll, .cleanDeep, .cleanDev:
-            return ["Открытые сессии, даже ждущие ответа: история, память, tmp",
-                    "Идущие сборки и запущенные симуляторы",
-                    "Склады SPM, код и твои файлы"]
+            return [L("Открытые сессии, даже ждущие ответа: история, память, tmp"),
+                    L("Идущие сборки и запущенные симуляторы"),
+                    L("Склады SPM, код и твои файлы")]
         default:
             return []
         }
@@ -118,7 +118,7 @@ enum DestructiveAction: Identifiable {
 
     var note: String? {
         switch self {
-        case .cleanDeep: return "В неактивных воркtree следующая сборка будет полной, а в стёртых общих симуляторах приложение придётся поставить заново."
+        case .cleanDeep: return L("В неактивных воркtree следующая сборка будет полной, а в стёртых общих симуляторах приложение придётся поставить заново.")
         default: return nil
         }
     }
@@ -176,8 +176,8 @@ public struct ContentView: View {
                     .padding(.horizontal, 16)
                 
                 // 5. Основной список
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(spacing: 7) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 6) {
                         if selectedTab == 0 {
                             heavyWebTabsList
                         } else if selectedTab == 1 {
@@ -186,10 +186,16 @@ public struct ContentView: View {
                             developerCachesList
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 2)
+                    .padding(6)
                 }
-                .frame(height: 240)
+                .frame(height: 220)
+                .background(Color.dpRaised.opacity(0.45))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.dpBorder, lineWidth: 0.5)
+                )
+                .padding(.horizontal, 16)
                 
                 // Статус тост (если есть)
                 if let msg = monitor.statusMessage ?? care.lastMessage {
@@ -202,8 +208,8 @@ public struct ContentView: View {
                         Spacer()
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .pulseSurface(radius: 10)
+                    .padding(.vertical, 7)
+                    .pulseSurface(radius: 9)
                     .padding(.horizontal, 16)
                 }
                 
@@ -212,20 +218,32 @@ public struct ContentView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 12)
             }
-            .frame(width: 450)
-            .background(Color.dpWindow)
+            .frame(width: 440)
+            .background(
+                ZStack {
+                    VisualEffectView(material: .popover, blendingMode: .behindWindow)
+                    Color.dpWindow.opacity(scheme == .dark ? 0.85 : 0.7)
+                }
+            )
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.dpBorder, lineWidth: 0.5)
+            )
             
             // MARK: - Всплывающее окно подтверждения (In-Window Confirmation Modal)
             if let action = pendingAction {
-                Color.black.opacity(0.32)
-                    .edgesIgnoringSafeArea(.all)
-                    .transition(.opacity)
-                    .onTapGesture {
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            pendingAction = nil
-                        }
+                ZStack {
+                    VisualEffectView(material: .popover, blendingMode: .withinWindow)
+                        .overlay(Color.black.opacity(scheme == .dark ? 0.38 : 0.16))
+                }
+                .edgesIgnoringSafeArea(.all)
+                .transition(.opacity)
+                .onTapGesture {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        pendingAction = nil
                     }
+                }
                 
                 ConfirmSheet(
                     action: action,
@@ -235,24 +253,24 @@ public struct ContentView: View {
                     planError: care.planError,
                     onShowPlan: { care.openPlan() },
                     onCancel: {
-                        withAnimation(.easeInOut(duration: 0.15)) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                             pendingAction = nil
                         }
                     },
                     onConfirm: {
                         let toRun = action
-                        withAnimation(.easeInOut(duration: 0.15)) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                             pendingAction = nil
                         }
                         executeAction(toRun)
                     }
                 )
-                .transition(.scale(scale: 0.96).combined(with: .opacity))
+                .transition(.scale(scale: 0.95).combined(with: .opacity))
             }
         }
         .onExitCommand {
             if pendingAction != nil {
-                withAnimation(.easeInOut(duration: 0.15)) {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                     pendingAction = nil
                 }
             } else {
@@ -296,13 +314,15 @@ public struct ContentView: View {
         default: break
         }
         // Cleanup and process termination always require explicit confirmation.
-        withAnimation(.easeInOut(duration: 0.15)) { pendingAction = action }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { pendingAction = action }
     }
 
     // MARK: - 1. Верхний бар окна
     private var topWindowBar: some View {
-        HStack(alignment: .center, spacing: 9) {
-            PulseBadge(systemName: "internaldrive.fill", size: 24)
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "internaldrive.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.primary)
             Text("DiskPulse")
                 .font(.system(size: 13, weight: .semibold))
             
@@ -313,38 +333,37 @@ public struct ContentView: View {
             Button(action: onClose) {
                 Image(systemName: "xmark")
             }
-            .buttonStyle(PulseIconButtonStyle(size: 24))
-            .help("Закрыть окно (Esc или клик снаружи)")
+            .buttonStyle(PulseIconButtonStyle(size: 22))
+            .help(L("Закрыть окно (Esc или клик снаружи)"))
         }
     }
     
     private var healthText: String {
         let free = monitor.health.freeGB
-        return free >= 30 ? "Места достаточно" : free >= 15 ? "Места мало" : "Критически мало места"
+        return free >= 30 ? L("Места достаточно") : free >= 15 ? L("Места мало") : L("Критически мало места")
     }
     
     // MARK: - 2. Цельная карточка памяти
     private var storageHeroCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .lastTextBaseline) {
-                VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 1) {
                     Text(monitor.diskInfo.freeFormatted)
-                        .font(.system(size: 30, weight: .semibold, design: .rounded))
+                        .font(.system(size: 26, weight: .semibold, design: .rounded))
                         .foregroundColor(.primary)
-                    Text("СВОБОДНО ПРЯМО СЕЙЧАС")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .tracking(0.6)
+                    Text(L("Свободно"))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundColor(.secondary)
                 }
                 
                 Spacer()
                 
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text("\(monitor.diskInfo.usedFormatted) / \(monitor.diskInfo.totalFormatted)")
-                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                    Text(L("\(monitor.diskInfo.usedFormatted) из \(monitor.diskInfo.totalFormatted)"))
+                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
                         .foregroundColor(.primary.opacity(0.85))
-                    Text("занято \(Int(monitor.diskInfo.usedPercentage * 100))%")
-                        .font(.system(size: 9.5))
+                    Text(L("\(Int(monitor.diskInfo.usedPercentage * 100))% занято"))
+                        .font(.system(size: 10))
                         .foregroundColor(.secondary)
                 }
             }
@@ -359,62 +378,80 @@ public struct ContentView: View {
                         .frame(width: max(8, geo.size.width * used))
                 }
             }
-            .frame(height: 6)
+            .frame(height: 5)
             
-            HStack(alignment: .center) {
-                Text("Норма для macOS: от 25–30 GB свободно")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
-                
-                Spacer()
-                
-                if monitor.diskInfo.purgeableBytes > 0 {
-                    HStack(spacing: 3) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 9))
-                        Text("+\(monitor.diskInfo.purgeableFormatted) оценка macOS")
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    }
-                    .foregroundColor(.primary.opacity(0.8))
+            if monitor.diskInfo.purgeableBytes > 0 {
+                HStack(spacing: 3) {
+                    PulseSparkles(size: 9)
+                    Text(L("+\(monitor.diskInfo.purgeableFormatted) может освободить macOS"))
+                        .font(.system(size: 10))
                 }
+                .foregroundColor(.secondary)
             }
         }
-        .padding(14)
+        .padding(12)
         .pulseSurface()
     }
     
     // MARK: - 3. Переключатель разделов
     private var sectionTabs: some View {
-        HStack(spacing: 3) {
-            sectionTab(0, "flame", "Вкладки", monitor.webTabs.count)
-            sectionTab(1, "square.grid.2x2", "Приложения", monitor.apps.count)
-            sectionTab(2, "hammer", "Сборки кода", monitor.devCaches.count)
+        HStack(spacing: 4) {
+            sectionTab(0, "safari", L("Вкладки"), monitor.webTabs.count)
+            sectionTab(1, "square.grid.2x2", L("Приложения"), monitor.apps.count)
+            sectionTab(2, "hammer", L("Сборки"), monitor.devCaches.count)
         }
         .padding(3)
-        .pulseSurface(radius: 11)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Color.dpRaised.opacity(0.75))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Color.dpBorder, lineWidth: 0.5)
+        )
     }
     
     private func sectionTab(_ tag: Int, _ icon: String, _ title: String, _ count: Int) -> some View {
         let on = selectedTab == tag
         return Button {
-            withAnimation(.easeOut(duration: 0.15)) { selectedTab = tag }
+            withAnimation(.easeOut(duration: 0.12)) { selectedTab = tag }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 11, weight: on ? .semibold : .regular))
                 Text(title)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11.5, weight: on ? .semibold : .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 Text("\(count)")
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .foregroundColor(.secondary)
+                    .font(.system(size: 9.5, weight: on ? .bold : .medium, design: .rounded))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        Capsule()
+                            .fill(on ? Color.dpRaised.opacity(0.9) : Color.clear)
+                    )
+                    .foregroundColor(on ? .primary : .secondary.opacity(0.8))
             }
             .foregroundColor(on ? .primary : .secondary)
             .frame(maxWidth: .infinity)
             .frame(height: 26)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.dpRaised)
-                    .opacity(on ? 1 : 0)
+                Group {
+                    if on {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.dpSurface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(Color.dpBorder, lineWidth: 0.5)
+                            )
+                            .shadow(
+                                color: Color.black.opacity(scheme == .dark ? 0.25 : 0.08),
+                                radius: 2.5,
+                                y: 1
+                            )
+                    }
+                }
             )
             .contentShape(Rectangle())
         }
@@ -424,36 +461,32 @@ public struct ContentView: View {
     // MARK: - 4. Список Вкладок
     private var heavyWebTabsList: some View {
         VStack(spacing: 6) {
-            if monitor.webTabs.isEmpty {
+            if monitor.isScanning && monitor.webTabs.isEmpty {
                 VStack(spacing: 8) {
-                    ProgressView()
-                    Text("Сканирование открытых вкладок...")
-                        .font(.system(size: 12))
+                    ProgressView().controlSize(.small)
+                    Text(L("Сканирование открытых вкладок..."))
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 40)
+            } else if monitor.webTabs.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "safari")
+                        .font(.system(size: 22))
+                        .foregroundColor(.secondary.opacity(0.5))
+                    Text(L("Тяжёлых вкладок не найдено"))
+                        .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                 }
                 .padding(.vertical, 40)
             } else {
                 ForEach(monitor.webTabs) { tab in
                     HStack(spacing: 10) {
-                        ZStack(alignment: .bottomTrailing) {
-                            FaviconView(domain: tab.domain)
-                                .frame(width: 28, height: 28)
-                                .background(Color.white)
-                                .cornerRadius(6)
-                                .shadow(color: .black.opacity(0.12), radius: 2)
-                            
-                            browserBadgeView(bundleId: tab.browserBundleId)
-                                .frame(width: 12, height: 12)
-                                .background(Color.white)
-                                .clipShape(Circle())
-                                .offset(x: 3, y: 3)
-                                .shadow(color: .black.opacity(0.2), radius: 1)
-                        }
-                        .frame(width: 32, height: 32)
+                        tabIconView(tab: tab)
                         
                         VStack(alignment: .leading, spacing: 2) {
                             Text(tab.title)
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 11.5, weight: .semibold))
                                 .lineLimit(1)
                             
                             HStack(spacing: 5) {
@@ -467,7 +500,7 @@ public struct ContentView: View {
                                 
                                 Text("•")
                                     .font(.system(size: 10))
-                                    .foregroundColor(.secondary)
+                                    .foregroundColor(.secondary.opacity(0.5))
                                 
                                 Text(tab.browserName)
                                     .font(.system(size: 10))
@@ -475,7 +508,7 @@ public struct ContentView: View {
                             }
                         }
                         
-                        Spacer()
+                        Spacer(minLength: 8)
                         
                         Text(tab.memoryFormatted)
                             .font(.system(size: 10.5, weight: .semibold, design: .rounded))
@@ -483,7 +516,7 @@ public struct ContentView: View {
                             .padding(.vertical, 3)
                             .background(Color.dpRaised)
                             .foregroundColor(.secondary)
-                            .help("Память конкретной вкладки не измерена; память браузера показана в Приложениях")
+                            .help(L("Память конкретной вкладки не измерена; память браузера показана в Приложениях"))
                             .clipShape(Capsule())
                         
                         Button {
@@ -491,12 +524,17 @@ public struct ContentView: View {
                         } label: {
                             Image(systemName: "xmark")
                         }
-                        .buttonStyle(PulseIconButtonStyle(size: 22))
-                        .help("Закрыть вкладку")
+                        .buttonStyle(PulseIconButtonStyle(size: 24))
+                        .help(L("Закрыть вкладку"))
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .pulseSurface(radius: 10)
+                    .padding(.vertical, 7)
+                    .background(Color.dpSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.dpBorder, lineWidth: 0.5)
+                    )
                 }
             }
         }
@@ -505,11 +543,21 @@ public struct ContentView: View {
     // MARK: - 5. Список Приложений
     private var activeAppsList: some View {
         VStack(spacing: 6) {
-            if monitor.apps.isEmpty {
+            if monitor.isScanning && monitor.apps.isEmpty {
                 VStack(spacing: 8) {
-                    ProgressView()
-                    Text("Сканирование запущенных программ...")
-                        .font(.system(size: 12))
+                    ProgressView().controlSize(.small)
+                    Text(L("Сканирование запущенных программ..."))
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 40)
+            } else if monitor.apps.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "square.grid.2x2")
+                        .font(.system(size: 22))
+                        .foregroundColor(.secondary.opacity(0.5))
+                    Text(L("Активных приложений не найдено"))
+                        .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                 }
                 .padding(.vertical, 40)
@@ -521,11 +569,11 @@ public struct ContentView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Text(app.name)
-                                    .font(.system(size: 12, weight: .semibold))
+                                    .font(.system(size: 11.5, weight: .semibold))
                                     .lineLimit(1)
                                 
                                 if app.tabCount > 1 {
-                                    Text("\(app.tabCount) вкладок/проц.")
+                                    Text(L("\(app.tabCount) вкладок/проц."))
                                         .font(.system(size: 9, weight: .medium))
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
@@ -541,28 +589,30 @@ public struct ContentView: View {
                                         Image(systemName: "memorychip")
                                             .font(.system(size: 9))
                                         Text(app.memoryFormatted)
-                                        .help("Сумма RSS процессов приложения; общие страницы могут учитываться повторно")
-                                            .font(.system(size: 10, weight: .semibold))
+                                            .font(.system(size: 10, weight: .semibold, design: .rounded))
                                     }
+                                    .help(L("Сумма RSS процессов приложения; общие страницы могут учитываться повторно"))
                                     .foregroundColor(app.memoryBytes > 2_000_000_000 ? .dpSignal : .secondary)
                                 }
                                 
                                 if app.cacheBytes > 0 {
-                                    Text("•")
-                                        .font(.system(size: 10))
-                                        .foregroundColor(.secondary)
+                                    if app.memoryBytes > 0 {
+                                        Text("•")
+                                            .font(.system(size: 10))
+                                            .foregroundColor(.secondary.opacity(0.5))
+                                    }
                                     HStack(spacing: 3) {
                                         Image(systemName: "internaldrive")
                                             .font(.system(size: 9))
-                                        Text("Кэш: \(app.cacheFormatted)")
-                                            .font(.system(size: 10, weight: .semibold))
+                                        Text(L("Кэш: \(app.cacheFormatted)"))
+                                            .font(.system(size: 10, weight: .medium, design: .rounded))
                                     }
-                                    .foregroundColor(.primary)
+                                    .foregroundColor(.secondary)
                                 }
                             }
                         }
                         
-                        Spacer()
+                        Spacer(minLength: 8)
                         
                         HStack(spacing: 6) {
                             if !app.cachePaths.isEmpty {
@@ -573,8 +623,8 @@ public struct ContentView: View {
                                 } label: {
                                     Image(systemName: "magnifyingglass")
                                 }
-                                .buttonStyle(PulseIconButtonStyle(size: 22))
-                                .help("Показать в Finder")
+                                .buttonStyle(PulseIconButtonStyle(size: 24))
+                                .help(L("Показать в Finder"))
                                 
                                 if app.cacheBytes > 5_000_000 && !monitor.supportedCachePaths(app.cachePaths).isEmpty {
                                     Button {
@@ -582,15 +632,20 @@ public struct ContentView: View {
                                     } label: {
                                         Image(systemName: "trash")
                                     }
-                                    .buttonStyle(PulseIconButtonStyle(size: 22))
-                                    .help("Очистить кэш")
+                                    .buttonStyle(PulseIconButtonStyle(size: 24))
+                                    .help(L("Очистить кэш"))
                                 }
                             }
                         }
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .pulseSurface(radius: 10)
+                    .padding(.vertical, 7)
+                    .background(Color.dpSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.dpBorder, lineWidth: 0.5)
+                    )
                 }
             }
         }
@@ -600,31 +655,46 @@ public struct ContentView: View {
     private var developerCachesList: some View {
         VStack(spacing: 6) {
             if monitor.devCaches.isEmpty {
-                Text("Крупных кэшей не найдено")
-                    .font(.system(size: 12))
-                    .foregroundColor(.secondary)
-                    .padding(.vertical, 40)
+                VStack(spacing: 8) {
+                    Image(systemName: "hammer")
+                        .font(.system(size: 22))
+                        .foregroundColor(.secondary.opacity(0.5))
+                    Text(L("Крупных кэшей не найдено"))
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 40)
             } else {
                 ForEach(monitor.devCaches) { item in
                     HStack(spacing: 10) {
-                        Image(systemName: item.iconName)
-                            .font(.system(size: 15))
-                            .foregroundColor(.secondary)
-                            .frame(width: 26, height: 26)
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.dpRaised)
+                                .frame(width: 28, height: 28)
+                            if item.iconName == "sparkles" {
+                                PulseSparkles(size: 13)
+                                    .foregroundColor(.secondary)
+                            } else {
+                                Image(systemName: item.iconName)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
                         
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.name)
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.system(size: 11.5, weight: .semibold))
                             Text(item.description)
                                 .font(.system(size: 10))
                                 .foregroundColor(.secondary)
+                                .lineLimit(1)
                         }
                         
-                        Spacer()
+                        Spacer(minLength: 8)
                         
                         Text(item.sizeFormatted)
-                            .help("Размер содержимого: " + DiskCareBridge.bytes(item.logicalBytes ?? 0) + "; оценка освобождения уточняется в плане")
-                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .help(L("Размер содержимого: ") + DiskCareBridge.bytes(item.logicalBytes ?? 0) + L("; оценка освобождения уточняется в плане"))
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                             .foregroundColor(.primary)
                         
                         HStack(spacing: 6) {
@@ -633,29 +703,35 @@ public struct ContentView: View {
                             } label: {
                                 Image(systemName: "magnifyingglass")
                             }
-                            .buttonStyle(PulseIconButtonStyle(size: 22))
-                            .help("Показать в Finder")
+                            .buttonStyle(PulseIconButtonStyle(size: 24))
+                            .help(L("Показать в Finder"))
                             
                             if item.isProtected {
                                 Image(systemName: "lock.fill")
                                     .font(.system(size: 11))
-                                    .foregroundColor(.secondary)
-                                    .help("Защищён: общий склад пакетов живых сборок, снос = перекачка гигабайт")
+                                    .foregroundColor(.secondary.opacity(0.7))
+                                    .frame(width: 24, height: 24)
+                                    .help(L("Защищён: общий склад пакетов живых сборок, снос = перекачка гигабайт"))
                             } else if item.cleanedByEngine || DiskScanner.isCleanableCache(item.path) || item.path == NSHomeDirectory() + "/.npm" {
                                 Button {
                                     triggerAction(.cleanDev(item))
                                 } label: {
                                     Image(systemName: "trash")
                                 }
-                                .buttonStyle(PulseIconButtonStyle(size: 22))
+                                .buttonStyle(PulseIconButtonStyle(size: 24))
                                 .disabled(item.cleanedByEngine && care.isBusy)
-                                .help(item.cleanedByEngine ? "Убрать мусор сборок через автоуборку" : "Очистить кэш")
+                                .help(item.cleanedByEngine ? L("Убрать мусор сборок через автоуборку") : L("Очистить кэш"))
                             }
                         }
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .pulseSurface(radius: 10)
+                    .padding(.vertical, 7)
+                    .background(Color.dpSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.dpBorder, lineWidth: 0.5)
+                    )
                 }
             }
         }
@@ -663,17 +739,31 @@ public struct ContentView: View {
     
     // MARK: - Helpers
     @ViewBuilder
-    private func browserBadgeView(bundleId: String) -> some View {
-        if let appUrl = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+    private func tabIconView(tab: WebTabItem) -> some View {
+        if let appUrl = NSWorkspace.shared.urlForApplication(withBundleIdentifier: tab.browserBundleId) {
             let icon = NSWorkspace.shared.icon(forFile: appUrl.path)
             Image(nsImage: icon)
                 .resizable()
+                .interpolation(.high)
                 .scaledToFit()
-        } else {
-            Image(systemName: "globe")
+                .frame(width: 28, height: 28)
+                .shadow(color: .black.opacity(0.1), radius: 1, y: 1)
+        } else if let runningApp = NSWorkspace.shared.runningApplications.first(where: {
+            $0.bundleIdentifier == tab.browserBundleId || $0.localizedName?.lowercased() == tab.browserName.lowercased()
+        }), let icon = runningApp.icon {
+            Image(nsImage: icon)
                 .resizable()
+                .interpolation(.high)
                 .scaledToFit()
+                .frame(width: 28, height: 28)
+                .shadow(color: .black.opacity(0.1), radius: 1, y: 1)
+        } else {
+            Image(systemName: "safari")
+                .font(.system(size: 13, weight: .medium))
                 .foregroundColor(.secondary)
+                .frame(width: 28, height: 28)
+                .background(Color.dpRaised)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
     }
     
@@ -706,12 +796,12 @@ public struct ContentView: View {
     
     // MARK: - 7. Footer
     private var footerSection: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             if monitor.isScanning {
                 HStack(spacing: 5) {
                     ProgressView()
                         .controlSize(.mini)
-                    Text("Обновление…")
+                    Text(L("Обновление…"))
                 }
                 .font(.system(size: 10.5))
                 .foregroundColor(.secondary)
@@ -719,15 +809,24 @@ public struct ContentView: View {
                 Button {
                     monitor.refreshFullScan()
                 } label: {
-                    Label("Обновить", systemImage: "arrow.clockwise")
+                    Label(L("Обновить"), systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 10.5, weight: .medium))
-                .foregroundColor(.primary.opacity(0.8))
+                .foregroundColor(.primary.opacity(0.85))
             }
             
+            Button {
+                NotificationCenter.default.post(name: Notification.Name("DiskPulse.openManagement"), object: nil)
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(PulseIconButtonStyle(size: 22))
+            .help(L("Настройки"))
+
             Toggle(isOn: $showInDock) {
-                Text("В Dock")
+                Text(L("В Dock"))
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
             }
@@ -738,11 +837,11 @@ public struct ContentView: View {
             
             Spacer()
             
-            Button("Выход") {
+            Button(L("Выход")) {
                 NSApplication.shared.terminate(nil)
             }
             .buttonStyle(.plain)
-            .font(.system(size: 10.5))
+            .font(.system(size: 10.5, weight: .medium))
             .foregroundColor(.secondary)
         }
     }

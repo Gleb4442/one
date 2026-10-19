@@ -17,7 +17,7 @@ final class FloatingPanel: NSPanel {
         self.isMovableByWindowBackground = true
         self.backgroundColor = .clear
         self.isOpaque = false
-        self.hasShadow = true
+        self.hasShadow = false
         self.animationBehavior = .utilityWindow
         self.isReleasedWhenClosed = false
         // Avoid hidesOnDeactivate leaving isVisible == true behind the scenes
@@ -47,15 +47,17 @@ final class FloatingPanel: NSPanel {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var panel: FloatingPanel?
+    private var managementWindow: NSWindow?
     let monitor = DiskMonitor()
     private var updateTask: Task<Void, Never>?
     private var activity: NSObjectProtocol?
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private var lastCloseTimestamp: TimeInterval = 0
+    private var lastVisualKey = ""
     
     func applicationWillFinishLaunching(_ notification: Notification) {
-        // Не восстанавливать окно настроек, открытое в прошлый запуск: DiskPulse живёт панелью.
+        // Manage startup explicitly; do not restore stale Settings windows.
         UserDefaults.standard.set(false, forKey: "NSQuitAlwaysKeepsWindows")
     }
     
@@ -80,6 +82,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupStatusItem()
         setupGlobalHotKey()
         startStatusUpdates()
+        NotificationCenter.default.addObserver(self, selector: #selector(openManagement),
+            name: Notification.Name("DiskPulse.openManagement"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(openQuickPanel),
+            name: Notification.Name("DiskPulse.openQuickPanel"), object: nil)
+        setupNotifications()
+        showManagement()
         
         NotificationCenter.default.addObserver(
             self,
@@ -89,12 +97,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
     
+    private func setupNotifications() {
+        PulseNotificationManager.shared.setup()
+        PulseNotificationManager.shared.onNotificationClicked = { [weak self] in
+            self?.showCentered()
+        }
+        PulseNotificationManager.shared.drainQueue()
+    }
+    
     private func renderSnapshot(to path: String) {
         let care = monitor.care
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 500_000_000)
             @MainActor func save<V: View>(_ view: V, _ target: String) {
-                let r = ImageRenderer(content: view)
+                let r = ImageRenderer(content: view
+                    .environment(\.locale, Locale(identifier: InterfaceLanguage.current.rawValue))
+                    .environment(\.layoutDirection, InterfaceLanguage.current == .arabic ? .rightToLeft : .leftToRight))
                 r.scale = 2
                 if let img = r.nsImage, let tiff = img.tiffRepresentation,
                    let rep = NSBitmapImageRep(data: tiff),
@@ -113,6 +131,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                      path.replacingOccurrences(of: ".png", with: suffix))
                 save(SettingsView(care: care).environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-settings" + suffix))
+                save(ManagementView(monitor: monitor).frame(width: 760, height: 720)
+                        .environment(\.colorScheme, scheme),
+                     path.replacingOccurrences(of: ".png", with: "-management" + suffix))
+                save(ContentView(monitor: monitor).environment(\.colorScheme, scheme),
+                     path.replacingOccurrences(of: ".png", with: "-panel" + suffix))
                 // Окно подтверждения поверх затемнённой панели.
                 for (name, action) in [("all", DestructiveAction.cleanAll), ("deep", .cleanDeep)] {
                     let samplePlan = CleanupPlan(id: "snapshot", updated_epoch: Date().timeIntervalSince1970,
@@ -138,7 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showCentered()
+        showManagement()
         // false: иначе SwiftUI при повторном запуске открывает ещё и окно настроек.
         return false
     }
@@ -148,6 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ProcessInfo.processInfo.endActivity(activity)
         }
         updateTask?.cancel()
+        PulseNotificationManager.shared.clearHeartbeat()
         if let hotKey = hotKeyRef {
             UnregisterEventHotKey(hotKey)
         }
@@ -155,9 +179,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     
     private func setupPanel() {
         let p = FloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 450, height: 610))
-        let hosting = NSHostingController(rootView: ContentView(monitor: monitor, onClose: { [weak self] in
+        let hosting = NSHostingController(rootView: LocalizedRoot { [weak self, monitor] in ContentView(monitor: monitor, onClose: { [weak self] in
             self?.closePanel()
-        }))
+        }) })
         p.contentViewController = hosting
         p.onResignKey = { [weak self] in
             guard let self = self else { return }
@@ -165,6 +189,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.closePanel()
             }
         }
+        p.contentView?.wantsLayer = true
+        p.contentView?.layer?.cornerRadius = 16
+        p.contentView?.layer?.masksToBounds = true
         self.panel = p
     }
     
@@ -237,19 +264,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     
     private func updateButtonVisuals() {
         guard let button = statusItem?.button else { return }
+        // Раз в 2 с значок и подпись обычно те же: не перерисовываем кнопку впустую.
+        let care = monitor.care.status.map { EnginePresentation.headline($0) } ?? ""
+        let visualKey = [monitor.statusIcon, monitor.statusTitle, care].joined(separator: "|")
+        guard visualKey != lastVisualKey else { return }
+        lastVisualKey = visualKey
         
         let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
-        if let img = NSImage(systemSymbolName: monitor.statusIcon, accessibilityDescription: "DiskPulse")?.withSymbolConfiguration(config) {
+        if monitor.statusIcon == "sparkles" {
+            let img = NSImage.pulseSparkles(size: 13, variant: .astroid)
+            button.image = img
+            button.imagePosition = .imageLeading
+        } else if let img = NSImage(systemSymbolName: monitor.statusIcon, accessibilityDescription: "DiskPulse")?.withSymbolConfiguration(config) {
             img.isTemplate = true
             button.image = img
             button.imagePosition = .imageLeading
         }
         
         button.title = " " + monitor.statusTitle
-        let care = monitor.care.status?.headline ?? ""
-        button.toolTip = "DiskPulse: \(monitor.statusTitle) free\n\(care)\nHotkey: Control + Option + D"
+        button.toolTip = "DiskPulse: \(monitor.statusTitle) · " + L("Свободно") + "\n\(care)\n⌃⌥D"
     }
     
+    /// Dock and Settings open a persistent management window; the menu item stays transient.
+    @objc private func openQuickPanel() { showCentered() }
+
+    @objc private func openManagement() { showManagement() }
+
+    public func showManagement() {
+        closePanel()
+        if managementWindow == nil {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 660),
+                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                  backing: .buffered, defer: false)
+            window.title = "DiskPulse"
+            window.isReleasedWhenClosed = false
+            window.minSize = NSSize(width: 720, height: 620)
+            window.contentViewController = NSHostingController(rootView: ManagementView(monitor: monitor))
+            window.center()
+            managementWindow = window
+        }
+        monitor.care.refresh()
+        monitor.refreshQuickStats()
+        managementWindow?.deminiaturize(nil)
+        managementWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     public func closePanel() {
         guard let panel = panel, panel.isVisible else { return }
         lastCloseTimestamp = ProcessInfo.processInfo.systemUptime
@@ -271,7 +331,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor.dashboardVisible = true
         monitor.care.refresh()
         monitor.refreshQuickStats()
-        monitor.refreshFullScan()
+        monitor.refreshFullScan(forceTabs: true)
         panel.center()
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -282,7 +342,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor.dashboardVisible = true
         monitor.care.refresh()
         monitor.refreshQuickStats()
-        monitor.refreshFullScan()
+        monitor.refreshFullScan(forceTabs: true)
         
         if let window = sender.window {
             let buttonRect = sender.convert(sender.bounds, to: nil)
@@ -335,10 +395,16 @@ struct DiskPulseApp: App {
     
     var body: some Scene {
         Settings {
-            SettingsView(care: appDelegate.monitor.care)
+            LocalizedRoot { SettingsView(care: appDelegate.monitor.care) }
         }
         .windowResizability(.contentSize)
         // Иначе SwiftUI открывает единственную сцену (настройки) при каждом запуске.
         .defaultLaunchBehavior(.suppressed)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button(L("Открыть DiskPulse")) { appDelegate.showManagement() }
+                    .keyboardShortcut("0", modifiers: .command)
+            }
+        }
     }
 }

@@ -49,6 +49,7 @@ check("полезная → пауза 30 мин", s6["cooldown"] == 1800)
 
 # уведомления: гистерезис
 sent = []
+orig_notify = dc.notify
 dc.notify = lambda t, x: sent.append(t)
 dc.config = lambda: {"notify": True}
 s7 = {"level": "ok"}
@@ -62,6 +63,7 @@ dc.maybe_notify(s7, "refilling", "h", now + 240)
 check("то же через минуту — тихо", len(sent) == 2)
 dc.maybe_notify(s7, "refilling", "h", now + 180 + 2 * H)
 check("то же через 2 ч — напомнить", len(sent) == 3)
+dc.notify = orig_notify
 
 # сироты карантинных копий
 procs = [(11, 1, 2 * H, "/private/var/folders/x/T/AppTranslocation/ABC/d/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper"),
@@ -157,4 +159,26 @@ check("guard: сама чистка при 1 ГБ → пропуск", g("python
 check("guard: grep по слову xcodebuild → пропуск", g("grep -n 'myxcodebuild' log", 1 * GB) is None)
 check("guard: порог из config", g("xcodebuild", 8 * GB, {"guard_gb": 10}) and not g("xcodebuild", 2 * GB, {"guard_gb": 0}))
 check("guard: свободное неизвестно → пропуск", g("xcodebuild", None) is None)
+
+# доставка уведомлений: когда DiskPulse запущен — в очередь notify-queue.json, иначе osascript
+orig_is_running = dc.is_diskpulse_running
+orig_run = dc.run
+try:
+    dc.is_diskpulse_running = lambda: True
+    q_file = os.path.join(dc.STATE_DIR, "notify-queue.json")
+    if os.path.exists(q_file): os.unlink(q_file)
+    dc.notify("Тест заголовок", "Тест текст")
+    check("DiskPulse запущен: уведомление попало в notify-queue.json", os.path.exists(q_file))
+    q_data = dc._read_json(q_file, [])
+    check("содержимое очереди валидно", len(q_data) == 1 and q_data[0]["title"] == "Тест заголовок")
+    
+    osascript_calls = []
+    dc.is_diskpulse_running = lambda: False
+    dc.run = lambda args, **kw: osascript_calls.append(args) or ""
+    dc.notify("Фоллбэк", "Без приложения")
+    check("DiskPulse выключен: вызов osascript в фоллбэке", len(osascript_calls) == 1 and osascript_calls[0][0] == "osascript")
+finally:
+    dc.is_diskpulse_running = orig_is_running
+    dc.run = orig_run
+
 sys.exit(check.done())

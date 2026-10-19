@@ -42,6 +42,10 @@ You can restyle, rearrange and reword anything in the frontend files. Keep these
 | `schedule.sh install / uninstall` | Automatic cleanup on/off |
 | `schedule.sh notify on / off` | Notifications on/off |
 
+Every plan item carries a stable `key` (path, udid or command); the app echoes the plan ID and the engine approves by key. `status` never writes while a cleanup holds the lock.
+
+Notifications: when the app is running and able to deliver it touches `app-heartbeat` on every queue drain (about every 3 s); while that file is younger than 30 s the engine appends to `notify-queue.json` under the `notify-queue.lock` flock, otherwise it calls `osascript`.
+
 Engine → app: `~/Library/Application Support/diskcare/status.json`, decoded by `DiskCareStatus` in `DiskCare.swift`. Adding a field is fine; renaming or removing one breaks the app, and `swift test` catches it.
 
 ## Where the engine lives at runtime

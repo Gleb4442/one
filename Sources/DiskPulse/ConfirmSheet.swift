@@ -19,67 +19,135 @@ struct ConfirmSheet: View {
             header
 
             if action.requiresPlan {
-                if isPlanning { ProgressView("Проверяем кандидатов…") }
-                if let planError { Text(planError).font(.system(size: 11)).foregroundColor(.red) }
+                if isPlanning {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(L("Проверяем кандидатов…"))
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 6)
+                }
+                if let planError {
+                    Text(planError)
+                        .font(.system(size: 11))
+                        .foregroundColor(.red)
+                }
                 if let plan {
-                    Text("Оценка ≈" + DiskCareBridge.bytes(plan.safe_bytes + plan.deep_bytes))
-                        .font(.system(size: 13, weight: .semibold))
-                    VStack(alignment: .leading, spacing: 8) {
-                            ForEach(Array(plan.items.prefix(3))) { item in
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.description + " · ≈" + DiskCareBridge.bytes(item.bytes))
-                                    Text(item.rebuild).foregroundColor(.secondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("≈" + DiskCareBridge.bytes(plan.safe_bytes + plan.deep_bytes))
+                            .font(.system(size: 22, weight: .semibold, design: .rounded))
+                            .foregroundColor(.primary)
+                        Text(L("оценка освобождения"))
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(plan.items.prefix(3))) { item in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.description)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundColor(.primary.opacity(0.9))
+                                        .lineLimit(1)
+                                    Text(localizedDiagnostic(item.rebuild))
+                                        .font(.system(size: 10))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
                                 }
+                                Spacer(minLength: 4)
+                                Text("≈" + DiskCareBridge.bytes(item.bytes))
+                                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                                    .foregroundColor(.secondary)
                             }
-                            ForEach(Array((plan.skipped + plan.failed).prefix(2).enumerated()), id: \.offset) { _, reason in
-                                Text(reason).foregroundColor(.secondary)
+                        }
+                        ForEach(Array((plan.skipped + plan.failed).prefix(2).enumerated()), id: \.offset) { _, reason in
+                            HStack(spacing: 5) {
+                                Image(systemName: "info.circle")
+                                    .font(.system(size: 10))
+                                Text(reason)
+                                    .font(.system(size: 10.5))
+                                    .lineLimit(1)
                             }
-                    }.font(.system(size: 10.5))
-                    Button("Показать весь список (\(plan.items.count) пунктов)", action: onShowPlan)
-                        .font(.system(size: 10.5)).buttonStyle(.plain).foregroundColor(.secondary)
-                    Text("Перед выполнением план проверяется снова. Занятые и изменившиеся объекты будут пропущены. Оценка не гарантирует столько же свободного места.")
-                        .font(.system(size: 10)).foregroundColor(.secondary)
-                    if !plan.isFresh { Text("План устарел. Закройте окно и повторите проверку.").font(.system(size: 10)).foregroundColor(.red) }
+                            .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.dpRaised.opacity(0.55))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                    if plan.items.count > 3 {
+                        Button(L("Показать весь список (\(itemsCountString(plan.items.count)))"), action: onShowPlan)
+                            .font(.system(size: 11, weight: .medium))
+                            .buttonStyle(.plain)
+                            .foregroundColor(.secondary)
+                    }
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.shield")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                        Text(L("Занятые файлы и активные сборки будут пропущены"))
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
+                    }
+
+                    if !plan.isFresh {
+                        Text(L("План устарел. Закройте окно и повторите проверку."))
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.red)
+                    }
                 }
             } else if action.removes.isEmpty {
                 Text(action.message)
-                    .font(.system(size: 11))
+                    .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
+                    .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                section("Уйдёт", icon: "minus", tint: .primary, rows: action.removes)
-                section("Не тронется", icon: "lock.fill", tint: .secondary, rows: action.keeps)
+                VStack(alignment: .leading, spacing: 10) {
+                    section(L("Уйдёт"), icon: "minus.circle.fill", tint: .primary.opacity(0.7), rows: action.removes)
+                    Divider().opacity(0.35)
+                    section(L("Не тронется"), icon: "lock.fill", tint: .secondary, rows: action.keeps)
+                }
+                .padding(10)
+                .background(Color.dpRaised.opacity(0.55))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
                 if let live = liveLine {
                     HStack(alignment: .top, spacing: 7) {
                         Circle()
-                            .fill(Color.dpInk)
-                            .frame(width: 6, height: 6)
+                            .fill(Color.dpSignal)
+                            .frame(width: 5, height: 5)
                             .padding(.top, 4)
                         Text(live)
                             .font(.system(size: 10.5))
-                            .foregroundColor(.primary.opacity(0.8))
+                            .foregroundColor(.primary.opacity(0.85))
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 7)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.dpRaised)
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(Color.dpRaised.opacity(0.4))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 if let note = action.note {
                     Text(note)
-                        .font(.system(size: 10))
+                        .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            HStack(spacing: 8) {
-                Button("Отмена", action: onCancel)
-                    .buttonStyle(PulseButtonStyle(prominent: false))
+            HStack(spacing: 10) {
+                Button(L("Отмена"), action: onCancel)
+                    .buttonStyle(PulseButtonStyle(prominent: false, height: 32, expand: true))
                     .keyboardShortcut(.cancelAction)
                 Button(action.confirmButtonText, action: onConfirm)
-                    .buttonStyle(PulseButtonStyle(prominent: true))
+                    .buttonStyle(PulseButtonStyle(prominent: true, height: 32, expand: true))
                     .keyboardShortcut(.defaultAction)
                     .disabled(action.requiresPlan && (isPlanning || plan?.isFresh != true || plan?.items.isEmpty != false || planError != nil))
             }
@@ -91,18 +159,36 @@ struct ConfirmSheet: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(Color.dpSurface)
         )
-        .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.16), radius: 28, y: 12)
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.dpBorder, lineWidth: 0.5)
+        )
+        .shadow(color: Color.black.opacity(scheme == .dark ? 0.35 : 0.12), radius: 14, y: 4)
+
     }
 
     private var header: some View {
         HStack(spacing: 12) {
-            PulseBadge(systemName: action.iconName)
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.dpRaised)
+                    .frame(width: 34, height: 34)
+                if action.iconName == "sparkles" {
+                    PulseSparkles(size: 16)
+                        .foregroundColor(.primary)
+                } else {
+                    Image(systemName: action.iconName)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.primary)
+                }
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(action.title)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.primary)
                 if let sub = action.subtitle {
                     Text(sub)
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -114,18 +200,18 @@ struct ConfirmSheet: View {
     private func section(_ title: String, icon: String, tint: Color, rows: [String]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title.uppercased())
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 9.5, weight: .semibold))
                 .tracking(0.6)
                 .foregroundColor(.secondary)
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(rows, id: \.self) { row in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Image(systemName: icon)
-                            .font(.system(size: 8, weight: .bold))
+                            .font(.system(size: 9, weight: .bold))
                             .foregroundColor(tint)
-                            .frame(width: 10)
+                            .frame(width: 12)
                         Text(row)
-                            .font(.system(size: 11))
+                            .font(.system(size: 11.5))
                             .foregroundColor(.primary.opacity(0.85))
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -134,15 +220,30 @@ struct ConfirmSheet: View {
         }
     }
 
+    private func itemsCountString(_ count: Int) -> String {
+        let mod10 = count % 10
+        let mod100 = count % 100
+        if mod100 >= 11 && mod100 <= 19 {
+            return L("\(count) пунктов")
+        }
+        if mod10 == 1 {
+            return L("\(count) пункт")
+        }
+        if mod10 >= 2 && mod10 <= 4 {
+            return L("\(count) пункта")
+        }
+        return L("\(count) пунктов")
+    }
+
     /// «Сейчас работают: …» — по живому статусу движка.
     private var liveLine: String? {
         guard action.showsLiveWork, let a = activity else { return nil }
         var parts: [String] = []
         let sessions = max(a.live_jobs, a.claude_sessions ?? 0)
-        if sessions > 0 { parts.append("сессий Claude \(sessions)") }
-        if a.builds > 0 { parts.append("сборок \(a.builds)") }
-        if a.booted_sims > 0 { parts.append("симуляторов \(a.booted_sims)") }
+        if sessions > 0 { parts.append(L("сессий Claude \(sessions)")) }
+        if a.builds > 0 { parts.append(L("сборок \(a.builds)")) }
+        if a.booted_sims > 0 { parts.append(L("симуляторов \(a.booted_sims)")) }
         guard !parts.isEmpty else { return nil }
-        return "Сейчас работают: " + parts.joined(separator: ", ") + " — их файлы заняты, уборка их обойдёт."
+        return L("Сейчас работают: ") + parts.joined(separator: ", ") + L(" — их файлы заняты, уборка их обойдёт.")
     }
 }

@@ -18,6 +18,14 @@
 | Error visibility | Implemented | Native failures and file errors are counted. Incomplete removal is reported as possibly partial, rather than success. |
 | Better recommendations | Implemented | Safe candidates first, then rebuild-heavy candidates; estimates and rebuild costs shown alongside reasons for skipped objects. Unknown caches remain view-only. |
 | Lower scanning overhead | Implemented | Background disk polling stays cheap; resource scans run only while panel is visible, at 30/60-second intervals; directory measurements cached for five minutes and invalidated after cleanup. Time/node limits and a shared process snapshot bound work. |
+| Large caches never cleaned | Fixed | The freshness check gave up after 20 000 entries / 3 s and reported "unknown", so big DerivedData, npm, Chrome and pnpm/uv stores were kept forever (seen in the log: «uv cache prune: could not fully verify recent writes»). Budget is now 300 000 entries / 12 s (3 000 000 / 60 s for package-manager stores). Exceeding it still means *unknown, keep*. |
+| Missing ≠ unreadable | Fixed | A workspace counted as "gone" whenever `os.path.exists` said no — also on a TCC denial for a launchd agent or an unmounted external volume. `path_state()` returns missing only on a real ENOENT with a readable parent; everything else is unknown and keeps the build folder. |
+| Approval drift | Fixed | Previews were approved by (sweep, description); counters and ages in the text changed within the two-minute window and items were silently skipped. Items now carry a stable `key` (path, udid, command). Old plans without keys still match by description. |
+| One busy file aborted a whole group | Fixed | PIFCache, ModuleCache, CoreDevice deltas, NSIRD and unavailable simulators now go through `remove_group`: each object is checked and removed on its own, skipped/failed ones are reported, and only removed bytes are credited. |
+| `status` raced a running cleanup | Fixed | It took no lock, erased the "cleaning" marker and could roll `state.json` back. While another process holds the lock it now returns that process's status file and writes nothing. |
+| Notifications lost | Fixed | The queue is edited under one `flock` by engine and app; the engine queues only while `app-heartbeat` is fresh (the app writes it only when it can actually deliver), otherwise it uses `osascript`. |
+| Guard false positives | Fixed | `grep xcodebuild`, `echo 'swift build'` or a commit message mentioning `npm install` were refused below 5 GiB. The command line is now parsed (quotes, `;`, `&&`, `|`, `$( )`, `bash -c`, `env`/`sudo`/`time` prefixes) and only the command position counts. |
+| Emergency order | Fixed | Emergency ran every safe item before any deep one, although the point is "biggest first". Estimates (≈) go last. |
 | Blind SPM relinking | Disabled | Equivalence of versions and dirty states is not established; replacing checkouts with a shared store can change future builds. |
 | Continuous filesystem watching | Deferred | A whole-home FSEvents watcher adds complexity and privacy/performance costs; bounded caching already removes the repeated full traversal. |
 | Automatic trash/quarantine for everything | Deferred | Moving files to Trash does not free disk space and can exhaust a nearly full disk. This release limits deletion to reviewed rebuildable data and uses explicit previews. |
@@ -35,6 +43,7 @@ Native simulator and package-manager cleanup uses their own tools; it is not des
 - `python3 Engine/tests/test_safety.py`
 - `python3 Engine/tests/test_watch.py`
 - `python3 Engine/tests/test_regressions.py`
+- `python3 Engine/tests/test_audit_fixes.py`
 - `python3 scripts/privacy_check.py`
 - Read-only previews and rendered light/dark confirmation sheets using fictional fixture data.
 

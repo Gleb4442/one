@@ -69,13 +69,15 @@ private struct BusyReply: Decodable { let busy: Bool; let error: String? }
 
 public struct CleanupPlan: Decodable, Sendable {
     public struct Item: Decodable, Sendable, Identifiable {
-        public var id: String { sweep + description }
+        public var id: String { sweep + "|" + (key ?? description) }
         public let sweep: String
         public let tier: String
         public let description: String
         public let bytes: Int64
         public let approximate: Bool
         public let rebuild: String
+        /// Стабильный идентификатор пункта (путь, udid, команда); у старого движка его нет.
+        public var key: String? = nil
     }
     public let id: String
     public let updated_epoch: Double
@@ -98,6 +100,10 @@ public enum EngineConfig {
 
     public static let stateDir = ProcessInfo.processInfo.environment["DISKCARE_STATE_DIR"] ??
         NSHomeDirectory() + "/Library/Application Support/diskcare"
+
+    public static var notifyQueuePath: String {
+        stateDir + "/notify-queue.json"
+    }
 
     /// Всегда защищённые склады + личные пути из config.json (protect, spm_store).
     public static func protectedPaths() -> [String] {
@@ -136,21 +142,21 @@ public final class DiskCareBridge: ObservableObject {
     private var statusPath: String { "\(EngineConfig.stateDir)/status.json" }
     public var reportPath: String { "\(EngineConfig.stateDir)/report.md" }
 
-    public static let sweepLabels: [String: String] = [
-        "jobs_tmp": "tmp задач Claude",
-        "derived_orphans": "сборки удалённых воркtree",
+    public static var sweepLabels: [String: String] { [
+        "jobs_tmp": L("tmp задач Claude"),
+        "derived_orphans": L("сборки удалённых воркtree"),
         "pif": "PIFCache",
         "module_cache": "ModuleCache",
-        "docker": "остатки Docker",
-        "coredevice_deltas": "дельты iPhone",
-        "tool_caches": "кэши npm/VS Code",
+        "docker": L("остатки Docker"),
+        "coredevice_deltas": L("дельты iPhone"),
+        "tool_caches": L("кэши npm/VS Code"),
         "pkg_prune": "brew/pnpm/uv",
-        "derived_idle": "сборки неактивных воркtree",
-        "sims": "симуляторы",
-        "spm_dedupe": "дубли SPM",
+        "derived_idle": L("сборки неактивных воркtree"),
+        "sims": L("симуляторы"),
+        "spm_dedupe": L("дубли SPM"),
         "worktree_caches": ".build/node_modules",
         "nsird": "NSIRD_*",
-    ]
+    ] }
 
     private var pollTask: Task<Void, Never>?
 
@@ -195,7 +201,7 @@ public final class DiskCareBridge: ObservableObject {
     /// deep = true — ещё и сборки неактивных воркtree и симуляторы мёртвых задач.
     public func clean(deep: Bool = false, only: [String] = [], cachePaths: [String] = []) {
         guard !engineMissing, !isCleaning else { return }
-        guard let plan, plan.isFresh else { lastMessage = "Обновите план перед очисткой"; return }
+        guard let plan, plan.isFresh else { lastMessage = L("Обновите план перед очисткой"); return }
         isCleaning = true
         lastMessage = nil
         var args = [script, "clean", "--trigger", "app", "--json"]
@@ -213,12 +219,12 @@ public final class DiskCareBridge: ObservableObject {
             await MainActor.run {
                 self.isCleaning = false
                 if let busy = try? JSONDecoder().decode(BusyReply.self, from: out) {
-                    self.lastMessage = busy.error ?? "Уже идёт автоуборка — дождись её"
+                    self.lastMessage = busy.error ?? L("Уже идёт автоуборка — дождись её")
                     self.loadFromDisk()
                     return
                 }
                 guard let reply = try? JSONDecoder().decode(DiskCareStatus.self, from: out), let c = reply.last_clean else {
-                    self.lastMessage = "Не удалось запустить уборку"
+                    self.lastMessage = L("Не удалось запустить уборку")
                     return
                 }
                 self.status = reply
@@ -269,27 +275,27 @@ public final class DiskCareBridge: ObservableObject {
     }
 
     public func terminate(_ orphan: DiskCareStatus.Orphan) {
-        guard let identity = orphan.identity else { lastMessage = "Обновите список процессов"; refresh(); return }
+        guard let identity = orphan.identity else { lastMessage = L("Обновите список процессов"); refresh(); return }
         let args = [script, "terminate", "--pid", String(orphan.pid), "--identity", identity, "--json"]
         Task.detached(priority: .utility) {
             do {
                 _ = try Self.runPython(args)
-                await MainActor.run { self.lastMessage = "Сигнал завершения отправлен; процесс может ещё работать"; self.refresh() }
+                await MainActor.run { self.lastMessage = L("Сигнал завершения отправлен; процесс может ещё работать"); self.refresh() }
             } catch { await MainActor.run { self.lastMessage = error.localizedDescription } }
         }
     }
 
     public func openPlan() {
         guard let plan else { return }
-        var lines = ["План DiskPulse · оценка объёма, не гарантия освобождения",
-                     "Срок подтверждения: 2 минуты", ""]
+        var lines = [L("План DiskPulse · оценка объёма, не гарантия освобождения"),
+                     L("Срок подтверждения: 2 минуты"), ""]
         lines += plan.items.map { "≈" + Self.bytes($0.bytes) + " · " + $0.description + "\n  " + $0.rebuild }
-        lines += ["", "Пропущено / ошибки:"] + plan.skipped + plan.failed
+        lines += ["", L("Пропущено / ошибки:")] + plan.skipped + plan.failed
         let url = URL(fileURLWithPath: EngineConfig.stateDir).appendingPathComponent("plan-preview.txt")
         do {
             try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
             NSWorkspace.shared.open(url)
-        } catch { lastMessage = "Не удалось открыть список: " + error.localizedDescription }
+        } catch { lastMessage = L("Не удалось открыть список: ") + error.localizedDescription }
     }
 
     public func setAuto(_ on: Bool) {
@@ -304,20 +310,20 @@ public final class DiskCareBridge: ObservableObject {
         guard let text = try? String(contentsOfFile: reportPath, encoding: .utf8) else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        lastMessage = "Отчёт скопирован — можно вставить агенту"
+        lastMessage = L("Отчёт скопирован — можно вставить агенту")
     }
 
     nonisolated public static func summary(_ c: DiskCareStatus.Clean) -> String {
         var parts: [String] = []
-        if let failures = c.failed, !failures.isEmpty { parts.append("Ошибок: \(failures.count)") }
-        if let skips = c.skipped, !skips.isEmpty { parts.append("Пропущено: \(skips.count)") }
+        if let failures = c.failed, !failures.isEmpty { parts.append(L("Ошибок: \(failures.count)")) }
+        if let skips = c.skipped, !skips.isEmpty { parts.append(L("Пропущено: \(skips.count)")) }
         if (c.completed_items ?? (c.by_sweep?.count ?? 0)) == 0 {
-            parts.append((c.failed?.isEmpty == false) ? "Нет завершённых пунктов; часть файлов могла быть удалена" : "Подходящих объектов не удалено")
+            parts.append((c.failed?.isEmpty == false) ? L("Нет завершённых пунктов; часть файлов могла быть удалена") : L("Подходящих объектов не удалено"))
         } else {
-            parts.append("Удалено по оценке ≈" + bytes(c.freed_estimate ?? 0))
+            parts.append(L("Удалено по оценке ≈") + bytes(c.freed_estimate ?? 0))
         }
         if let delta = c.freed_df {
-            parts.append("Изменение свободного места: " + (delta >= 0 ? "+" : "−") + bytes(abs(delta)))
+            parts.append(L("Изменение свободного места: ") + (delta >= 0 ? "+" : "−") + bytes(abs(delta)))
         }
         return parts.joined(separator: "; ")
     }
@@ -374,7 +380,7 @@ public final class DiskCareBridge: ObservableObject {
         guard p.terminationStatus == 0 else {
             let detail = (try? String(contentsOf: errorURL, encoding: .utf8)) ?? ""
             throw NSError(domain: "DiskPulse", code: Int(p.terminationStatus),
-                          userInfo: [NSLocalizedDescriptionKey: detail.isEmpty ? "Команда не завершилась успешно" : String(detail.suffix(500))])
+                          userInfo: [NSLocalizedDescriptionKey: detail.isEmpty ? L("Команда не завершилась успешно") : String(detail.suffix(500))])
         }
         return data
     }

@@ -5,6 +5,7 @@ import AppKit
 struct SettingsView: View {
     @ObservedObject var care: DiskCareBridge
     @AppStorage("showInDock") private var showInDock = false
+    @AppStorage("interfaceLanguage") private var interfaceLanguage = "system"
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -14,7 +15,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("DiskPulse")
                         .font(.system(size: 14, weight: .semibold))
-                    Text(care.status?.headline ?? "Свободное место и автоуборка")
+                    Text(L("Свободное место и автоуборка"))
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                         .lineLimit(2)
@@ -22,21 +23,53 @@ struct SettingsView: View {
                 }
             }
 
-            group("Автоуборка") {
-                row("Убирать в фоне", "Раз в 5 минут, даже когда DiskPulse закрыт",
+            group(L("Язык интерфейса")) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("Язык"))
+                            .font(.system(size: 12, weight: .medium))
+                        Text(L("Применяется сразу ко всем окнам"))
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    if ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] != nil {
+                        languageButton
+                    } else {
+                        Menu {
+                            Button(L("Как в системе")) {
+                                interfaceLanguage = "system"
+                            }
+                            Divider()
+                            ForEach(InterfaceLanguage.allCases) { language in
+                                Button(language.nativeName) {
+                                    interfaceLanguage = language.rawValue
+                                }
+                            }
+                        } label: {
+                            languageButton
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+                }
+            }
+
+            group(L("Автоуборка")) {
+                row(L("Убирать в фоне"), L("Раз в 5 минут, даже когда DiskPulse закрыт"),
                     Binding(get: { care.status?.auto.installed ?? false },
                             set: { care.setAuto($0) }))
-                row("Глубокая автоочистка", "Только при запасе <20 ГБ; потребует пересборки",
+                row(L("Глубокая автоочистка"), L("Только при запасе <20 ГБ; потребует пересборки"),
                     Binding(get: { care.status?.auto.deep ?? false }, set: { care.setAutoDeep($0) }))
-                row("Уведомления", "Когда места мало или уборка не успевает",
+                row(L("Уведомления"), L("Когда места мало или уборка не успевает"),
                     Binding(get: { care.status?.auto.notify ?? true },
                             set: { care.setNotify($0) }))
             }
 
-            group("Панель") {
-                Text("Очистка, закрытие вкладок и завершение процессов всегда требуют подтверждения.")
+            group(L("Панель")) {
+                Text(L("Очистка, закрытие вкладок и завершение процессов всегда требуют подтверждения."))
                     .font(.system(size: 10)).foregroundColor(.secondary)
-                row("Иконка в Dock", "Иначе только в строке меню",
+                row(L("Иконка в Dock"), L("Иначе только в строке меню"),
                     Binding(get: { showInDock },
                             set: {
                                 showInDock = $0
@@ -49,7 +82,7 @@ struct SettingsView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "doc.text")
-                    Text("Открыть отчёт уборки")
+                    Text(L("Открыть отчёт уборки"))
                 }
             }
             .buttonStyle(PulseButtonStyle(prominent: false))
@@ -81,5 +114,31 @@ struct SettingsView: View {
             }
         }
         .toggleStyle(PulseSwitchStyle())
+    }
+
+    private var currentLanguageName: String {
+        if interfaceLanguage == "system" {
+            return L("Как в системе")
+        }
+        return InterfaceLanguage(rawValue: interfaceLanguage)?.nativeName ?? interfaceLanguage
+    }
+
+    private var languageButton: some View {
+        HStack(spacing: 5) {
+            Text(currentLanguageName)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(.primary)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 8.5, weight: .semibold))
+                .foregroundColor(.secondary)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4.5)
+        .background(Color.dpRaised)
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color.dpBorder, lineWidth: 0.5)
+        )
     }
 }

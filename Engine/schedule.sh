@@ -62,9 +62,8 @@ PL
     ;;
   notify)
     case "${2:-}" in
-      on)  val=true ;;
-      off) val=false ;;
-      *)   echo "usage: $0 notify on|off" >&2; exit 2 ;;
+      on|off) ;;
+      *)      echo "usage: $0 notify on|off" >&2; exit 2 ;;
     esac
     "$PY" "$SCRIPT" configure --notify "${2}" --json >/dev/null
     echo "Уведомления: ${2}"

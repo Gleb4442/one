@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import Testing
 @testable import DiskPulse
 
@@ -80,9 +81,9 @@ import Testing
     let json = #"{"ts":"test","trigger":"app","tier":"safe","free_before":1000,"free_after":900,"freed_estimate":0,"by_sweep":{},"killed":[],"failed":["denied"],"skipped":["busy"],"completed_items":0,"freed_df":-100}"#
     let clean = try JSONDecoder().decode(DiskCareStatus.Clean.self, from: Data(json.utf8))
     let summary = DiskCareBridge.summary(clean)
-    #expect(summary.contains("Ошибок: 1"))
-    #expect(summary.contains("Пропущено: 1"))
-    #expect(summary.contains("Нет завершённых пунктов"))
+    #expect(summary.contains(L("Ошибок: \(1)")))
+    #expect(summary.contains(L("Пропущено: \(1)")))
+    #expect(summary.contains(L("Нет завершённых пунктов; часть файлов могла быть удалена")))
     #expect(!summary.contains("Освобождено"))
 }
 
@@ -111,4 +112,179 @@ import Testing
     #expect(measurement.complete)
     #expect(measurement.logicalBytes == 16 * 1024 * 1024)
     #expect(measurement.allocatedBytes < measurement.logicalBytes)
+}
+
+@Test func notificationQueueDrainAndDecode() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let queuePath = root.appendingPathComponent("notify-queue.json").path
+    let sample = [
+        QueuedNotification(id: "test-1", title: "Заголовок", text: "Описание", ts: Date().timeIntervalSince1970)
+    ]
+    let data = try JSONEncoder().encode(sample)
+    try data.write(to: URL(fileURLWithPath: queuePath))
+    #expect(FileManager.default.fileExists(atPath: queuePath))
+
+    let drained = PulseNotificationManager.shared.drainQueue(from: queuePath)
+    #expect(!FileManager.default.fileExists(atPath: queuePath))
+    #expect(drained.count == 1)
+    #expect(drained.first?.title == "Заголовок")
+}
+
+
+@Test func languageSelectionAndSystemFallback() {
+    #expect(InterfaceLanguage.allCases.count == 8)
+    #expect(InterfaceLanguage.resolve("de", preferred: ["ru-RU"]) == .german)
+    #expect(InterfaceLanguage.resolve("system", preferred: ["es-MX"]) == .spanish)
+    #expect(InterfaceLanguage.resolve("system", preferred: ["zh-TW"]) == .chinese)
+    #expect(InterfaceLanguage.resolve("system", preferred: ["uk-UA", "fr-FR"]) == .french)
+    #expect(InterfaceLanguage.resolve("invalid", preferred: ["uk-UA"]) == .english)
+}
+
+@Test func translationsPreserveArgumentsAndHaveCompleteCoverage() throws {
+    let expected = Set(InterfaceLanguage.allCases.filter { $0 != .russian }.map(\.rawValue))
+    let placeholder = try NSRegularExpression(pattern: #"\{\d+\}"#)
+    func tokens(_ value: String) -> [String] {
+        let s = value as NSString
+        return placeholder.matches(in: value, range: NSRange(location: 0, length: s.length))
+            .map { s.substring(with: $0.range) }.sorted()
+    }
+    for (key, translations) in PulseCatalog.entries {
+        #expect(Set(translations.keys) == expected)
+        for text in translations.values {
+            #expect(!text.isEmpty)
+            #expect(tokens(text) == tokens(key))
+        }
+    }
+    #expect(L("Очистить кэш «\("Example {1}")»?", language: .english) == "Clear cache for “Example {1}”?")
+    #expect(L("\("10 GB") из \("100 GB")", language: .german) == "10 GB von 100 GB belegt")
+    #expect(L("Отмена", language: .arabic) == "إلغاء")
+    #expect(L("Отмена", language: .russian) == "Отмена")
+}
+
+@MainActor @Test func quickPanelHasNoWindowChrome() {
+    let panel = FloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 610))
+    #expect(!panel.styleMask.contains(.titled))
+    #expect(!panel.styleMask.contains(.resizable))
+    #expect(!panel.hasShadow)
+    #expect(!panel.isOpaque)
+    #expect(panel.backgroundColor == .clear)
+    #expect(panel.canBecomeKey)
+}
+
+@MainActor @Test func dockReopenUsesPersistentManagementWindow() {
+    let application = NSApplication.shared
+    let delegate = AppDelegate()
+    #expect(!delegate.applicationShouldHandleReopen(application, hasVisibleWindows: false))
+    let window = application.windows.first { $0.title == "DiskPulse" && $0.styleMask.contains(.titled) }
+    #expect(window != nil)
+    guard let window else { return }
+    #expect(window.isVisible)
+    #expect(!window.isReleasedWhenClosed)
+    #expect(window.styleMask.contains(.resizable))
+    window.close()
+    #expect(!window.isVisible)
+    #expect(!delegate.applicationShouldHandleReopen(application, hasVisibleWindows: false))
+    #expect(window.isVisible)
+    #expect(application.windows.filter { $0.title == "DiskPulse" && $0.styleMask.contains(.titled) }.count == 1)
+    window.close()
+}
+
+// MARK: - Audit fixes
+
+private func queueSandbox() throws -> (dir: URL, queue: String) {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return (dir, dir.appendingPathComponent("notify-queue.json").path)
+}
+
+/// The engine only queues notifications while the app proves it is draining the queue and can deliver.
+@Test func heartbeatIsWrittenOnlyWhenDeliveryIsPossible() throws {
+    let (dir, queue) = try queueSandbox()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let beat = dir.appendingPathComponent("app-heartbeat").path
+    let manager = PulseNotificationManager()
+    _ = manager.drainQueue(from: queue)
+    #expect(!FileManager.default.fileExists(atPath: beat))
+    manager.markDeliverable(true)
+    _ = manager.drainQueue(from: queue)
+    #expect(FileManager.default.fileExists(atPath: beat))
+    manager.clearHeartbeat(in: dir.path)
+    #expect(!FileManager.default.fileExists(atPath: beat))
+}
+
+/// The engine edits the queue under the same flock; a drain must wait for it instead of racing it.
+@Test func drainWaitsForTheEnginesQueueLock() throws {
+    let (dir, queue) = try queueSandbox()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let sample = [QueuedNotification(id: "n1", title: "t", text: "x", ts: Date().timeIntervalSince1970)]
+    try JSONEncoder().encode(sample).write(to: URL(fileURLWithPath: queue))
+
+    let lockFD = open(dir.appendingPathComponent("notify-queue.lock").path, O_CREAT | O_RDWR, 0o600)
+    #expect(lockFD >= 0)
+    #expect(flock(lockFD, LOCK_EX) == 0)
+
+    let finished = DispatchSemaphore(value: 0)
+    let result = LockedBox<[QueuedNotification]>([])
+    DispatchQueue.global().async {
+        result.value = PulseNotificationManager().drainQueue(from: queue)
+        finished.signal()
+    }
+    #expect(finished.wait(timeout: .now() + 0.4) == .timedOut)       // blocked while the engine writes
+    #expect(FileManager.default.fileExists(atPath: queue))
+    flock(lockFD, LOCK_UN); close(lockFD)
+    #expect(finished.wait(timeout: .now() + 5) == .success)
+    #expect(result.value.count == 1)
+    #expect(!FileManager.default.fileExists(atPath: queue))
+}
+
+private final class LockedBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: T
+    init(_ value: T) { stored = value }
+    var value: T {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); defer { lock.unlock() }; stored = newValue }
+    }
+}
+
+@Test func planItemsCarryStableKeys() throws {
+    let keyed = #"{"sweep":"pif","tier":"safe","description":"PIFCache: 12 файлов","bytes":1,"approximate":false,"rebuild":"r","key":"/p/PIFCache"}"#
+    let legacy = #"{"sweep":"pif","tier":"safe","description":"PIFCache: 12 файлов","bytes":1,"approximate":false,"rebuild":"r"}"#
+    let a = try JSONDecoder().decode(CleanupPlan.Item.self, from: Data(keyed.utf8))
+    let b = try JSONDecoder().decode(CleanupPlan.Item.self, from: Data(legacy.utf8))
+    #expect(a.key == "/p/PIFCache")
+    #expect(a.id == "pif|/p/PIFCache")
+    #expect(b.key == nil)
+    #expect(b.id == "pif|PIFCache: 12 файлов")
+}
+
+@Test func manyDistinctFilesAreAllCounted() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    for i in 0..<50 { try Data(repeating: 1, count: 1000).write(to: root.appendingPathComponent("f\(i)")) }
+    let shared = root.appendingPathComponent("shared")
+    try Data(repeating: 2, count: 4000).write(to: shared)
+    for i in 0..<5 { try FileManager.default.linkItem(at: shared, to: root.appendingPathComponent("link\(i)")) }
+    let measured = DiskScanner.shared.measureFolder(at: root.path, useCache: false)
+    #expect(measured.complete)
+    #expect(measured.logicalBytes == 50 * 1000 + 4000)   // unique files once, hard links deduplicated
+}
+
+@MainActor @Test func healthColourAndIconShareOneSetOfThresholds() {
+    let monitor = DiskMonitor()
+    let gb: Int64 = 1024 * 1024 * 1024
+    func set(_ free: Int64) {
+        monitor.diskInfo = DiskVolumeInfo(totalBytes: 500 * gb, freeBytes: free * gb, purgeableBytes: 0, usedBytes: (500 - free) * gb)
+    }
+    set(Int64(DiskThresholds.okGB) + 1)
+    #expect(monitor.health.icon == "checkmark.circle.fill" && monitor.statusColor == .green)
+    set(Int64(DiskThresholds.criticalGB) + 1)
+    #expect(monitor.health.icon == "exclamationmark.triangle.fill" && monitor.statusColor == .orange)
+    set(Int64(DiskThresholds.criticalGB) - 1)
+    #expect(monitor.health.icon == "exclamationmark.octagon.fill" && monitor.statusColor == .red)
+    #expect(monitor.statusIcon == "exclamationmark.triangle.fill")
 }

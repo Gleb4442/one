@@ -39,6 +39,7 @@
 import argparse
 import bisect
 import datetime as dt
+import functools
 import glob
 import hashlib
 import uuid
@@ -96,6 +97,10 @@ DEVICE_SUPPORT = H("Library/Developer/Xcode/iOS DeviceSupport")
 STATE_DIR = os.path.realpath(os.path.expanduser(
     os.environ.get("DISKCARE_STATE_DIR") or H("Library/Application Support/diskcare")))
 CONFIG = os.path.join(STATE_DIR, "config.json")
+NOTIFY_QUEUE = os.path.join(STATE_DIR, "notify-queue.json")
+NOTIFY_LOCK = os.path.join(STATE_DIR, "notify-queue.lock")   # тот же файл блокирует и DiskPulse
+HEARTBEAT = os.path.join(STATE_DIR, "app-heartbeat")         # DiskPulse трогает его при каждом разборе очереди
+HEARTBEAT_FRESH = 30   # с: дольше — приложение не разбирает очередь, уведомлять через osascript
 
 
 GUARD_GB = 5           # guard: тяжёлые команды ниже этого не запускаются
@@ -106,8 +111,8 @@ def load_config():
 
       notify                  bool  уведомления macOS о нехватке места (true)
       protect                 [str] ещё пути, которые не трогать никогда (с подпапками)
-      spm_store               str   общий склад SPM-чекаутов: дубли в DerivedData
-                                    заменяются симлинком на него (без него — не трогаются)
+      spm_store               str   общий склад SPM-чекаутов: он под защитой, ни одна
+                                    уборка его не трогает (дубли не пересвязываются)
       agent_sim_prefix        str   имена симуляторов, которые создают агенты
                                     (например "myapp-"); без него удаляются только
                                     симуляторы с id завершённой задачи Claude в имени
@@ -150,6 +155,16 @@ def load_config():
     return cfg
 
 
+def _config_sig():
+    """Cheap fingerprint of config.json: lets assert_config skip a reparse per file."""
+    try:
+        st = os.stat(CONFIG)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+CFG_SIG = _config_sig()   # before the read: a change in between is caught by the full compare
 CFG = load_config()
 
 
@@ -279,6 +294,31 @@ class Refused(Exception):
     pass
 
 
+def path_state(path):
+    """'present' | 'missing' | 'unknown'. Отсутствующим путь считается, только если
+    система так ответила (ENOENT) и его родитель при этом доступен. Отказ TCC у
+    launchd-агента, ошибка ввода-вывода, неподключённый внешний том — «неизвестно»:
+    по ним ничего не удаляем."""
+    if not isinstance(path, str) or not path:
+        return "unknown"
+    m = re.match(r"^/Volumes/([^/]+)(?:/|$)", path)
+    if m and not os.path.isdir("/Volumes/" + m.group(1)):
+        return "unknown"
+    try:
+        os.stat(path)
+        return "present"
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        return "unknown"
+    ancestor = os.path.dirname(path)
+    while ancestor and ancestor != "/" and not os.path.lexists(ancestor):
+        ancestor = os.path.dirname(ancestor)
+    if ancestor and os.path.lexists(ancestor) and not os.access(ancestor, os.R_OK | os.X_OK):
+        return "unknown"
+    return "missing"
+
+
 def canonical(path):
     """Путь с раскрытыми симлинками родителя, но не самого конца.
 
@@ -346,7 +386,7 @@ def cache_items(ctx, paths=None):
         if ctx.live.cmd_matches(rule[2]) or ctx.live.busy(path):
             ctx.skipped.append(rule[0] + ": используется — сначала закройте приложение")
             continue
-        recent = recently_written(path)
+        recent = recently_written(path, seconds=_scan_seconds(RECENT_SCAN_SECONDS))
         if recent is not False:
             ctx.skipped.append(rule[0] + ": свежие записи или неполная проверка")
             continue
@@ -358,7 +398,8 @@ def cache_items(ctx, paths=None):
             if guard_live().cmd_matches(pattern):
                 raise Skipped("Приложение снова запущено")
             remove(p)
-        yield Item("app_caches", "safe", rule[0] + ": пересоздаваемый кэш " + short(path), size, clean_cache)
+        yield Item("app_caches", "safe", rule[0] + ": пересоздаваемый кэш " + short(path), size, clean_cache,
+                   key=path)
 
 
 def identity(st):
@@ -366,6 +407,8 @@ def identity(st):
 
 
 def assert_config():
+    if not CFG.get("invalid") and _config_sig() == CFG_SIG:
+        return   # same file as when this run started: nothing to compare
     current = load_config()
     if current.get("invalid") or current != CFG:
         raise Refused("Настройки повреждены или изменились — обновите план")
@@ -458,7 +501,10 @@ def remove(path, empty_only=False):
 
 GUARD_MAX_AGE = 30            # с: снимок lsof/ps старше — переснять
 RECENT_WRITE = 15 * 60        # внутри что-то менялось за 15 мин — значит, живое
-RECENT_SCAN_LIMIT = 20000     # сколько записей обойти в поисках свежей
+RECENT_SCAN_LIMIT = 300_000   # записей на проверку: у DerivedData/кэшей их десятки тысяч
+RECENT_SCAN_SECONDS = 12      # время на одну проверку; не уложились — «неизвестно», файлы остаются
+PKG_SCAN_LIMIT = 3_000_000    # склады brew/pnpm/uv огромны; их чистят только вручную и редко
+PKG_SCAN_SECONDS = 60
 
 
 class Skipped(Exception):
@@ -476,13 +522,16 @@ def guard_live(fresh=False):
 
 
 NEVER_ROOTS = None
+_PROTECTED_REAL = (None, [])   # (снимок PROTECTED, их realpath)
 
 
 def second_key(path):
     """Независимо от белого списка: по полностью раскрытому пути (кроме самой
     конечной ссылки — её удаляют как ссылку) не корень, не защищённое, не
     содержит защищённого и не git."""
-    global NEVER_ROOTS
+    global NEVER_ROOTS, _PROTECTED_REAL
+    if _PROTECTED_REAL[0] != tuple(PROTECTED):
+        _PROTECTED_REAL = (tuple(PROTECTED), [os.path.realpath(p) for p in PROTECTED])
     if NEVER_ROOTS is None:
         NEVER_ROOTS = {os.path.realpath(p) for p in
                        ("/", HOME, CLAUDE, JOBS, DERIVED, SIM_DEVICES, TMPDIR,
@@ -492,8 +541,7 @@ def second_key(path):
         return False
     if not (real.startswith(HOME + "/") or real.startswith(TMPDIR + "/")):
         return False
-    for p in PROTECTED:
-        rp = os.path.realpath(p)
+    for rp in _PROTECTED_REAL[1]:
         if real == rp or real.startswith(rp + "/") or rp.startswith(real + "/"):
             return False
     if "/.git/" in real + "/":
@@ -504,7 +552,7 @@ def second_key(path):
     return True
 
 
-def recently_written(path, window=RECENT_WRITE, limit=RECENT_SCAN_LIMIT):
+def recently_written(path, window=RECENT_WRITE, limit=RECENT_SCAN_LIMIT, seconds=RECENT_SCAN_SECONDS):
     """True = fresh, False = fully checked, None = unknown. Unknown stays."""
     cutoff = time.time() - window
     try:
@@ -516,7 +564,7 @@ def recently_written(path, window=RECENT_WRITE, limit=RECENT_SCAN_LIMIT):
     if os.path.islink(path) or not os.path.isdir(path):
         return False
     stack, seen = [path], 0
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + seconds
     device = st.st_dev
     while stack:
         try:
@@ -540,7 +588,14 @@ def recently_written(path, window=RECENT_WRITE, limit=RECENT_SCAN_LIMIT):
     return False
 
 
-def last_look(path):
+def _scan_seconds(default):
+    """Проверка свежести не должна выходить за бюджет времени всего запуска."""
+    if MEASURE_DEADLINE is None:
+        return default
+    return max(1.0, min(default, MEASURE_DEADLINE - time.time()))
+
+
+def last_look(path, scan_limit=None, scan_seconds=None):
     """Прямо перед удалением: никто не держит, не упоминает, не пишет."""
     key = canonical(path)
     if APPROVED_IDENTITIES is not None and key not in APPROVED_IDENTITIES:
@@ -558,7 +613,8 @@ def last_look(path):
     if os.path.isdir(path) and not os.path.islink(path) \
             and live.cmd_mentions(os.path.realpath(path)):
         raise Skipped("упомянут в команде живого процесса")
-    recent = recently_written(path)
+    recent = recently_written(path, limit=scan_limit or RECENT_SCAN_LIMIT,
+                              seconds=_scan_seconds(scan_seconds or RECENT_SCAN_SECONDS))
     if recent is None:
         raise Skipped("Не удалось полностью проверить свежие записи")
     if path.startswith(H(".npm") + "/") and live.cmd_matches(r"(^|/)(npm|npx)(\s|$)|npm-cli\.js"):
@@ -742,6 +798,11 @@ def snapshot_open_files(attempts=LSOF_ATTEMPTS, runner=None):
             return result.stdout, True, None
     return "", False, error
 
+@functools.lru_cache(maxsize=128)
+def _compiled(pattern):
+    return re.compile(pattern)
+
+
 class Live:
     """Снимок процессов и открытых файлов — один на запуск."""
 
@@ -798,7 +859,7 @@ class Live:
     def cmd_matches(self, pattern):
         if not self.ps_ok:
             return True
-        rx = re.compile(pattern)
+        rx = _compiled(pattern)
         return any(rx.search(p[3]) for p in self.procs)
 
     def building(self):
@@ -983,11 +1044,54 @@ class Ctx:
 
 
 class Item:
-    __slots__ = ("sweep", "tier", "desc", "size", "action", "approx")
+    """key — стабильный идентификатор пункта (путь, udid, команда): описание содержит
+    счётчики и возраст и меняется между показом плана и подтверждением."""
+    __slots__ = ("sweep", "tier", "desc", "size", "action", "approx", "key")
 
-    def __init__(self, sweep, tier, desc, size, action, approx=False):
+    def __init__(self, sweep, tier, desc, size, action, approx=False, key=None):
         self.sweep, self.tier, self.desc = sweep, tier, desc
         self.size, self.action, self.approx = size, action, approx
+        self.key = key if key is not None else desc
+
+
+class GroupResult:
+    """Итог пункта из многих объектов: что удалено, что оставлено и почему."""
+    __slots__ = ("removed_bytes", "skipped", "failed", "removed")
+
+    def __init__(self, removed_bytes=0, skipped=None, failed=None, removed=0):
+        self.removed_bytes, self.removed = removed_bytes, removed
+        self.skipped, self.failed = list(skipped or []), list(failed or [])
+
+    @property
+    def completed(self):
+        return bool(self.removed or self.removed_bytes) or not (self.skipped or self.failed)
+
+
+def remove_group(members, empty_only=False):
+    """Каждый объект проверяется и удаляется отдельно: занятый или новый не срывает
+    остальных. members — [(путь, байты)]. Единственный писатель остаётся remove()."""
+    result = GroupResult()
+    for path, size in members:
+        try:
+            remove(path, empty_only=empty_only)
+        except Skipped as exc:
+            result.skipped.append(f"{short(path)}: {exc}")
+        except Refused:
+            result.skipped.append(f"{short(path)}: отказ правил безопасности")
+        except OSError as exc:
+            result.failed.append(f"{short(path)}: {exc}")
+        else:
+            result.removed += 1
+            result.removed_bytes += size
+    return result
+
+
+def order_items(items, emergency=False):
+    """Обычно safe раньше deep. В аварии — самое крупное и точное первым: бюджет
+    времени короткий, а место нужно сейчас; оценки (≈) в конце."""
+    if emergency:
+        return sorted(items, key=lambda i: (i.approx, -i.size))
+    return sorted(items, key=lambda i: (i.tier != "safe", i.approx, -i.size))
 
 
 # --- Уборки: safe -----------------------------------------------------------
@@ -1011,7 +1115,7 @@ def sweep_jobs_tmp(ctx):
             continue
         yield Item("jobs_tmp", "safe",
                    f"tmp задачи {jid} ({job['state']} {age(job['idle'])} назад)",
-                   size, lambda j=jid, p=tmp: drop_job_tmp(ctx, j, p))
+                   size, lambda j=jid, p=tmp: drop_job_tmp(ctx, j, p), key=tmp)
 
 
 def drop_job_tmp(ctx, jid, tmp):
@@ -1054,9 +1158,10 @@ def sweep_derived_orphans(ctx):
     """DerivedData, чей проект (воркtree) удалён, и недособранные остатки."""
     for d in derived_projects():
         path = d["path"]
-        if d["ws"] and os.path.exists(d["ws"]):
-            continue
-        if d["ws"]:
+        ws_state = path_state(d["ws"]) if d["ws"] else None
+        if ws_state in ("present", "unknown"):
+            continue   # «неизвестно» (нет доступа, том не подключён) — не повод удалять сборку
+        if ws_state == "missing":
             reason = f"проекта нет: {short(d['ws'])}"
         else:
             idle = ctx.now - newest_mtime(path)
@@ -1066,7 +1171,7 @@ def sweep_derived_orphans(ctx):
         if ctx.live.busy(path) or ctx.live.cmd_mentions(path):
             continue
         yield Item("derived_orphans", "safe", f"DerivedData {d['name']} — {reason}",
-                   du(path), lambda p=path: remove(p))
+                   du(path), lambda p=path: remove(p), key=path)
 
 
 def pif_dirs():
@@ -1086,7 +1191,7 @@ def sweep_pif(ctx):
     9,8 ГБ за неделю (2026-09-12). Промах кэша стоит ноль — перекомпиляции нет."""
     cutoff = ctx.now - DAY
     for pif in pif_dirs():
-        files, size = [], 0
+        files, size = [], 0   # files: [(путь, байты на диске)]
         for root, _dirs, names in os.walk(pif):
             for name in names:
                 fp = os.path.join(root, name)
@@ -1096,12 +1201,12 @@ def sweep_pif(ctx):
                     continue
                 if st.st_mtime < cutoff:
                     MEASURED_IDENTITIES[canonical(fp)] = identity(st)
-                    files.append(fp)
+                    files.append((fp, st.st_blocks * 512))
                     size += st.st_blocks * 512
         if files:
             yield Item("pif", "safe",
                        f"PIFCache старше суток: {len(files)} файлов в {short(pif)}",
-                       size, lambda fs=files: [remove(f) for f in fs])
+                       size, lambda fs=files: remove_group(fs), key=pif)
 
 
 def sweep_module_cache(ctx):
@@ -1116,14 +1221,15 @@ def sweep_module_cache(ctx):
             if e.is_dir(follow_symlinks=False) and newest_mtime(e.path) < cutoff:
                 old.append(e.path)
     if old:
-        size = sum(du(p) for p in old)
+        sizes = [du(p) for p in old]
         yield Item("module_cache", "safe",
                    f"ModuleCache.noindex: {len(old)} записей старше 2 дн.",
-                   size, lambda ps=old: [remove(p) for p in ps])
+                   sum(sizes), lambda ms=list(zip(old, sizes)): remove_group(ms), key=MODULE_CACHE)
 
 
-def _nsird_scan(cutoff, deadline=None, delete=False):
-    """Bounded batch of empty directories; the shared remover is the only writer."""
+def _nsird_scan(cutoff, deadline=None, delete=False, skips=None):
+    """Bounded batch of empty directories; the shared remover is the only writer.
+    delete + skips: отказ по одному каталогу записывается в skips, остальные удаляются."""
     old = total = 0
     try:
         with os.scandir(NSIRD_DIR) as it:
@@ -1144,7 +1250,14 @@ def _nsird_scan(cutoff, deadline=None, delete=False):
                     elif not DRY_RUN:
                         remove(e.path, empty_only=True)
                     old += 1
-                except (OSError, Skipped):
+                except Skipped as exc:
+                    if delete and skips is not None:
+                        skips.append(f"{short(e.path)}: {exc}")
+                        continue
+                    if delete:
+                        raise
+                    return old, total, False
+                except OSError:
                     if delete:
                         raise
                     return old, total, False
@@ -1167,11 +1280,14 @@ def sweep_nsird(ctx):
         return
     note = "" if complete else f" (скан за {cap} с прошёл {total} записей, всего больше)"
     # ~4 КБ метаданных на каталог — грубо; фактический эффект виден в df и iused.
+    def purge():
+        skips = []
+        done, _total, _complete = _nsird_scan(cutoff, deadline=ctx.deadline, delete=True, skips=skips)
+        return GroupResult(done * 4096, skips, [], removed=done)
+
     yield Item("nsird", "safe",
                f"{'≥' if not complete else ''}{old} пустых NSIRD_* старше суток{note}",
-               old * 4096,
-               lambda: _nsird_scan(cutoff, deadline=ctx.deadline, delete=True),
-               approx=True)
+               old * 4096, purge, approx=True, key="nsird:" + NSIRD_DIR)
 
 
 def sweep_coredevice_deltas(ctx):
@@ -1190,10 +1306,10 @@ def sweep_coredevice_deltas(ctx):
         subs.sort(key=newest_mtime, reverse=True)
         stale = [s for s in subs[2:] if newest_mtime(s) < cutoff and not ctx.live.busy(s)]
         if stale:
-            size = sum(du(s) for s in stale)
+            sizes = [du(x) for x in stale]
             yield Item("coredevice_deltas", "safe",
                        f"дельты установки {bundle} на iPhone: {len(stale)} старых (2 свежие оставлены)",
-                       size, lambda ps=stale: [remove(p) for p in ps])
+                       sum(sizes), lambda ms=list(zip(stale, sizes)): remove_group(ms), key=bdir)
 
 
 def attached_images():
@@ -1248,7 +1364,7 @@ def sweep_docker(ctx):
         yield Item("docker", "safe",
                    f"отключить образ обновления Docker {os.path.basename(img['image'])}"
                    f" (подключён {age(up)}{', файл уже удалён' if gone else ''})",
-                   size, detach)
+                   size, detach, key="detach:" + img["image"])
     if os.path.isdir(DOCKER_UPDATES):
         for name in os.listdir(DOCKER_UPDATES):
             p = os.path.join(DOCKER_UPDATES, name)
@@ -1256,11 +1372,11 @@ def sweep_docker(ctx):
                 continue   # удалится следующим запуском, после отключения образа
             if ctx.now - newest_mtime(p) > DAY and not ctx.live.busy(p):
                 yield Item("docker", "safe", f"скачанное обновление Docker {name}",
-                           du(p), lambda p=p: remove(p))
+                           du(p), lambda p=p: remove(p), key=p)
     if os.path.isdir(DOCKER_INSTALL):
         if ctx.now - newest_mtime(DOCKER_INSTALL) > 6 * HOUR and not ctx.live.busy(DOCKER_INSTALL):
             yield Item("docker", "safe", "недокачанная копия Docker.app (com.docker.install/in_progress)",
-                       du(DOCKER_INSTALL), lambda: remove(DOCKER_INSTALL))
+                       du(DOCKER_INSTALL), lambda: remove(DOCKER_INSTALL), key=DOCKER_INSTALL)
 
 
 def sweep_tool_caches(ctx):
@@ -1270,7 +1386,7 @@ def sweep_tool_caches(ctx):
         size = du(npm_cache)
         if size > 100 * MB:
             yield Item("tool_caches", "safe", "кэш npm (~/.npm/_cacache)", size,
-                       lambda: remove(npm_cache))
+                       lambda: remove(npm_cache), key=npm_cache)
     npx = H(".npm/_npx")
     if os.path.isdir(npx):
         for h in os.listdir(npx):
@@ -1282,7 +1398,7 @@ def sweep_tool_caches(ctx):
                 size = du(p)
                 if size > 20 * MB:
                     yield Item("tool_caches", "safe", f"npx-пакет {h} (не запущен, >3 дн.)",
-                               size, lambda p=p: remove(p))
+                               size, lambda p=p: remove(p), key=p)
     for label, p, min_age in [
         ("VS Code: кэш VSIX расширений", H("Library/Application Support/Code/CachedExtensionVSIXs"), DAY),
         ("VS Code: остатки автообновления (ShipIt)", H("Library/Caches/com.microsoft.VSCode.ShipIt"), DAY),
@@ -1291,31 +1407,52 @@ def sweep_tool_caches(ctx):
         if os.path.isdir(p) and ctx.now - newest_mtime(p) > min_age and not ctx.live.busy(p):
             size = du(p)
             if size > 50 * MB:
-                yield Item("tool_caches", "safe", label, size, lambda p=p: remove(p))
+                yield Item("tool_caches", "safe", label, size, lambda p=p: remove(p), key=p)
     if os.path.isdir(DEVICE_SUPPORT):
         vers = sorted((os.path.join(DEVICE_SUPPORT, v) for v in os.listdir(DEVICE_SUPPORT)),
                       key=newest_mtime, reverse=True)
         for v in vers[2:]:
             yield Item("tool_caches", "safe", f"символы старой iOS {os.path.basename(v)}",
-                       du(v), lambda p=v: remove(p))
-    raw = run(["xcrun", "simctl", "list", "devices", "unavailable", "-j"], timeout=60)
-    if raw:
-        try:
-            devs = [d for ds in json.loads(raw).get("devices", {}).values() for d in ds]
-        except ValueError:
-            devs = []
-        if devs and ctx.deep:
-            size = sum(du(os.path.join(SIM_DEVICES, d.get("udid", "-"))) for d in devs)
+                       du(v), lambda p=v: remove(p), key=v)
+    yield from sweep_unavailable_sims(ctx)
 
-            def delete_unavailable():
-                if not DRY_RUN:
-                    for d in devs:
-                        udid = d.get("udid", "")
-                        sim_still_idle(udid, os.path.join(SIM_DEVICES, udid))
-                        checked_run(["xcrun", "simctl", "delete", udid], timeout=120)
-            yield Item("tool_caches", "safe",
-                       f"симуляторы без рантайма: {len(devs)} (simctl delete unavailable)",
-                       size, delete_unavailable)
+
+def sweep_unavailable_sims(ctx):
+    """Симуляторы без рантайма — только в deep, и simctl зовётся только тогда."""
+    if not ctx.deep:
+        return
+    raw = run(["xcrun", "simctl", "list", "devices", "unavailable", "-j"], timeout=60)
+    if not raw:
+        return
+    try:
+        devs = [d for ds in json.loads(raw).get("devices", {}).values() for d in ds]
+    except ValueError:
+        return
+    if not devs:
+        return
+    sizes = [du(os.path.join(SIM_DEVICES, d.get("udid", "-"))) for d in devs]
+
+    def delete_unavailable():
+        result = GroupResult()
+        if DRY_RUN:
+            return result
+        for d, size in zip(devs, sizes):
+            udid = d.get("udid", "")
+            try:
+                sim_still_idle(udid, os.path.join(SIM_DEVICES, udid))
+                checked_run(["xcrun", "simctl", "delete", udid], timeout=120)
+            except (Skipped, Refused) as exc:
+                result.skipped.append(f"{udid}: {exc}")
+            except RuntimeError as exc:
+                result.failed.append(f"{udid}: {exc}")
+            else:
+                result.removed += 1
+                result.removed_bytes += size
+        return result
+
+    yield Item("tool_caches", "deep",
+               f"симуляторы без рантайма: {len(devs)} (simctl delete unavailable)",
+               sum(sizes), delete_unavailable, key="simctl:unavailable")
 
 
 def _find_bin(name):
@@ -1341,7 +1478,7 @@ def _cmd_action(args, timeout=900, targets=()):
                 raise Skipped("Пакетный менеджер сейчас работает")
             for target in targets:
                 if not second_key(target): raise Refused("Защищённый кэш пакетного менеджера")
-                last_look(target)
+                last_look(target, scan_limit=PKG_SCAN_LIMIT, scan_seconds=PKG_SCAN_SECONDS)
             checked_run(args, timeout=timeout, env=env)
     return act
 
@@ -1356,14 +1493,16 @@ def sweep_pkg_prune(ctx):
             if size > 500 * MB:
                 yield Item("pkg_prune", "safe",
                            f"pnpm store prune (склад {fmt(size)}, уйдут пакеты без ссылок)",
-                           size // 3, _cmd_action([pnpm, "store", "prune"], targets=[store]), approx=True)
+                           size // 3, _cmd_action([pnpm, "store", "prune"], targets=[store]), approx=True,
+                           key="pnpm store prune")
     uv = _find_bin("uv")
     uv_cache = H(".cache/uv")
     if uv and os.path.isdir(uv_cache) and not ctx.live.cmd_matches(r"(^|/)uvx?(\s|$)"):
         size = du(uv_cache)
         if size > 300 * MB:
             yield Item("pkg_prune", "safe", f"uv cache prune (кэш {fmt(size)})",
-                       size // 3, _cmd_action([uv, "cache", "prune"], targets=[uv_cache]), approx=True)
+                       size // 3, _cmd_action([uv, "cache", "prune"], targets=[uv_cache]), approx=True,
+                       key="uv cache prune")
     for brew in ("/opt/homebrew/bin/brew", "/usr/local/bin/brew"):
         if not os.path.exists(brew) or ctx.live.cmd_matches(r"(^|/)brew\s"):
             continue
@@ -1375,7 +1514,8 @@ def sweep_pkg_prune(ctx):
         size = float(m.group(1)) * {"KB": 1024, "MB": MB, "GB": GB}[m.group(2)]
         if size > 50 * MB:
             yield Item("pkg_prune", "safe", f"brew cleanup ({os.path.dirname(os.path.dirname(brew))})",
-                       int(size), _cmd_action([brew, "cleanup", "--prune=14"], targets=[H("Library/Caches/Homebrew")]))
+                       int(size), _cmd_action([brew, "cleanup", "--prune=14"], targets=[H("Library/Caches/Homebrew")]),
+                       key="brew cleanup " + brew)
 
 
 # --- Уборки: deep ----------------------------------------------------------
@@ -1385,7 +1525,7 @@ def sweep_derived_idle(ctx):
     общим складом SPM), но место — 3–5 ГБ на каждый воркtree."""
     for d in derived_projects():
         ws, path = d["ws"], d["path"]
-        if not (ws and os.path.exists(ws)):
+        if not ws or path_state(ws) != "present":
             continue
         idle = ctx.now - d["accessed"] if d["accessed"] else None
         wt = worktree_of(os.path.realpath(ws))
@@ -1401,7 +1541,7 @@ def sweep_derived_idle(ctx):
         if ctx.live.busy(path) or ctx.live.cmd_mentions(path):
             continue
         yield Item("derived_idle", "deep", f"DerivedData {d['name']} — {reason}",
-                   du(path), lambda p=path: remove(p))
+                   du(path), lambda p=path: remove(p), key=path)
 
 
 def sweep_sims(ctx):
@@ -1455,7 +1595,8 @@ def sweep_sims(ctx):
                     if not DRY_RUN:
                         sim_still_idle(udid, path)
                         checked_run(["xcrun", "simctl", "delete", udid], timeout=120)
-                yield Item("sims", "deep", f"удалить симулятор «{name}» — {why}", size, delete)
+                yield Item("sims", "deep", f"удалить симулятор «{name}» — {why}", size, delete,
+                           key="delete:" + udid)
             else:
                 if not ERASE_IDLE_SIMS or idle < HOUR:
                     continue
@@ -1469,7 +1610,7 @@ def sweep_sims(ctx):
                         checked_run(["xcrun", "simctl", "erase", udid], timeout=120)
                 yield Item("sims", "deep",
                            f"стереть общий симулятор «{name}» (устройство остаётся, приложение ставить заново)",
-                           size, erase)
+                           size, erase, key="erase:" + udid)
 
 
 def sim_still_idle(udid, path):
@@ -1493,15 +1634,6 @@ def sim_still_idle(udid, path):
         raise Skipped("симулятор использует живой процесс")
 
 
-def sweep_spm(ctx):
-    """Дубли SPM-чекаутов (крупные SDK — гигабайты на копию) сводятся к общему
-    складу из config.json → spm_store: копия удаляется, на её месте симлинк."""
-    # Version/dirty-state equivalence across package checkouts is not proven.
-    # Keep duplicates until that contract can be verified; do not relink blindly.
-    return
-    yield  # retained generator contract; no relinking action
-
-
 def sweep_worktree_caches(ctx):
     """Сборочные кэши в воркtree без активности сутки: Packages/*/.build (крупные
     SDK — до нескольких ГБ) и node_modules. Сам воркtree, ветка и
@@ -1523,7 +1655,7 @@ def sweep_worktree_caches(ctx):
                 yield Item("worktree_caches", "deep",
                            f"{os.path.basename(repo)}/{os.path.basename(wt)}: {os.path.relpath(c, wt)}"
                            f" (воркtree без активности {age(ctx.now - last)})",
-                           size, lambda p=c: remove(p))
+                           size, lambda p=c: remove(p), key=c)
 
 
 # Порядок = порядок исполнения. В --emergency сначала самое крупное и быстрое.
@@ -1545,7 +1677,7 @@ SWEEPS = [
 ]
 EMERGENCY_ORDER = ["jobs_tmp", "derived_orphans", "sims", "derived_idle", "pif",
                    "docker", "coredevice_deltas", "worktree_caches", "module_cache",
-                   "spm_dedupe", "tool_caches", "nsird"]
+                   "tool_caches", "nsird"]
 
 
 def collect(ctx, only=None, skip=None, quiet=False):
@@ -1578,7 +1710,7 @@ def collect(ctx, only=None, skip=None, quiet=False):
             ctx.failed.append(f"{name}: не удалось построить план")
             if not quiet:
                 print(f"  ! уборка {name} упала при планировании: {exc}", file=sys.stderr)
-    return sorted(items, key=lambda i: (i.tier != "safe", i.approx, -i.size))
+    return order_items(items, ctx.emergency)
 
 
 def print_plan(items, ctx):
@@ -1604,7 +1736,7 @@ def plan_summary(ctx, items):
         "updated_epoch": time.time(), "deep": ctx.deep,
         "safe_bytes": sum(i.size for i in items if i.tier == "safe"),
         "deep_bytes": sum(i.size for i in items if i.tier == "deep"),
-        "items": [{"sweep": i.sweep, "tier": i.tier, "description": i.desc,
+        "items": [{"sweep": i.sweep, "tier": i.tier, "description": i.desc, "key": i.key,
                    "bytes": i.size, "approximate": i.approx,
                    "rebuild": "Полная пересборка или повторная установка" if i.tier == "deep" else "Кэш пересоздаётся"}
                   for i in items],
@@ -1619,6 +1751,28 @@ def consume_plan(plan_id, request):
         raise Refused("План устарел или изменился — выполните проверку снова")
     os.unlink(os.path.join(STATE_DIR, "pending-plan.json"))
     return plan
+
+
+def filter_approved(ctx, items, approved_plan):
+    """Только показанные пользователю пункты — по ключу (описание дрейфует). Планы
+    без ключей (старые) сверяются по описанию."""
+    approved = set()
+    for entry in approved_plan["items"]:
+        if entry.get("key"):
+            approved.add((entry["sweep"], "key", entry["key"]))
+        else:
+            approved.add((entry["sweep"], "desc", entry["description"]))
+    fresh = []
+    for item in items:
+        if (item.sweep, "key", item.key) in approved or (item.sweep, "desc", item.desc) in approved:
+            fresh.append(item)
+        else:
+            ctx.skipped.append(item.desc + ": отсутствует в подтверждённом плане")
+    return fresh
+
+
+def _summarize(kind, messages):
+    return f"{kind} {len(messages)}: {messages[0]}" + (" …" if len(messages) > 1 else "")
 
 
 def log_run(ctx, results, free_after):
@@ -1661,9 +1815,17 @@ def apply_items(ctx, items, quiet=False):
             if not quiet:
                 print("  … бюджет времени исчерпан, остальное — следующим запуском")
             break
+        credited = i.size
         try:
-            i.action()
+            outcome = i.action()
             ok = True
+            if isinstance(outcome, GroupResult):
+                credited = outcome.removed_bytes
+                if outcome.skipped:
+                    ctx.skipped.append(f"{i.desc}: " + _summarize("пропущено", outcome.skipped))
+                if outcome.failed:
+                    ctx.failed.append(f"{i.desc}: " + _summarize("ошибок", outcome.failed))
+                ok = outcome.completed
         except Skipped as exc:
             ok = False
             ctx.skipped.append(f"{i.desc}: {exc}")
@@ -1681,9 +1843,9 @@ def apply_items(ctx, items, quiet=False):
                 print(f"  ✗ {i.desc}: {exc}")
         if ok:
             ctx.completed_items += 1
-            results[i.sweep] = results.get(i.sweep, 0) + i.size
+            results[i.sweep] = results.get(i.sweep, 0) + credited
             if not quiet:
-                print(f"  ✓ {fmt(i.size):>9}  {i.desc}")
+                print(f"  ✓ {fmt(credited):>9}  {i.desc}")
     return results
 
 
@@ -1937,7 +2099,6 @@ SWEEP_LABELS = {
     "pkg_prune": "brew/pnpm/uv",
     "derived_idle": "сборки неактивных воркtree",
     "sims": "симуляторы мёртвых задач",
-    "spm_dedupe": "дубли SPM-чекаутов",
     "worktree_caches": ".build/node_modules неактивных воркtree",
     "nsird": "пустые NSIRD_*",
 }
@@ -1986,7 +2147,7 @@ def dead_translocated(procs):
         if ppid != 1 or et < HOUR:
             continue
         m = TRANSLOC_RX.search(cmd)
-        if m and not os.path.exists(m.group(1)):
+        if m and path_state(m.group(1)) == "missing":
             found.append((pid, et, cmd))
     return found
 
@@ -2128,6 +2289,11 @@ class Lock:
             self.fh = None
             return False
 
+    def release(self):
+        if self.fh is not None:
+            self.fh.close()   # закрытие снимает flock
+            self.fh = None
+
 
 def add_sample(state, now, free):
     samples = [s for s in state.get("samples", []) if now - s[0] <= SAMPLE_KEEP]
@@ -2247,7 +2413,41 @@ def headline(level, free, rate, act, auto=True):
     return f"Свободно {f} — всё в порядке"
 
 
+def is_diskpulse_running():
+    """Приложение запущено И разбирает очередь: по свежести heartbeat, а не по pgrep
+    (зависшее приложение или без права на уведомления очередь не опустошит)."""
+    try:
+        return abs(time.time() - os.stat(HEARTBEAT).st_mtime) < HEARTBEAT_FRESH
+    except OSError:
+        return False
+
+
+def _enqueue_notification(title, text):
+    """Чтение-изменение-запись очереди под flock: engine, watch и приложение не теряют записей."""
+    import fcntl
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(NOTIFY_LOCK, "a+") as lock_file:
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    return False
+                time.sleep(0.02)
+        queue = _read_json(NOTIFY_QUEUE, [])
+        queue.append({"id": uuid.uuid4().hex, "title": title, "text": text, "ts": time.time()})
+        return _write_atomic(NOTIFY_QUEUE, json.dumps(queue[-10:], ensure_ascii=False))
+
+
 def notify(title, text):
+    if is_diskpulse_running():
+        try:
+            if _enqueue_notification(title, text):
+                return
+        except Exception:
+            pass
     run(["osascript", "-e", "on run argv", "-e",
          "display notification (item 2 of argv) with title (item 1 of argv)",
          "-e", "end run", title, text], timeout=10, any_code=True)
@@ -2270,8 +2470,9 @@ def maybe_notify(state, level, head, now):
         state["notified"] = {"ts": int(now), "level": level}
 
 
-def write_status(state, free, rate, level, eta_h, act, note=None, running=None):
+def write_status(state, free, rate, level, eta_h, act, note=None, running=None, persist=True):
     now = time.time()
+    cfg = config()
     try:
         total = shutil.disk_usage(DATA_VOLUME if os.path.isdir(DATA_VOLUME) else HOME).total
     except OSError:
@@ -2293,18 +2494,19 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None):
         "thresholds_gb": {"critical": EMERGENCY_GB, "low": THRESHOLD_GB, "ok": WATCH_OK_GB},
         "activity": act,
         "advice": tips,
-        "note": "Настройки повреждены — очистка запрещена" if config().get("invalid") else note,
+        "note": "Настройки повреждены — очистка запрещена" if cfg.get("invalid") else note,
         "running": running,
         "last_clean": last,
         "history": state.get("history", [])[-10:],
         "cooldown_s": state.get("cooldown", CLEAN_COOLDOWN),
-        "auto": {"installed": agent, "interval_s": 300, "notify": config().get("notify", True),
-                 "deep": config().get("auto_deep", False),
-                 "emergency_deep": config().get("emergency_deep", True)},
+        "auto": {"installed": agent, "interval_s": 300, "notify": cfg.get("notify", True),
+                 "deep": cfg.get("auto_deep", False),
+                 "emergency_deep": cfg.get("emergency_deep", True)},
         "files": {"status": short(STATUS), "report": short(REPORT), "log": short(LOG)},
     }
-    _write_atomic(STATUS, json.dumps(status, ensure_ascii=False, indent=1))
-    _write_atomic(REPORT, render_report(status))
+    if persist:
+        _write_atomic(STATUS, json.dumps(status, ensure_ascii=False, indent=1))
+        _write_atomic(REPORT, render_report(status))
     return status
 
 
@@ -2376,7 +2578,7 @@ def record_clean(state, ctx, results, free_after, trigger, killed):
     return rec
 
 
-def refresh_status(state, note=None, running=None, procs=None, jobs=None):
+def refresh_status(state, note=None, running=None, procs=None, jobs=None, persist=True):
     now = time.time()
     free = free_bytes()
     add_sample(state, now, free)
@@ -2385,10 +2587,27 @@ def refresh_status(state, note=None, running=None, procs=None, jobs=None):
     act = activity_snapshot(procs if procs is not None else ps_procs(),
                             jobs if jobs is not None else load_jobs())
     head = headline(level, free, rate, act)
-    maybe_notify(state, level, head, now)
-    state["level"] = level
-    save_state(state)
-    return write_status(state, free, rate, level, eta_h, act, note=note, running=running)
+    if persist:
+        maybe_notify(state, level, head, now)
+        state["level"] = level
+        save_state(state)
+    return write_status(state, free, rate, level, eta_h, act, note=note, running=running, persist=persist)
+
+
+def status_snapshot():
+    """Свежий статус без гонки с чисткой. Пока кто-то чистит (держит блокировку), его
+    статус — единственный источник правды: читаем файл и ничего не пишем, иначе
+    `status` стирает «идёт чистка» и откатывает state.json старой копией."""
+    lock = Lock()
+    if lock.acquire():
+        try:
+            return refresh_status(load_state())
+        finally:
+            lock.release()
+    cached = _read_json(STATUS, {})
+    if cached.get("headline") and isinstance(cached.get("activity"), dict):
+        return cached
+    return refresh_status(load_state(), persist=False)
 
 
 def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
@@ -2407,12 +2626,7 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
     MEASURED_IDENTITIES.clear()
     items = list(cache_items(ctx, cache_paths)) if cache_paths is not None else collect(ctx, only=only, skip=skip, quiet=quiet)
     if approved_plan is not None:
-        approved = {(i["sweep"], i["description"]) for i in approved_plan["items"]}
-        fresh = []
-        for item in items:
-            if (item.sweep, item.desc) in approved: fresh.append(item)
-            else: ctx.skipped.append(item.desc + ": отсутствует в подтверждённом плане")
-        items = fresh
+        items = filter_approved(ctx, items, approved_plan)
         # Use identities from the displayed plan, not identities of replacement objects.
         APPROVED_IDENTITIES = {p: tuple(v) for p, v in approved_plan.get("identities", {}).items()}
         MEASURED_IDENTITIES.update(APPROVED_IDENTITIES)
@@ -2432,11 +2646,11 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
 
 def watch():
     """Один тик launchd. Дёшево, когда чистить не нужно."""
-    state = load_state()
-    now = time.time()
     lock = Lock()
     if not lock.acquire():
         return   # чистит кто-то другой; его статус и так свежий
+    state = load_state()   # только под блокировкой: иначе читаем состояние до чужой записи
+    now = time.time()
     free = free_bytes()
     probe = dict(state)   # замер в сам state положит refresh_status
     add_sample(probe, now, free)
@@ -2470,19 +2684,147 @@ def watch():
 # зависимостей и симуляторы не запускаются: хук выходит с кодом 2, и агент
 # получает объяснение вместо ENOSPC посреди сборки. Остальные команды идут.
 
-HEAVY_RX = re.compile(
-    r"(?:^|[\s;&|(`])(?:"
-    r"xcodebuild\b|"
-    r"swift\s+(?:build|test|package\s+(?:resolve|update))\b|"
-    r"docker\s+(?:build|pull|compose\s+(?:up|build|pull))\b|"
-    r"(?:npm|pnpm|yarn|bun)\s+(?:i|install|ci|add)\b|"
-    r"pod\s+install\b|"
-    r"cargo\s+(?:build|test|install)\b|"
-    r"\./gradlew\b|gradle\s|"
-    r"xcrun\s+simctl\s+(?:create|clone|boot|install)\b|"
-    r"fastlane\s|"
-    r"brew\s+(?:install|upgrade)\b"
-    r")")
+_ASSIGN_RX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_WRAPPERS = {"sudo", "env", "time", "nice", "nohup", "command", "exec", "builtin", "caffeinate",
+             "arch", "stdbuf", "unbuffer"}
+_FLAG_WITH_VALUE = {"-n", "-u", "-g", "-C"}
+_SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+_LEADING = {"{", "!", "if", "then", "else", "elif", "do", "while", "until"}
+_XCODEBUILD_LIGHT = {"-version", "-showsdks", "-list", "-help", "-usage", "-showBuildSettings",
+                     "-showdestinations", "-showTestPlans"}
+_JS_INSTALL = {"i", "install", "ci", "add"}
+_JS_OTHER = {"run", "run-script", "exec", "help", "view", "info", "why", "explain", "ls", "list",
+             "config", "cache", "test", "start", "dlx", "x"}
+
+
+def _command_segments(command):
+    """Простые команды строки: список argv без кавычек. Разделители внутри кавычек не
+    делят; незакрытая кавычка и висящий `\\` не ломают разбор (guard не вправе падать)."""
+    segments, words, buf = [], [], []
+    state = {"in_word": False}
+    quote = None
+
+    def flush_word():
+        if state["in_word"]:
+            words.append("".join(buf))
+            buf.clear()
+            state["in_word"] = False
+
+    def flush_segment():
+        flush_word()
+        if words:
+            segments.append(list(words))
+            words.clear()
+
+    i, n = 0, len(command)
+    while i < n:
+        ch = command[i]
+        if quote:
+            if ch == quote:
+                quote = None
+            elif ch == "\\" and quote == '"' and i + 1 < n:
+                i += 1
+                buf.append(command[i])
+            else:
+                buf.append(ch)
+        elif ch in "'\"":
+            quote = ch
+            state["in_word"] = True
+        elif ch == "\\":
+            if i + 1 < n:
+                i += 1
+                buf.append(command[i])
+                state["in_word"] = True
+        elif ch in " \t":
+            flush_word()
+        elif ch in ";&|()`\n":
+            flush_segment()
+        elif ch == "$" and command[i + 1:i + 2] == "(":
+            flush_segment()
+            i += 1
+        elif ch == "#" and not state["in_word"]:
+            break
+        else:
+            buf.append(ch)
+            state["in_word"] = True
+        i += 1
+    flush_segment()
+    return segments
+
+
+def _heavy_argv(argv, depth=0):
+    """Название тяжёлой команды или None. Смотрит на позицию команды, а не на любое упоминание."""
+    i = 0
+    while i < len(argv):
+        word = argv[i]
+        base = os.path.basename(word)
+        if _ASSIGN_RX.match(word) or word in _LEADING:
+            i += 1
+        elif base in _WRAPPERS:
+            i += 1
+            while i < len(argv) and (argv[i].startswith("-") or _ASSIGN_RX.match(argv[i])):
+                i += 2 if (argv[i] in _FLAG_WITH_VALUE and base in ("nice", "sudo")) else 1
+        else:
+            break
+    argv = argv[i:]
+    if not argv:
+        return None
+    name, rest = os.path.basename(argv[0]), argv[1:]
+    sub = [a for a in rest if not a.startswith("-")]
+    first = sub[0] if sub else None
+    if name in _SHELLS and depth < 3:
+        for j, arg in enumerate(rest):
+            if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:] and j + 1 < len(rest):
+                return heavy_command(rest[j + 1], depth + 1)
+        return None
+    if name == "eval" and depth < 3:
+        return heavy_command(" ".join(rest), depth + 1)
+    if name == "xcodebuild":
+        return None if any(a in _XCODEBUILD_LIGHT for a in rest) else "xcodebuild"
+    if name == "swift":
+        if first in ("build", "test"):
+            return f"swift {first}"
+        if first == "package" and len(sub) > 1 and sub[1] in ("resolve", "update"):
+            return f"swift package {sub[1]}"
+        return None
+    if name == "docker":
+        if first in ("build", "pull"):
+            return f"docker {first}"
+        if first == "compose" and len(sub) > 1 and sub[1] in ("up", "build", "pull"):
+            return f"docker compose {sub[1]}"
+        return None
+    if name == "docker-compose":
+        return f"docker-compose {first}" if first in ("up", "build", "pull") else None
+    if name in ("npm", "pnpm", "yarn", "bun"):
+        if first in _JS_OTHER:
+            return None
+        for word in sub[:2]:
+            if word in _JS_INSTALL:
+                return f"{name} {word}"
+        return None
+    if name == "pod":
+        return "pod install" if first == "install" else None
+    if name == "cargo":
+        return f"cargo {first}" if first in ("build", "test", "install") else None
+    if name in ("gradlew", "gradle"):
+        return name
+    if name == "fastlane":
+        return "fastlane"
+    if name == "brew":
+        return f"brew {first}" if first in ("install", "upgrade") else None
+    if name == "simctl":
+        return f"simctl {first}" if first in ("create", "clone", "boot", "install") else None
+    if name == "xcrun" and depth < 3:
+        return _heavy_argv(sub, depth + 1) if sub else None
+    return None
+
+
+def heavy_command(command, depth=0):
+    for argv in _command_segments(command):
+        found = _heavy_argv(argv, depth)
+        if found:
+            return found
+    return None
 
 
 def guard_verdict(command, free, cfg):
@@ -2493,10 +2835,9 @@ def guard_verdict(command, free, cfg):
         limit_gb = GUARD_GB
     if not command or free is None or limit_gb <= 0 or free >= limit_gb * GB:
         return None
-    m = HEAVY_RX.search(command)
-    if not m:
+    what = heavy_command(command)
+    if not what:
         return None
-    what = m.group(0).strip(" ;&|(`")
     return (f"diskcare guard: свободно {fmt(free)} — меньше {limit_gb:g} ГБ. "
             f"«{what}» не запускаю: тяжёлая команда съест последнее место, и упадут "
             f"все сборки и сессии. Сначала `diskcare.py clean --emergency`, затем "
@@ -2554,7 +2895,7 @@ def main():
         watch()
         return
     if args.cmd == "status":
-        status = refresh_status(load_state())
+        status = status_snapshot()
         if args.json:
             print(json.dumps(status, ensure_ascii=False, indent=1))
         else:

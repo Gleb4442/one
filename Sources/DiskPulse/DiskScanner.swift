@@ -68,7 +68,8 @@ public final class DiskScanner: @unchecked Sendable {
         if useCache, let cached, Date().timeIntervalSince(cached.measuredAt) < 300 { return cached }
         var logical: Int64 = 0, allocated: Int64 = 0
         var complete = true, count = 0
-        var seen = Set<String>()
+        // Дубликаты возможны только у файлов с несколькими жёсткими ссылками.
+        var seen = Set<InodeKey>()
         let deadline = ProcessInfo.processInfo.systemUptime + 2
         path.withCString { cStr in
             var pArray: [UnsafeMutablePointer<CChar>?] = [UnsafeMutablePointer(mutating: cStr), nil]
@@ -91,8 +92,7 @@ public final class DiskScanner: @unchecked Sendable {
                     case FTS_F:
                         guard let ptr = node.pointee.fts_statp else { complete = false; continue }
                         let st = ptr.pointee
-                        let key = "\(st.st_dev):\(st.st_ino)"
-                        if seen.insert(key).inserted {
+                        if st.st_nlink <= 1 || seen.insert(InodeKey(dev: st.st_dev, ino: st.st_ino)).inserted {
                             logical += st.st_size
                             allocated += Int64(st.st_blocks) * 512
                         }
@@ -109,6 +109,8 @@ public final class DiskScanner: @unchecked Sendable {
         return result
     }
 
+    private struct InodeKey: Hashable { let dev: Int32; let ino: UInt64 }
+
     public func calculateFolderSize(at path: String) -> Int64 {
         measureFolder(at: path).allocatedBytes
     }
@@ -118,9 +120,11 @@ public final class DiskScanner: @unchecked Sendable {
         let numPids = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
         guard numPids > 0 else { return [] }
         
-        var pids = [pid_t](repeating: 0, count: Int(numPids) / MemoryLayout<pid_t>.size)
+        // Запас: процессы, появившиеся между двумя вызовами, иначе обрезали бы список.
+        var pids = [pid_t](repeating: 0, count: Int(numPids) / MemoryLayout<pid_t>.size + 64)
         let bytesRead = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids, Int32(MemoryLayout<pid_t>.size * pids.count))
         guard bytesRead > 0 else { return [] }
+        pids = Array(pids.prefix(Int(bytesRead) / MemoryLayout<pid_t>.size))
         
         var list: [(pid: pid_t, name: String, rss: UInt64, executable: String)] = []
         var nameBuffer = [CChar](repeating: 0, count: 1024)

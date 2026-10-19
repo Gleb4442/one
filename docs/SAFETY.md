@@ -36,7 +36,9 @@ python3 Engine/tests/test_safety.py       # the safety rules, in a sandbox
 - All cache buttons use the same engine and lock as background cleanup. Failure to open or acquire the lock forbids deletion.
 - An existing malformed or unreadable configuration forbids cleanup. Missing configuration uses conservative defaults. Changed configuration invalidates the preview.
 - Every application cleanup has a fresh, single-use preview. Confirmation expires after two minutes. The engine recomputes candidates and excludes new groups and changed identities.
-- Freshness traversal that reaches its time/node limit, encounters an unreadable entry or another filesystem returns unknown, not safe.
+- Freshness traversal that reaches its time/node limit (300 000 entries / 12 s; package-manager stores 3 000 000 / 60 s), encounters an unreadable entry or another filesystem returns unknown, not safe.
+- A path counts as missing only when the system says so (ENOENT, readable parent). Permission errors, I/O errors and unmounted volumes are unknown: build folders of such projects stay.
+- Objects in a group (many files in one item) are checked and removed one by one. A refused or busy member is reported and kept; it never cancels the others.
 - Parent directories are opened component by component with `O_NOFOLLOW`. Deletion checks device/inode/type and never crosses a mount or follows symlinks. A final symlink is unlinked as a link.
 - Cleanup never terminates processes automatically. A separate confirmed action checks the current user and a kernel start-time/command token before SIGTERM. A signal request does not guarantee the process has exited.
 - Failures and skips are included in history. Removal may be partial; a failed group is excluded from the completed estimate. Free-space change is an observation and can include unrelated writers.

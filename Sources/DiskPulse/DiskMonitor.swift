@@ -1,6 +1,13 @@
 import SwiftUI
 import AppKit
 
+/// Единые пороги цвета и значка (раньше три копии чисел в health/statusColor/statusIcon).
+/// Уровни движка (20 ГБ — «мало», 3 ГБ — авария) независимы: это только вид меню-бара.
+public enum DiskThresholds {
+    public static let okGB = 30.0
+    public static let criticalGB = 15.0
+}
+
 public struct DiskHealthInfo {
     public let title: String
     public let subtitle: String
@@ -39,6 +46,9 @@ public final class DiskMonitor: ObservableObject {
     public let care = DiskCareBridge()
     
     public var dashboardVisible = false
+    /// Вкладки браузера читает osascript (до 15 с на браузер): без явной просьбы — не чаще раза в 45 с.
+    public static let tabsRefreshInterval: TimeInterval = 45
+    private var lastTabsScan = Date.distantPast
     private var pollTask: Task<Void, Never>?
     
     public init() {
@@ -57,6 +67,7 @@ public final class DiskMonitor: ObservableObject {
                 try? await Task.sleep(nanoseconds: 3_000_000_000) // 3 seconds
                 guard let self = self else { break }
                 self.refreshQuickStats()
+                PulseNotificationManager.shared.drainQueue()
                 counter += 1
                 // Expensive scans only while visible; low space gets a shorter interval.
                 let interval = self.diskInfo.freeBytes < 20 * 1024 * 1024 * 1024 ? 10 : 20
@@ -76,15 +87,17 @@ public final class DiskMonitor: ObservableObject {
         }
     }
     
-    public func refreshFullScan() {
+    public func refreshFullScan(forceTabs: Bool = false) {
         guard !isScanning else { return }
         isScanning = true
+        let reuseTabs = !forceTabs && Date().timeIntervalSince(lastTabsScan) < Self.tabsRefreshInterval
+        let cachedTabs = webTabs
         
         Task.detached(priority: .userInitiated) {
             let disk = DiskScanner.shared.getDiskInfo()
             let swap = DiskScanner.shared.getSwapInfo()
             let appsList = DiskScanner.shared.scanApps()
-            let tabsList = DiskScanner.shared.scanWebTabs()
+            let tabsList = reuseTabs ? cachedTabs : DiskScanner.shared.scanWebTabs()
             let devList = DiskScanner.shared.scanDeveloperCaches()
             let procsList = DiskScanner.shared.scanTopHeavyProcesses()
             
@@ -93,6 +106,7 @@ public final class DiskMonitor: ObservableObject {
                 self.swapInfo = swap
                 self.apps = appsList
                 self.webTabs = tabsList
+                if !reuseTabs { self.lastTabsScan = Date() }
                 self.devCaches = devList
                 self.topProcesses = procsList
                 self.isScanning = false
@@ -105,27 +119,27 @@ public final class DiskMonitor: ObservableObject {
     public var health: DiskHealthInfo {
         let freeGB = Double(diskInfo.freeBytes) / (1024 * 1024 * 1024)
         if diskInfo.totalBytes == 0 {
-            return DiskHealthInfo(title: "Нет данных о диске", subtitle: "Не удалось прочитать ёмкость тома. Повторите обновление.", color: .secondary, icon: "questionmark.circle", freeGB: 0)
-        } else if freeGB >= 30.0 {
+            return DiskHealthInfo(title: L("Нет данных о диске"), subtitle: L("Не удалось прочитать ёмкость тома. Повторите обновление."), color: .secondary, icon: "questionmark.circle", freeGB: 0)
+        } else if freeGB >= DiskThresholds.okGB {
             return DiskHealthInfo(
-                title: "Диск в порядке",
-                subtitle: "Свободно достаточно места для обычной работы.",
+                title: L("Диск в порядке"),
+                subtitle: L("Свободно достаточно места для обычной работы."),
                 color: .green,
                 icon: "checkmark.circle.fill",
                 freeGB: freeGB
             )
-        } else if freeGB >= 15.0 {
+        } else if freeGB >= DiskThresholds.criticalGB {
             return DiskHealthInfo(
-                title: "Память поджимает",
-                subtitle: "Запас места уменьшается. Для крупных сборок потребуется больше.",
+                title: L("Память поджимает"),
+                subtitle: L("Запас места уменьшается. Для крупных сборок потребуется больше."),
                 color: .orange,
                 icon: "exclamationmark.triangle.fill",
                 freeGB: freeGB
             )
         } else {
             return DiskHealthInfo(
-                title: "Критически мало места!",
-                subtitle: "Запас мал. Проверьте план очистки и текущие сборки.",
+                title: L("Критически мало места!"),
+                subtitle: L("Запас мал. Проверьте план очистки и текущие сборки."),
                 color: .red,
                 icon: "exclamationmark.octagon.fill",
                 freeGB: freeGB
@@ -139,7 +153,7 @@ public final class DiskMonitor: ObservableObject {
     }
 
     public var safeReclaimableFormatted: String {
-        safeReclaimableBytes.map { "≈" + DiskCareBridge.bytes($0) } ?? "Нужен свежий план"
+        safeReclaimableBytes.map { "≈" + DiskCareBridge.bytes($0) } ?? L("Нужен свежий план")
     }
 
     // MARK: - Safe 1-Click Clean All
@@ -159,9 +173,9 @@ public final class DiskMonitor: ObservableObject {
     
     public var statusColor: Color {
         let freeGB = Double(diskInfo.freeBytes) / (1024 * 1024 * 1024)
-        if freeGB < 15 {
+        if freeGB < DiskThresholds.criticalGB {
             return .red
-        } else if freeGB < 30 {
+        } else if freeGB < DiskThresholds.okGB {
             return .orange
         } else {
             return .green
@@ -173,7 +187,7 @@ public final class DiskMonitor: ObservableObject {
         if care.isBusy {
             return "sparkles"
         }
-        if freeGB < 15 || ["refilling", "critical"].contains(care.status?.level ?? "") {
+        if freeGB < DiskThresholds.criticalGB || ["refilling", "critical"].contains(care.status?.level ?? "") {
             return "exclamationmark.triangle.fill"
         } else {
             return "internaldrive.fill"
@@ -188,7 +202,7 @@ public final class DiskMonitor: ObservableObject {
     
     public func cleanAppCache(app: AppResourceItem) {
         let paths = supportedCachePaths(app.cachePaths)
-        guard !paths.isEmpty else { showStatus("Очистка через настройки приложения"); return }
+        guard !paths.isEmpty else { showStatus(L("Очистка через настройки приложения")); return }
         care.clean(cachePaths: paths)
     }
 
@@ -217,15 +231,15 @@ public final class DiskMonitor: ObservableObject {
             care.clean(cachePaths: [item.path])
         } else if item.path == NSHomeDirectory() + "/.npm" {
             care.clean(only: ["tool_caches"])
-        } else { showStatus("Этот каталог доступен только для просмотра") }
+        } else { showStatus(L("Этот каталог доступен только для просмотра")) }
     }
 
     public func closeWebTab(tab: WebTabItem) {
         Task.detached(priority: .utility) {
             let closed = DiskScanner.shared.closeWebTab(tab: tab)
             await MainActor.run {
-                self.showStatus(closed ? "Закрыта вкладка \(tab.title)" : "Вкладка изменилась, неоднозначна или браузер не ответил")
-                self.refreshFullScan()
+                self.showStatus(closed ? L("Закрыта вкладка \(tab.title)") : L("Вкладка изменилась, неоднозначна или браузер не ответил"))
+                self.refreshFullScan(forceTabs: true)
             }
         }
     }
