@@ -356,6 +356,10 @@ with patch.object(dc, "recently_written", return_value=None):   # огромна
     huge = {i.target for i in dc.sweep_derived_ask(FakeCtx(FakeLive(busy=[held_wt]), ask=True))}
 check("сборка: свежий лог сборки — не спрашивать; обход не успел — решают метки Xcode",
       built_dd not in huge and idle_dd in huge)
+low_ctx = FakeCtx(FakeLive(busy=[held_wt]), ask=True); low_ctx.free_before = 6 * GB
+low_targets = {i.target for i in dc.sweep_derived_ask(low_ctx)}
+check("сборка: мало места — спросить и про открытую 2 ч назад; занятая и с работой — нет",
+      recent_dd in low_targets and idle_dd in low_targets and not low_targets & {fresh_dd, held_dd})
 check("сборка: без флага ask не предлагается",
       not [i for i in dc.collect(FakeCtx(ask=False), only={"derived_ask"}, quiet=True)])
 deep_idle_dd, _ = project("App-day", "day", 30)
@@ -432,5 +436,31 @@ env = dict(os.environ)
 out = subprocess.run([sys.executable, engine, "clean", "--ask", "--only", "tmp_ask"],
                      capture_output=True, text=True, env=env, timeout=120)
 check("clean --ask без --ask-path отказывает", out.returncode != 0 and "ask-path" in (out.stderr + out.stdout))
+
+# --- 7е. при нехватке места спросить о недавно замолчавших сборках -------------
+check("порог вопроса: < 12 ГБ — 30 мин", dc.ask_idle_after(5 * GB, 6 * H) == 30 * 60)
+check("порог вопроса: места хватает — обычный", dc.ask_idle_after(20 * GB, 6 * H) == 6 * H)
+check("порог вопроса: место неизвестно — обычный", dc.ask_idle_after(None, 6 * H) == 6 * H)
+quiet_b = os.path.join(SHARED, "quiet-build")
+make(f"{quiet_b}/info.plist"); make(f"{quiet_b}/Build/Products/a.o"); make(f"{quiet_b}/Logs/Build/x.log")
+age_tree(quiet_b, time.time() - 45 * 60)
+loud_b = os.path.join(SHARED, "loud-build")
+make(f"{loud_b}/info.plist"); make(f"{loud_b}/Build/Products/a.o"); age_tree(loud_b, time.time() - 45 * 60)
+make(f"{loud_b}/Build/Products/new.o")
+dc.ASK_MIN = 1
+low = FakeCtx(FakeLive(), ask=True); low.free_before = 6 * GB
+plenty = FakeCtx(FakeLive(), ask=True); plenty.free_before = 40 * GB
+asks = list(dc.sweep_tmp_builds_ask(low))
+names = [os.path.basename(i.target) for i in asks]
+check("мало места: сборка, молчащая 45 мин, — вопрос", names == ["quiet-build"] and asks[0].tier == "ask")
+check("сборка, в которую пишут, — не вопрос", "loud-build" not in names)
+check("места хватает — вопросов о свежих сборках нет", list(dc.sweep_tmp_builds_ask(plenty)) == [])
+mentioned = FakeCtx(FakeLive(mentions=[f"xcodebuild -derivedDataPath {quiet_b}"]), ask=True)
+mentioned.free_before = 6 * GB
+check("сборку упоминает живой xcodebuild — не вопрос", list(dc.sweep_tmp_builds_ask(mentioned)) == [])
+check("текст вопроса", dc._decision_text(asks[0], 45 * 60)[0] == "Удалить временную сборку?")
+check("старая сборка остаётся за tmp_builds, не вопрос",
+      all("old-build" not in i.target for i in asks))
+check("tmp_builds_ask — уборка решений", "tmp_builds_ask" in dc.ASK_SWEEPS)
 
 sys.exit(check.done())

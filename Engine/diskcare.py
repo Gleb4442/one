@@ -1208,6 +1208,20 @@ def cache_idle_after(free):
     return DAY
 
 
+ASK_SOON_GB = 12
+ASK_SOON_IDLE = 30 * 60
+
+
+def ask_idle_after(free, normal):
+    """Сколько тишины нужно, чтобы СПРОСИТЬ про пересобираемую сборку. Вопрос
+    ничего не удаляет — решает человек, поэтому при < 12 ГБ спрашиваем уже через
+    30 мин. 19.10 при 5–8 ГБ свободного дважды пришлось вручную удалять сборки,
+    молчавшие по полчаса (12 и 3 ГБ): движок спросил бы о них только через 6 ч."""
+    if free is not None and free < ASK_SOON_GB * GB:
+        return ASK_SOON_IDLE
+    return normal
+
+
 def worktree_idle_for(ctx, wt):
     """Сколько воркtree простаивает, если он годится для уборки кэшей
     (никем не занят, не упомянут в командах, тишина ≥ ctx.cache_idle), иначе None.
@@ -1832,6 +1846,7 @@ def sweep_derived_ask(ctx):
     согласия. Сама она уходит только после суток тишины и только при нехватке
     места (derived_idle); спросить можно раньше: это 3–11 ГБ, а Xcode
     пересоберёт их за несколько минут. Исходники не трогаются."""
+    need = ask_idle_after(getattr(ctx, "free_before", None), DERIVED_ASK_IDLE)
     for d in derived_projects():
         ws, path = d["ws"], d["path"]
         if ASK_PATHS is not None and os.path.realpath(path) not in ASK_PATHS:
@@ -1844,11 +1859,11 @@ def sweep_derived_ask(ctx):
         last = max([s for s in (d["accessed"], wt and worktree_last_activity(wt), newest_mtime(path),
                                 newest_mtime(os.path.join(path, "Logs", "Build")),
                                 newest_mtime(os.path.join(path, "Build", "Products"))) if s] or [0])
-        if ctx.now - last < DERIVED_ASK_IDLE:
+        if ctx.now - last < need:
             continue
         if ctx.live.busy(path) or ctx.live.cmd_mentions(path) or (wt and ctx.live.busy(wt)):
             continue
-        if recently_written(path, window=DERIVED_ASK_IDLE, limit=60000) is True:
+        if recently_written(path, window=need, limit=60000) is True:
             continue
         size = du(path, timeout=30)
         if size < DERIVED_ASK_MIN:
@@ -2245,6 +2260,32 @@ def sweep_tmp_builds(ctx):
                    size, lambda ps=parts: remove_each(ctx, ps))
 
 
+def sweep_tmp_builds_ask(ctx):
+    """Сборка в /private/tmp, которая молчит меньше 6 ч, — с согласия и только
+    когда места мало (< 12 ГБ). Удаляются те же пересобираемые части, что и в
+    tmp_builds; хозяин, если вернётся, соберёт заново за несколько минут."""
+    need = ask_idle_after(getattr(ctx, "free_before", None), 6 * HOUR)
+    if need >= 6 * HOUR:
+        return   # места хватает — дождётся tmp_builds
+    for root in _tmp_children(ctx):
+        if ASK_PATHS is not None and os.path.realpath(root) not in ASK_PATHS:
+            continue
+        parts = tmp_build_parts(root)
+        if not parts:
+            continue
+        if all(recently_written(p, window=6 * HOUR) is False for p in parts):
+            continue   # молчит 6+ ч — это уже tmp_builds, без вопросов
+        if any(recently_written(p, window=need) is not False for p in parts):
+            continue
+        size = sum(du(p) for p in parts)
+        if size < ASK_MIN:
+            continue
+        idle = ctx.now - max(newest_mtime(p) for p in parts)
+        yield Item("tmp_builds_ask", "ask",
+                   f"с вашего согласия: сборка во временной папке {short(root)} — не трогали {age(idle)},"
+                   f" пересоберётся", size, lambda ps=parts: remove_each(ctx, ps), target=root)
+
+
 def _special_inside(path, deadline):
     """Сокет, канал или устройство внутри — признак живого сервиса. None — не проверено."""
     stack = [path]
@@ -2369,6 +2410,7 @@ SWEEPS = [
     ("sims_ask",          "ask",  sweep_sims_ask,          set()),
     ("worktree_ask",      "ask",  sweep_worktree_ask,      set()),
     ("jobs_cache_ask",    "ask",  sweep_jobs_cache_ask,    set()),
+    ("tmp_builds_ask",    "ask",  sweep_tmp_builds_ask,    set()),
 ]
 EMERGENCY_ORDER = ["jobs_tmp", "sign_clones", "tmp_builds", "derived_orphans", "sims", "derived_idle", "pif",
                    "docker", "coredevice_deltas", "worktree_caches", "module_cache",
@@ -3017,6 +3059,7 @@ SWEEP_LABELS = {
     "sims_ask": "общие симуляторы (с согласия)",
     "worktree_ask": "воркtree целиком (с согласия)",
     "jobs_cache_ask": "кэши сборок задач на паузе (с согласия)",
+    "tmp_builds_ask": "недавние сборки в /private/tmp при нехватке места (с согласия)",
 }
 
 BUILD_RX = re.compile(r"(^|/)xcodebuild\s|(^|/)swift-build\s")
@@ -3763,7 +3806,8 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
 # запоминается: снова спросим, только если папка выросла на 1 ГБ или через 30 дней.
 
 DECISIONS = os.path.join(STATE_DIR, "decisions.json")
-ASK_SWEEPS = {"tmp_ask", "caches_ask", "derived_ask", "sims_ask", "worktree_ask", "jobs_cache_ask"}
+ASK_SWEEPS = {"tmp_ask", "caches_ask", "derived_ask", "sims_ask", "worktree_ask", "jobs_cache_ask",
+              "tmp_builds_ask"}
 DECISION_SCAN_EVERY = 30 * 60   # вопросы ищутся чаще, чем идёт поиск неучтённого
 DECISION_TTL = DAY
 DECISION_MAX = 3
@@ -3802,6 +3846,11 @@ def _decision_text(item, idle):
                 f" тишина {age(idle)}.",
                 "Ветка и коммиты остаются в репозитории. Сессия, работавшая в этой папке, в неё"
                 " уже не вернётся. git сам откажет, если появятся правки.")
+    if item.sweep == "tmp_builds_ask":
+        return ("Удалить временную сборку?",
+                f"Сборка во временной папке «{name}» занимает {size} и молчит {age(idle)}, а места мало.",
+                "Её никто не держит и не упоминает. Удаляются только пересобираемые части;"
+                " если сессия вернётся, соберёт заново за несколько минут.")
     if item.sweep == "jobs_cache_ask":
         return ("Удалить кэш сборки задачи?",
                 f"Фоновая задача {item.meta.get('job', '')} на паузе ({item.meta.get('state') or 'без статуса'}),"
