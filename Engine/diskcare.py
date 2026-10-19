@@ -1316,6 +1316,51 @@ def sweep_jobs_tmp(ctx):
                    size, lambda j=jid, p=tmp: drop_job_tmp(ctx, j, p))
 
 
+JOB_CACHE_ASK_IDLE = 3 * HOUR
+
+
+def sweep_jobs_cache_ask(ctx):
+    """Кэши сборок в tmp задач на паузе (blocked, упёрлась в лимит) — только с
+    согласия. Задача может продолжиться и пересоберёт кэш за несколько минут,
+    поэтому сам движок их не трогает. 19.10 восемь таких задач держали ~14 ГБ
+    при 4,5 ГБ свободного. Условия: задача не завершена, сессия не упоминает
+    её папку, кэш никем не открыт, 3 ч без записи, ≥ 500 МБ."""
+    for jid, job in sorted(ctx.jobs.items()):
+        if job["terminal"] or (CURRENT_JOB and job["dir"] == CURRENT_JOB):
+            continue
+        tmp = os.path.join(job["dir"], "tmp")
+        if not os.path.isdir(tmp) or os.path.islink(tmp):
+            continue
+        if ctx.live.cmd_mentions(job["dir"]) or ctx.live.cmd_mentions("jobs/" + jid):
+            continue
+        for c in job_tmp_caches(tmp):
+            if ASK_PATHS is not None and os.path.realpath(c) not in ASK_PATHS:
+                continue
+            if ctx.live.busy(c) or recently_written(c, window=JOB_CACHE_ASK_IDLE) is not False:
+                continue
+            size = du(c)
+            if size < ASK_MIN:
+                continue
+            idle = ctx.now - newest_mtime(c)
+            yield Item("jobs_cache_ask", "ask",
+                       f"с вашего согласия: кэш {os.path.basename(c)} в tmp задачи {jid}"
+                       f" на паузе ({job['state']}), не трогали {age(idle)}",
+                       size, lambda j=jid, p=c: drop_paused_job_cache(j, p), target=c,
+                       meta={"job": jid, "state": job["state"]})
+
+
+def drop_paused_job_cache(jid, path):
+    """Между вопросом и «да» задачу могли продолжить — перепроверить."""
+    if not DRY_RUN:
+        live = guard_live()
+        job = load_jobs().get(jid)
+        if not job or live.cmd_mentions(job["dir"]) or live.cmd_mentions("jobs/" + jid):
+            raise Skipped(f"задачу {jid} снова использует живой процесс")
+        if recently_written(path, window=JOB_CACHE_ASK_IDLE) is not False:
+            raise Skipped(f"задача {jid} снова пишет в этот кэш")
+    remove(path)
+
+
 def job_tmp_cache(path):
     """Пересоздаваемый кэш в tmp задачи: DerivedData (-derivedDataPath), SwiftPM
     (--scratch-path, -clonedSourcePackagesDirPath), каталог с CACHEDIR.TAG
@@ -2314,6 +2359,7 @@ SWEEPS = [
     ("derived_ask",       "ask",  sweep_derived_ask,       set()),
     ("sims_ask",          "ask",  sweep_sims_ask,          set()),
     ("worktree_ask",      "ask",  sweep_worktree_ask,      set()),
+    ("jobs_cache_ask",    "ask",  sweep_jobs_cache_ask,    set()),
 ]
 EMERGENCY_ORDER = ["jobs_tmp", "sign_clones", "tmp_builds", "derived_orphans", "sims", "derived_idle", "pif",
                    "docker", "coredevice_deltas", "worktree_caches", "module_cache",
@@ -2961,6 +3007,7 @@ SWEEP_LABELS = {
     "derived_ask": "сборки Xcode (с согласия)",
     "sims_ask": "общие симуляторы (с согласия)",
     "worktree_ask": "воркtree целиком (с согласия)",
+    "jobs_cache_ask": "кэши сборок задач на паузе (с согласия)",
 }
 
 BUILD_RX = re.compile(r"(^|/)xcodebuild\s|(^|/)swift-build\s")
@@ -3707,7 +3754,7 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
 # запоминается: снова спросим, только если папка выросла на 1 ГБ или через 30 дней.
 
 DECISIONS = os.path.join(STATE_DIR, "decisions.json")
-ASK_SWEEPS = {"tmp_ask", "caches_ask", "derived_ask", "sims_ask", "worktree_ask"}
+ASK_SWEEPS = {"tmp_ask", "caches_ask", "derived_ask", "sims_ask", "worktree_ask", "jobs_cache_ask"}
 DECISION_SCAN_EVERY = 30 * 60   # вопросы ищутся чаще, чем идёт поиск неучтённого
 DECISION_TTL = DAY
 DECISION_MAX = 3
@@ -3746,6 +3793,12 @@ def _decision_text(item, idle):
                 f" тишина {age(idle)}.",
                 "Ветка и коммиты остаются в репозитории. Сессия, работавшая в этой папке, в неё"
                 " уже не вернётся. git сам откажет, если появятся правки.")
+    if item.sweep == "jobs_cache_ask":
+        return ("Удалить кэш сборки задачи?",
+                f"Фоновая задача {item.meta.get('job', '')} на паузе ({item.meta.get('state') or 'без статуса'}),"
+                f" её кэш сборки «{name}» занимает {size} и не менялся {age(idle)}.",
+                "Это пересоздаваемая сборка: код и результаты задачи не трогаются. Если задачу"
+                " продолжить, она соберёт кэш заново за несколько минут.")
     if item.sweep == "caches_ask":
         return ("Удалить кэш приложения?",
                 f"Кэш «{name}» занимает {size} и не обновлялся {age(idle)}. "

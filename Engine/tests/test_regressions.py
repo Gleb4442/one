@@ -520,4 +520,47 @@ with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-clangmc-") as 
 check("real SwiftPM module cache sits under the per-user C folder",
       dc.CLANG_MODULE_CACHE is None or dc.CLANG_MODULE_CACHE.endswith("/C/clang/ModuleCache"))
 
+# --- caches in tmp of paused jobs: consent only --------------------------------
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-paused-") as root:
+    def job(jid, terminal, state, cache_age):
+        d = os.path.join(root, jid)
+        touch(os.path.join(d, "tmp", "spm", "checkouts", "x", "a.swift"), "s" * 4096)
+        touch(os.path.join(d, "tmp", "spm", "repositories", "x", "HEAD"))
+        touch(os.path.join(d, "tmp", "shots", "after.png"))
+        age_tree(os.path.join(d, "tmp"), time.time() - cache_age)
+        return jid, {"dir": d, "state": state, "idle": 600, "terminal": terminal, "alive": True}
+    jobs = dict([job("paused01", False, "blocked", 5 * 3600), job("fresh002", False, "blocked", 600),
+                 job("done0003", True, "done", 5 * 3600)])
+
+    class JobCtx:
+        now = time.time()
+        live = QuietLive()
+    with patch.object(dc, "du", return_value=2 * dc.GB):
+        JobCtx.jobs = jobs
+        asks = list(dc.sweep_jobs_cache_ask(JobCtx()))
+    check("paused job's idle build cache is offered, ask tier only",
+          [(i.tier, i.meta["job"], os.path.basename(i.target)) for i in asks] == [("ask", "paused01", "spm")])
+    check("cache written recently is not offered", not any(i.meta["job"] == "fresh002" for i in asks))
+    check("finished jobs stay with the automatic jobs_tmp sweep", not any(i.meta["job"] == "done0003" for i in asks))
+    check("screenshots and results in tmp are never offered", all(i.target.endswith("/spm") for i in asks))
+    check("decision text explains rebuild", dc._decision_text(asks[0], 5 * 3600)[0] == "Удалить кэш сборки задачи?")
+    with patch.object(dc, "du", return_value=2 * dc.GB):
+        JobCtx.live = type("L", (QuietLive,), {"cmd_mentions": lambda self, n: "paused01" in n})()
+        check("job mentioned by a live process is not offered", list(dc.sweep_jobs_cache_ask(JobCtx())) == [])
+    check("jobs_cache_ask is a decision sweep", "jobs_cache_ask" in dc.ASK_SWEEPS)
+    dc.DRY_RUN = False
+    with patch.object(dc, "guard_live", return_value=QuietLive()), \
+            patch.object(dc, "load_jobs", return_value=jobs), patch.object(dc, "last_look"):
+        dc.ALLOWED.append(dc._glob_re(root + "/*/tmp/*"))
+        saved = list(dc.DELETE_ROOTS); dc.DELETE_ROOTS.append(os.path.realpath(root)); dc.NEVER_ROOTS = None
+        touch(os.path.join(jobs["paused01"]["dir"], "tmp", "spm", "checkouts", "x", "new.o"))
+        check("resumed job writing again keeps its cache",
+              raises(dc.Skipped, lambda: dc.drop_paused_job_cache("paused01", asks[0].target)))
+        age_tree(asks[0].target, time.time() - 5 * 3600)
+        dc.drop_paused_job_cache("paused01", asks[0].target)
+        check("approved idle cache removed", not os.path.exists(asks[0].target))
+        check("rest of the job's tmp untouched",
+              os.path.isfile(os.path.join(jobs["paused01"]["dir"], "tmp", "shots", "after.png")))
+        dc.DELETE_ROOTS[:] = saved; dc.NEVER_ROOTS = None
+
 sys.exit(check.done())
