@@ -19,6 +19,22 @@ public struct DiskCareStatus: Decodable, Sendable {
         public let swap_used_bytes: Int64?
         public let orphans: [Orphan]
     }
+    /// Read-only memory signal from the engine (absent in status files of older engines).
+    public struct Memory: Decodable, Sendable {
+        public struct Top: Decodable, Sendable {
+            public let name: String
+            public let rss_bytes: Int64
+            public let active_work: Bool
+        }
+        public let level: String
+        public let pressure: String?
+        public let swap_used_bytes: Int64?
+        public let swap_total_bytes: Int64?
+        public let swap_rate_bytes_per_hour: Int64?
+        public let headroom_bytes: Int64?
+        public let eta_hours_to_swap_full: Double?
+        public let top: [Top]?
+    }
     public struct Orphan: Decodable, Sendable, Identifiable {
         public var id: Int { pid }
         public let pid: Int
@@ -56,6 +72,7 @@ public struct DiskCareStatus: Decodable, Sendable {
     public let rate_bytes_per_hour: Int64?
     public let eta_hours_to_critical: Double?
     public let activity: Activity
+    public var memory: Memory? = nil
     public let advice: [String]
     public let note: String?
     public let running: Running?

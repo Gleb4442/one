@@ -159,10 +159,6 @@ struct ConfirmSheet: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(Color.dpSurface)
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color.dpBorder, lineWidth: 0.5)
-        )
         .shadow(color: Color.black.opacity(scheme == .dark ? 0.35 : 0.12), radius: 14, y: 4)
 
     }

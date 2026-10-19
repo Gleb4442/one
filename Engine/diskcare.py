@@ -2189,13 +2189,175 @@ def terminate_orphan(pid, expected):
     os.kill(pid, 15)
 
 
+def _parse_swap(out):
+    """{"total","used","free"} в байтах из вывода `sysctl vm.swapusage` или None."""
+    units = {"K": 1024, "M": MB, "G": GB}
+    vals = {}
+    for key, num, unit in re.findall(r"(total|used|free) = ([\d.,]+)([KMG])", out or ""):
+        try:
+            vals[key] = int(float(num.replace(",", ".")) * units[unit])
+        except ValueError:
+            return None
+    return vals if {"total", "used", "free"} <= set(vals) else None
+
+
+def swap_info():
+    return _parse_swap(run(["sysctl", "-n", "vm.swapusage"], timeout=10))
+
+
 def swap_used():
-    out = run(["sysctl", "-n", "vm.swapusage"], timeout=10) or ""
-    m = re.search(r"used = ([\d.,]+)([MG])", out)
-    if not m:
+    info = swap_info()
+    return info["used"] if info else None
+
+
+# --- память: только чтение -------------------------------------------------
+#
+# Окно macOS «закройте приложения» появляется, когда кончились ОЗУ и своп, а
+# своп живёт на том же диске. Поэтому смотрим на давление памяти, рост свопа и
+# запас, до которого он может вырасти (свободное место за вычетом аварийного
+# резерва). Этот блок ничего не удаляет и не завершает: он только советует и
+# уведомляет. Неизвестное значение (sysctl не ответил) — «нет сигнала», а не тревога.
+
+SWAP_WINDOW = 45 * 60          # с: окно для тренда роста свопа
+SWAP_GROWTH_MIN = 256 * MB     # байт/ч: медленнее — шум, прогноз не строим
+MEM_CRITICAL_HEADROOM = 1 * GB # запас свопа меньше — аварийно
+MEM_WARN_HEADROOM = 4 * GB
+MEM_WARN_SWAP = 4 * GB         # при давлении «warn» своп от этого размера уже тревога
+MEM_WARN_ETA_H = 1.0           # запас кончится быстрее — предупреждение
+MEM_LEVELS = ["ok", "warn", "critical"]
+PRESSURE_NAMES = {1: "normal", 2: "warn", 4: "critical"}
+
+
+def pressure_level():
+    """1 normal, 2 warn, 4 critical (kern.memorystatus_vm_pressure_level) или None."""
+    out = run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], timeout=10)
+    try:
+        value = int((out or "").strip())
+    except ValueError:
         return None
-    val = float(m.group(1).replace(",", "."))
-    return int(val * (GB if m.group(2) == "G" else MB))
+    return value if value in PRESSURE_NAMES else None
+
+
+def add_swap_sample(state, now, used):
+    samples = [s for s in state.get("swap_samples", []) if now - s[0] <= SAMPLE_KEEP]
+    if used is not None:
+        samples.append([int(now), int(used)])
+    state["swap_samples"] = samples[-120:]   # новый список: копия состояния в watch не портится
+
+
+def swap_rate(state, now):
+    """Байт/с роста свопа по последним 45 минутам; плюс — растёт. Мало замеров — None."""
+    pts = [s for s in state.get("swap_samples", []) if s[0] >= now - SWAP_WINDOW]
+    if len(pts) < 3 or pts[-1][0] - pts[0][0] < 10 * 60:
+        return None
+    n = len(pts)
+    mt = sum(p[0] for p in pts) / n
+    mu = sum(p[1] for p in pts) / n
+    den = sum((p[0] - mt) ** 2 for p in pts)
+    if den <= 0:
+        return None
+    return sum((p[0] - mt) * (p[1] - mu) for p in pts) / den
+
+
+def memory_assess(pressure, swap, rate, disk_free):
+    """(уровень ok/warn/critical, запас байт или None, часов до конца запаса или None).
+
+    Запас = свободный своп + то, на сколько своп ещё может вырасти по диску
+    (свободное место минус аварийный резерв). Диск неизвестен — запас неизвестен."""
+    headroom = None
+    if swap is not None and disk_free is not None:
+        headroom = swap["free"] + max(0, disk_free - EMERGENCY_GB * GB)
+    eta = None
+    if headroom is not None and rate is not None and rate * HOUR > SWAP_GROWTH_MIN:
+        eta = headroom / rate / HOUR
+    swap_used_bytes = swap["used"] if swap is not None else 0
+    if (pressure is not None and pressure >= 4) or (headroom is not None and headroom < MEM_CRITICAL_HEADROOM):
+        level = "critical"
+    elif ((pressure is not None and pressure >= 2 and swap_used_bytes >= MEM_WARN_SWAP)
+          or (headroom is not None and headroom < MEM_WARN_HEADROOM)
+          or (eta is not None and eta < MEM_WARN_ETA_H)):
+        level = "warn"
+    else:
+        level = "ok"
+    return level, headroom, eta
+
+
+def top_memory(procs, n=3):
+    """Самые тяжёлые программы по RSS (≈: общая память считается дважды). Только имена,
+    без путей. active_work — сессия Claude или сборка: это не кандидат на закрытие."""
+    out = run(["ps", "-Ao", "pid=,rss=,comm="], timeout=20)
+    if out is None:
+        return []
+    cmd_of = {p[0]: p[3] for p in procs or []}
+    groups = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid, rss = int(parts[0]), int(parts[1]) * 1024
+        except ValueError:
+            continue
+        name = re.sub(r"\s+Helper.*$", "", os.path.basename(parts[2].strip())) or "?"
+        cmd = cmd_of.get(pid, "")
+        busy = bool(cmd) and (is_claude_session(cmd) or bool(BUILD_RX.search(cmd)))
+        g = groups.setdefault(name, {"name": name, "rss_bytes": 0, "active_work": False})
+        g["rss_bytes"] += rss
+        g["active_work"] = g["active_work"] or busy
+    return sorted(groups.values(), key=lambda g: -g["rss_bytes"])[:n]
+
+
+def memory_snapshot(state, now, disk_free, procs=None):
+    pressure = pressure_level()
+    swap = swap_info()
+    if swap is not None:
+        add_swap_sample(state, now, swap["used"])
+    rate = swap_rate(state, now)
+    level, headroom, eta = memory_assess(pressure, swap, rate, disk_free)
+    return {
+        "level": level,
+        "pressure": PRESSURE_NAMES.get(pressure),
+        "swap_used_bytes": swap["used"] if swap else None,
+        "swap_total_bytes": swap["total"] if swap else None,
+        "swap_rate_bytes_per_hour": int(rate * HOUR) if rate is not None else None,
+        "headroom_bytes": headroom,
+        "eta_hours_to_swap_full": round(eta, 2) if eta is not None else None,
+        "top": top_memory(procs) if level != "ok" else [],
+    }
+
+
+def memory_headline(mem):
+    bits = []
+    if mem.get("pressure"):
+        bits.append(f"давление {mem['pressure']}")
+    if mem.get("swap_used_bytes") is not None:
+        bits.append(f"своп {fmt(mem['swap_used_bytes'])}")
+    rate = mem.get("swap_rate_bytes_per_hour")
+    if rate and rate * 1.0 > SWAP_GROWTH_MIN:
+        bits.append(f"растёт {fmt(rate)}/ч")
+    if mem.get("eta_hours_to_swap_full") is not None:
+        bits.append(f"запас кончится через ~{mem['eta_hours_to_swap_full']:.1f} ч")
+    return ", ".join(bits) or "память под давлением"
+
+
+def memory_tips(mem):
+    """Советы по памяти. Кандидаты на закрытие — только не рабочие процессы;
+    сессии Claude и сборки названы отдельно как «не закрывать»."""
+    if not mem or mem.get("level") in (None, "ok"):
+        return []
+    top = mem.get("top") or []
+    tips = []
+    free_to_close = [t for t in top if not t.get("active_work")]
+    keep = [t for t in top if t.get("active_work")]
+    if free_to_close:
+        tips.append("Память: " + memory_headline(mem) + ". Тяжелее всего (≈): "
+                    + ", ".join(f"{t['name']} {fmt(t['rss_bytes'])}" for t in free_to_close)
+                    + " — закрыть то, что не нужно.")
+    else:
+        tips.append("Память: " + memory_headline(mem) + ".")
+    if keep:
+        tips.append("Не закрывать — идёт работа: " + ", ".join(t["name"] for t in keep) + ".")
+    return tips
 
 
 def activity_snapshot(procs, jobs):
@@ -2339,7 +2501,7 @@ def assess(state, free, rate, now):
     return level, eta_h
 
 
-def decide(state, level, free, eta_h, now):
+def decide(state, level, free, eta_h, now, mem=None):
     """(режим чистки или None, причина)."""
     last = state.get("last_clean") or {}
     since = now - last.get("ts_epoch", 0)
@@ -2366,12 +2528,28 @@ def decide(state, level, free, eta_h, now):
         if since >= cooldown:
             return "clean", why
         return None, f"{why}; следующая чистка через {age(cooldown - since)}"
+    # Память под давлением, а диск ещё «tight»: своп растёт на том же диске, так
+    # что обычная (safe) чистка освобождает ему место заранее. Права чистки те же.
+    if level == "tight" and mem and mem.get("level") == "critical":
+        why = f"память под давлением ({memory_headline(mem)}), свободно {fmt(free)}"
+        if since >= cooldown:
+            return "clean", why
+        return None, f"{why}; следующая чистка через {age(cooldown - since)}"
     if since >= ROUTINE_EVERY:
         return "routine", "плановая safe-уборка"
     return None, None
 
 
-def advice(level, act, rate):
+def advice(level, act, rate, mem=None):
+    mem_tips = memory_tips(mem)
+    disk_tips = _disk_advice(level, act, rate, skip_swap=bool(mem_tips))
+    # Критическая память важнее диска; предупреждение идёт после дисковых советов.
+    if mem and mem.get("level") == "critical":
+        return mem_tips + disk_tips
+    return disk_tips + mem_tips
+
+
+def _disk_advice(level, act, rate, skip_swap=False):
     tips = []
     if level not in ("low", "refilling", "critical"):
         return tips
@@ -2382,7 +2560,7 @@ def advice(level, act, rate):
     sessions = max(act["live_jobs"], act.get("claude_sessions", 0))
     if sessions >= 3:
         tips.append(f"Параллельных сессий Claude: {sessions} — дождаться или закрыть часть.")
-    if act["swap_used_bytes"] and act["swap_used_bytes"] > 6 * GB:
+    if not skip_swap and act["swap_used_bytes"] and act["swap_used_bytes"] > 6 * GB:
         tips.append(f"Своп {fmt(act['swap_used_bytes'])} лежит на диске — закрыть тяжёлые приложения.")
     if act["orphans"]:
         tips.append(f"Осиротевших процессов: {len(act['orphans'])} — проверить в DiskPulse и завершить.")
@@ -2470,7 +2648,24 @@ def maybe_notify(state, level, head, now):
         state["notified"] = {"ts": int(now), "level": level}
 
 
-def write_status(state, free, rate, level, eta_h, act, note=None, running=None, persist=True):
+def maybe_notify_memory(state, mem, now):
+    """Памяти — своё уведомление и своя запись в state: стало хуже или плохое держится
+    дольше NOTIFY_REPEAT. Обычное давление «warn» без роста свопа до этого не доходит."""
+    level = (mem or {}).get("level", "ok")
+    prev = state.get("mem_level", "ok")
+    last = state.get("mem_notified", {})
+    stale = now - last.get("ts", 0) >= NOTIFY_REPEAT
+    worse = level in MEM_LEVELS and prev in MEM_LEVELS and MEM_LEVELS.index(level) > MEM_LEVELS.index(prev)
+    worse = worse and (last.get("level") != level or stale)
+    repeat = level == "critical" and stale
+    if level != "ok" and (worse or repeat) and config().get("notify", True):
+        tips = memory_tips(mem)
+        notify("Память: " + {"warn": "давление растёт", "critical": "почти кончилась"}[level],
+               tips[0][len("Память: "):] if tips else memory_headline(mem))
+        state["mem_notified"] = {"ts": int(now), "level": level}
+
+
+def write_status(state, free, rate, level, eta_h, act, note=None, running=None, persist=True, mem=None):
     now = time.time()
     cfg = config()
     try:
@@ -2479,7 +2674,7 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None, 
         total = None
     agent = os.path.exists(AGENT_PLIST)
     head = headline(level, free, rate, act, auto=agent)
-    tips = advice(level, act, rate)
+    tips = advice(level, act, rate, mem)
     last = state.get("last_clean")
     status = {
         "version": 1,
@@ -2493,6 +2688,7 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None, 
         "eta_hours_to_critical": round(eta_h, 2) if eta_h is not None else None,
         "thresholds_gb": {"critical": EMERGENCY_GB, "low": THRESHOLD_GB, "ok": WATCH_OK_GB},
         "activity": act,
+        "memory": mem,
         "advice": tips,
         "note": "Настройки повреждены — очистка запрещена" if cfg.get("invalid") else note,
         "running": running,
@@ -2520,6 +2716,9 @@ def render_report(s):
     lines.append(f"- сейчас: сборок {a['builds']}, симуляторов {a['booted_sims']}, "
                  f"сессий Claude {a.get('claude_sessions', 0)} (фоновых задач {a['live_jobs']}), "
                  f"своп {fmt(a['swap_used_bytes'])}")
+    m = s.get("memory")
+    if m:
+        lines.append(f"- память: {m.get('level')}, {memory_headline(m)}")
     if s.get("running"):
         lines.append(f"- идёт чистка ({s['running'].get('trigger')}) с {s['running'].get('since')}")
     lc = s.get("last_clean")
@@ -2584,14 +2783,18 @@ def refresh_status(state, note=None, running=None, procs=None, jobs=None, persis
     add_sample(state, now, free)
     rate = fill_rate(state, now)
     level, eta_h = assess(state, free, rate, now)
-    act = activity_snapshot(procs if procs is not None else ps_procs(),
-                            jobs if jobs is not None else load_jobs())
+    procs = procs if procs is not None else ps_procs()
+    act = activity_snapshot(procs, jobs if jobs is not None else load_jobs())
+    mem = memory_snapshot(state, now, free, procs)
     head = headline(level, free, rate, act)
     if persist:
         maybe_notify(state, level, head, now)
         state["level"] = level
+        maybe_notify_memory(state, mem, now)
+        state["mem_level"] = mem["level"]
         save_state(state)
-    return write_status(state, free, rate, level, eta_h, act, note=note, running=running, persist=persist)
+    return write_status(state, free, rate, level, eta_h, act, note=note, running=running,
+                        persist=persist, mem=mem)
 
 
 def status_snapshot():
@@ -2656,10 +2859,11 @@ def watch():
     add_sample(probe, now, free)
     rate = fill_rate(probe, now)
     level, eta_h = assess(probe, free, rate, now)
+    mem = memory_snapshot(probe, now, free)
     if CFG.get("invalid"):
         refresh_status(state, note="Настройки повреждены — очистка запрещена")
         return
-    mode, why = decide(state, level, free, eta_h, now)
+    mode, why = decide(state, level, free, eta_h, now, mem)
     if mode is None:
         refresh_status(state, note=why)
         return

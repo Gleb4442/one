@@ -186,16 +186,10 @@ public struct ContentView: View {
                             developerCachesList
                         }
                     }
-                    .padding(6)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 2)
                 }
                 .frame(height: 220)
-                .background(Color.dpRaised.opacity(0.45))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.dpBorder, lineWidth: 0.5)
-                )
-                .padding(.horizontal, 16)
                 
                 // Статус тост (если есть)
                 if let msg = monitor.statusMessage ?? care.lastMessage {
@@ -226,10 +220,6 @@ public struct ContentView: View {
                 }
             )
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color.dpBorder, lineWidth: 0.5)
-            )
             
             // MARK: - Всплывающее окно подтверждения (In-Window Confirmation Modal)
             if let action = pendingAction {
@@ -405,10 +395,6 @@ public struct ContentView: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(Color.dpRaised.opacity(0.75))
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Color.dpBorder, lineWidth: 0.5)
-        )
     }
     
     private func sectionTab(_ tag: Int, _ icon: String, _ title: String, _ count: Int) -> some View {
@@ -441,10 +427,6 @@ public struct ContentView: View {
                     if on {
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
                             .fill(Color.dpSurface)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(Color.dpBorder, lineWidth: 0.5)
-                            )
                             .shadow(
                                 color: Color.black.opacity(scheme == .dark ? 0.25 : 0.08),
                                 radius: 2.5,
@@ -529,12 +511,7 @@ public struct ContentView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .background(Color.dpSurface)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.dpBorder, lineWidth: 0.5)
-                    )
+                    .pulseSurface(radius: 8)
                 }
             }
         }
@@ -640,12 +617,7 @@ public struct ContentView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .background(Color.dpSurface)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.dpBorder, lineWidth: 0.5)
-                    )
+                    .pulseSurface(radius: 8)
                 }
             }
         }
@@ -726,12 +698,7 @@ public struct ContentView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .background(Color.dpSurface)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.dpBorder, lineWidth: 0.5)
-                    )
+                    .pulseSurface(radius: 8)
                 }
             }
         }

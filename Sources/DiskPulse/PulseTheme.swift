@@ -11,7 +11,7 @@ extension Color {
     static let dpInk     = dynamic(light: 0x1A1A1C, dark: 0xF4F4F6)
     static let dpOnInk   = dynamic(light: 0xFFFFFF, dark: 0x1A1A1C)
     static let dpSignal  = dynamic(light: 0xC95232, dark: 0xE57E60)
-    static let dpBorder  = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.07, darkAlpha: 0.10)
+    static let dpBorder  = Color.clear
 
     private static func dynamic(light: UInt32, dark: UInt32, lightAlpha: Double = 1.0, darkAlpha: Double = 1.0) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
@@ -26,61 +26,34 @@ extension Color {
     }
 }
 
-/// Плита с тонким контуром — чуть светлее окна.
+/// Плита без рамки — чуть светлее окна.
 extension View {
     func pulseSurface(radius: CGFloat = 12) -> some View {
         background(Color.dpSurface)
             .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(Color.dpBorder, lineWidth: 0.5)
-            )
-            .shadow(color: Color.black.opacity(0.04), radius: 3, x: 0, y: 1)
     }
 }
 
-/// Значок как у иконки приложения: белый знак на градиентной подложке.
+/// Значок как у иконки приложения: белый знак на тёмной подложке.
 struct PulseBadge: View {
     let systemName: String
     var size: CGFloat = 38
 
     var body: some View {
         RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
-            .fill(
-                LinearGradient(
-                    stops: [
-                        .init(color: Color(white: 0.20), location: 0.0),
-                        .init(color: Color(white: 0.10), location: 0.45),
-                        .init(color: Color(white: 0.02), location: 1.0)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.12), Color.white.opacity(0.02)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 1
-                    )
-            )
+            .fill(Color.dpInk)
             .frame(width: size, height: size)
             .overlay(
                 Group {
                     if systemName == "sparkles" {
                         PulseSparkles(size: size * 0.48)
-                            .foregroundColor(.white)
+                            .foregroundColor(.dpOnInk)
                     } else {
                         Image(systemName: systemName)
                             .font(.system(size: size * 0.48, weight: .semibold))
-                            .foregroundColor(.white)
+                            .foregroundColor(.dpOnInk)
                     }
                 }
-                .shadow(color: Color.black.opacity(0.35), radius: 1.5, x: 0, y: 1)
             )
     }
 }
@@ -104,11 +77,10 @@ struct StatusChip: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 3.5)
         .background(Capsule().fill(Color.dpRaised))
-        .overlay(Capsule().strokeBorder(Color.dpBorder, lineWidth: 0.5))
     }
 }
 
-/// Плоская кнопка: главная — цветом акцента, второстепенная — на подложке.
+/// Плоская кнопка без рамки: главная — цветом акцента, второстепенная — на подложке.
 struct PulseButtonStyle: ButtonStyle {
     var prominent: Bool
     var height: CGFloat = 30
@@ -138,10 +110,6 @@ struct PulseButtonStyle: ButtonStyle {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(prominent ? Color.dpInk : Color.dpRaised)
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(prominent ? Color.clear : Color.dpBorder, lineWidth: 0.5)
-                )
                 .opacity(!isEnabled ? 0.45 : configuration.isPressed ? 0.78 : 1)
                 .scaleEffect(configuration.isPressed ? 0.98 : 1)
                 .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
@@ -150,7 +118,7 @@ struct PulseButtonStyle: ButtonStyle {
     }
 }
 
-/// Кнопка-значок на подложке.
+/// Кнопка-значок без рамки на подложке.
 struct PulseIconButtonStyle: ButtonStyle {
     var size: CGFloat = 26
 
@@ -162,10 +130,6 @@ struct PulseIconButtonStyle: ButtonStyle {
             .background(
                 RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
                     .fill(Color.dpRaised)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                    .strokeBorder(Color.dpBorder, lineWidth: 0.5)
             )
             .opacity(configuration.isPressed ? 0.6 : 1)
             .contentShape(Rectangle())

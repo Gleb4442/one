@@ -136,9 +136,5 @@ struct SettingsView: View {
         .padding(.vertical, 4.5)
         .background(Color.dpRaised)
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(Color.dpBorder, lineWidth: 0.5)
-        )
     }
 }

@@ -29,6 +29,27 @@ import Testing
     let status = try JSONDecoder().decode(DiskCareStatus.self, from: data)
     #expect(["ok", "tight", "low", "refilling", "critical"].contains(status.level))
     #expect(!status.headline.isEmpty)
+    // Memory signal is additive and read-only; the UI must tolerate it being absent.
+    if let memory = status.memory {
+        #expect(["ok", "warn", "critical"].contains(memory.level))
+    }
+}
+
+@Test func memoryStatusDecodesAndOldStatusStillDecodes() throws {
+    let withMemory = Data("""
+    {"level":"low","headline":"h","activity":{"builds":0,"booted_sims":0,"live_jobs":0,"orphans":[]},
+     "advice":[],"auto":{"installed":false,"notify":true},"updated_epoch":1,
+     "memory":{"level":"critical","pressure":"critical","swap_used_bytes":7,"top":[{"name":"X","rss_bytes":1,"active_work":true}]}}
+    """.utf8)
+    let decoded = try JSONDecoder().decode(DiskCareStatus.self, from: withMemory)
+    #expect(decoded.memory?.level == "critical")
+    #expect(decoded.memory?.top?.first?.active_work == true)
+
+    let old = Data("""
+    {"level":"ok","headline":"h","activity":{"builds":0,"booted_sims":0,"live_jobs":0,"orphans":[]},
+     "advice":[],"auto":{"installed":false,"notify":true},"updated_epoch":1}
+    """.utf8)
+    #expect(try JSONDecoder().decode(DiskCareStatus.self, from: old).memory == nil)
 }
 
 /// "Clear cache" buttons may only ever empty real caches.
