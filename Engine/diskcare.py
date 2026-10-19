@@ -2326,8 +2326,10 @@ def sweep_sign_clones(ctx):
 XCODE_DD_PARTS = {"Build", "Index.noindex", "ModuleCache.noindex", "SDKExplicitPrecompiledModules",
                   "CompilationCache.noindex", "SDKStatCaches.noindex", "SymbolCache.noindex",
                   "Logs", "TextIndex"}
+# out — продукты сборки у SwiftPM со swiftbuild (debug/release там лишь ссылки на
+# out/Products/…). 19.10 без неё 1,1 ГБ в /private/tmp считались «сборкой на 0 байт».
 SPM_SCRATCH_PARTS = {"arm64-apple-macosx", "x86_64-apple-macosx", "debug", "release",
-                     "plugins", "index-build"}
+                     "plugins", "index-build", "out"}
 TMP_BUILD_MIN = 50 * MB
 SOURCE_MARKERS = ("Package.swift", ".git", "project.yml", "Podfile", "package.json")
 

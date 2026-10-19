@@ -475,4 +475,12 @@ check("сборка «Имя-хеш» без info.plist — по-прежнем�
 check("общие кэши Xcode не числятся проектами",
       not any(d["name"] == "SDKExplicitPrecompiledModules" for d in dc.derived_projects()))
 
+# --- 7з. scratch SwiftPM со swiftbuild: продукты в out/, debug — ссылка ---------
+sb = os.path.join(SHARED, "spm-swiftbuild")
+make(f"{sb}/workspace-state.json"); make(f"{sb}/CACHEDIR.TAG")
+make(f"{sb}/out/Products/Debug/App.o", b"o" * 65536); make(f"{sb}/checkouts/pkg/Sources/x.swift")
+os.symlink("out/Products/Debug", f"{sb}/debug")
+check("swiftbuild: out/ — пересобираемая часть, исходники пакетов — нет",
+      [os.path.basename(p) for p in dc.tmp_build_parts(sb)] == ["debug", "out"])
+
 sys.exit(check.done())
