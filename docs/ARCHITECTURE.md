@@ -39,6 +39,7 @@ You can restyle, rearrange and reword anything in the frontend files. Keep these
 |---|---|
 | `diskcare.py status --json` | Fresh status (≈0.3 s) |
 | `diskcare.py plan --trigger app --json` / `clean --trigger app --json --plan-id ID` | Clean now, returns status |
+| `diskcare.py memory --act --json` | Memory check (≈0.5 s): strict orphans only under pressure, other steps as decisions; prints the `memory` section (`{"busy": true}` if another check runs). Without `--act` it only reports what it would do |
 | `schedule.sh install / uninstall` | Automatic cleanup on/off |
 | `schedule.sh notify on / off` | Notifications on/off |
 
@@ -47,6 +48,8 @@ Every plan item carries a stable `key` (path, udid or command); the app echoes t
 Notifications: when the app is running and able to deliver it touches `app-heartbeat` on every queue drain (about every 3 s); while that file is younger than 30 s the engine appends to `notify-queue.json` under the `notify-queue.lock` flock, otherwise it calls `osascript`.
 
 Engine → app: `~/Library/Application Support/diskcare/status.json`, decoded by `DiskCareStatus` in `DiskCare.swift`. Adding a field is fine; renaming or removing one breaks the app, and `swift test` catches it.
+
+Optional fields the app may show: `status.unaccounted` — read-only discovery of large folders outside the cleanup list (`items[]` with `path`, `bytes`, `kind` = `auto` / `ask` / `unknown`, `hint`); plan items with `tier: "ask"` (deletable only with the confirmed plan, listed first) and `ask_bytes` (also counted in `deep_bytes`); `files.removed` — the removal journal. Agents and the CLI also have `diskcare.py discover` and `diskcare.py history`. `status.memory` — RAM (written by `memory` and the 5-minute tick, absent in old files): `level` = `ok` / `tight` / `pressure` / `critical` (worse at once, better only after 3 minutes), `headline`, `pressure` (kernel 1/2/4), `free_percent`, `swap_used_bytes`, `disk_free_bytes`, `eta_minutes` / `eta_reason` (forecast to critical from the free-memory trend and from swap growth against free disk space), `jetsam` (recent `JetsamEvent` reports by name), `top[]` (`name`, `kind`, `bytes`, `count`, `can_close`, `how` = `quit` / `simctl` / `docker`, `hint`), `auto[]` (strict orphans ended, or that would be ended), `offers[]`, `asked[]`, `actions[]`, `advice[]`. Memory decisions share `decisions.json` with `sweep` = `mem_quit` / `mem_sim` / `mem_docker` and a `verb` for the consent button; `decide --approve` re-checks the process start time or the device before quitting (AppleEvent, like ⌘Q) or shutting down. Questions for the person live in `decisions.json` (`pending[]`: `id`, `title`, `explain`, `safe`, `path`, `bytes`, `expires`); the app answers with `diskcare.py decide --id ID --approve|--decline` (JSON `{ok, freed?, reason?}`) and shows them in `DecisionPanel.swift`.
 
 ## Where the engine lives at runtime
 

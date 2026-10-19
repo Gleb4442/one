@@ -46,6 +46,14 @@ Only things that rebuild themselves, and only when nobody is using them:
 
 **Never touched:** your documents, desktop, photos, mail, keychains, git repositories and anything with uncommitted or unpushed work, open AI-agent sessions and their memory/history, other agents' folders (`~/.codex`, `~/.gemini`, `~/.cursor`), SwiftPM stores, and anything a running process has open.
 
+## Memory (RAM)
+
+Swap lives on the disk, so a full disk makes macOS run out of memory sooner ("Your system has run out of application memory") and start quitting apps. DiskPulse watches both: system memory-pressure events plus a light `sysctl` check every 15 s while the app runs, and the 5-minute background tick when it does not (`diskcare.py memory --json` shows the same report, `--act` acts).
+
+- **By itself, only under pressure** (or when the forecast says under 15 minutes): it ends strict orphans — MCP and language servers whose parent process is gone and that have no client left, and build tools of finished agent jobs. Polite `SIGTERM` after re-checking the process identity; never `SIGKILL`, `purge` or `sudo`.
+- **Only with your consent**, in the decision panel: quit a heavy app the way ⌘Q does (it still asks about unsaved documents), shut down an idle simulator (data stays), stop Docker Desktop when no containers run.
+- **Never:** system processes, other users' processes, running AI-agent sessions and their children, apps with windows, terminals.
+
 ## Your own rules (optional)
 
 Create `~/Library/Application Support/diskcare/config.json` to add personal rules. Nothing in it ever leaves your Mac. Example: [docs/config.example.json](docs/config.example.json).
@@ -55,7 +63,7 @@ Create `~/Library/Application Support/diskcare/config.json` to add personal rule
 | `protect` | Extra folders DiskPulse must never touch |
 | `spm_store` | A shared SwiftPM checkout folder; duplicate copies in Xcode build data become links to it |
 | `agent_sim_prefix` | Name prefix of simulators your agents create (e.g. `myapp-`) |
-| `erase_idle_simulators` | Also erase large idle shared simulators (default `false`) |
+| `erase_idle_simulators` | Offer to erase large idle shared simulators — only with your consent, in the decision panel (default `false`) |
 | `notify` | macOS notifications when space runs low (default `true`) |
 | `auto_deep` | Also run "deep" automatically below 20 GB (default `false`) |
 | `emergency_deep` | Run "deep" in an emergency — below 3 GB or minutes before it (default `true`) |

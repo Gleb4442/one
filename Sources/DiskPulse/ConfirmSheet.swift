@@ -22,7 +22,7 @@ struct ConfirmSheet: View {
                 if isPlanning {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text(L("Проверяем кандидатов…"))
+                        Text(plan == nil ? L("Проверяем кандидатов…") : L("Перепроверяем план…"))
                             .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
                     }
@@ -68,7 +68,7 @@ struct ConfirmSheet: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "info.circle")
                                     .font(.system(size: 10))
-                                Text(reason)
+                                Text(L("Пропущено: \(reason)"))
                                     .font(.system(size: 10.5))
                                     .lineLimit(1)
                             }
@@ -95,10 +95,11 @@ struct ConfirmSheet: View {
                             .foregroundColor(.secondary)
                     }
 
-                    if !plan.isFresh {
-                        Text(L("План устарел. Закройте окно и повторите проверку."))
+                    if plan.items.isEmpty && !isPlanning {
+                        Text(L("Сейчас убирать нечего: всё, что можно удалить без вопросов, уже удалено. Место занимает то, чем сейчас пользуются."))
                             .font(.system(size: 10.5))
-                            .foregroundColor(.red)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             } else if action.removes.isEmpty {

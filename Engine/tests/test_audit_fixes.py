@@ -327,6 +327,7 @@ class FakeLock:
 
 
 with patch.object(dc, "Lock", FakeLock), \
+        patch.object(dc, "memory_tick", lambda **kw: None), \
         patch.object(dc, "load_state", lambda: order.append("state") or {}), \
         patch.object(dc, "free_bytes", lambda: 50 * GB), \
         patch.object(dc, "decide", lambda *a: (None, "test")), \

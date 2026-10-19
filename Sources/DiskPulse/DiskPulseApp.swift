@@ -48,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var panel: FloatingPanel?
     private var managementWindow: NSWindow?
+    private var decisions: DecisionPresenter?
     let monitor = DiskMonitor()
     private var updateTask: Task<Void, Never>?
     private var activity: NSObjectProtocol?
@@ -80,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         
         setupPanel()
         setupStatusItem()
+        decisions = DecisionPresenter(care: monitor.care, anchor: { [weak self] in self?.statusItem?.button })
         setupGlobalHotKey()
         startStatusUpdates()
         NotificationCenter.default.addObserver(self, selector: #selector(openManagement),
@@ -150,6 +152,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             .background(Color(NSColor.windowBackgroundColor).overlay(Color.black.opacity(0.32)))
                             .environment(\.colorScheme, scheme),
                          path.replacingOccurrences(of: ".png", with: "-sheet-\(name)" + suffix))
+                }
+            }
+            // Вопрос «удалить или оставить?» у значка — образец без настоящих путей.
+            let sample = DiskDecision(id: "snapshot", sweep: "tmp_ask", path: "/private/tmp/video-frames",
+                short: "/private/tmp/video-frames", bytes: 2_300_000_000, idle_s: 3 * 86400,
+                title: "Удалить временную папку?",
+                explain: "Во временной папке «video-frames» лежит 2,1 ГБ, её не трогали 3 дн. Чья она, движок не знает, поэтому спрашивает.",
+                safe: "Не открыта ни одной программой, внутри нет git и сокетов. Удаляется навсегда.",
+                expires: Date().timeIntervalSince1970 + 3600)
+            for dark in [false, true] {
+                let scheme: ColorScheme = dark ? .dark : .light
+                let suffix = dark ? "-dark.png" : ".png"
+                for (name, state) in [("ask", DecisionState.ask), ("working", .working),
+                                      ("done", .done("Удалено — освобождено ≈2,1 ГБ"))] {
+                    save(DecisionCard(decision: sample, state: state, more: name == "ask" ? 1 : 0)
+                            .padding(30)
+                            .background(Color(NSColor.windowBackgroundColor))
+                            .environment(\.colorScheme, scheme),
+                         path.replacingOccurrences(of: ".png", with: "-decision-\(name)" + suffix))
                 }
             }
             NSApp.terminate(nil)

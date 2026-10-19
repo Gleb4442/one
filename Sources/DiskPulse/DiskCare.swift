@@ -19,22 +19,6 @@ public struct DiskCareStatus: Decodable, Sendable {
         public let swap_used_bytes: Int64?
         public let orphans: [Orphan]
     }
-    /// Read-only memory signal from the engine (absent in status files of older engines).
-    public struct Memory: Decodable, Sendable {
-        public struct Top: Decodable, Sendable {
-            public let name: String
-            public let rss_bytes: Int64
-            public let active_work: Bool
-        }
-        public let level: String
-        public let pressure: String?
-        public let swap_used_bytes: Int64?
-        public let swap_total_bytes: Int64?
-        public let swap_rate_bytes_per_hour: Int64?
-        public let headroom_bytes: Int64?
-        public let eta_hours_to_swap_full: Double?
-        public let top: [Top]?
-    }
     public struct Orphan: Decodable, Sendable, Identifiable {
         public var id: Int { pid }
         public let pid: Int
@@ -72,7 +56,6 @@ public struct DiskCareStatus: Decodable, Sendable {
     public let rate_bytes_per_hour: Int64?
     public let eta_hours_to_critical: Double?
     public let activity: Activity
-    public var memory: Memory? = nil
     public let advice: [String]
     public let note: String?
     public let running: Running?
@@ -80,9 +63,76 @@ public struct DiskCareStatus: Decodable, Sendable {
     public let history: [Clean]?
     public let auto: Auto
     public let updated_epoch: Double
+    /// Оперативная память (`diskcare.py memory`); в status.json старых версий её нет.
+    public var memory: MemoryStatus? = nil
+}
+
+/// Секция `memory` в status.json: уровень, своп, прогноз, кто ест память.
+public struct MemoryStatus: Decodable, Sendable {
+    public struct Consumer: Decodable, Sendable, Identifiable {
+        public var id: String { name + kind }
+        public let name: String
+        public let kind: String
+        public let bytes: Int64
+        public let count: Int
+        public let can_close: Bool
+        public let how: String?
+        public let hint: String?
+    }
+    public struct Action: Decodable, Sendable {
+        public let ts: Double
+        public let what: String
+        public let bytes: Int64?
+        public let auto: Bool?
+    }
+    /// ok / tight / pressure / critical.
+    public let level: String
+    public let headline: String
+    public let updated_epoch: Double
+    public var pressure: Int? = nil
+    public var free_percent: Int? = nil
+    public var swap_used_bytes: Int64? = nil
+    public var disk_free_bytes: Int64? = nil
+    public var eta_minutes: Double? = nil
+    public var eta_reason: String? = nil
+    public var top: [Consumer]? = nil
+    public var actions: [Action]? = nil
+    public var advice: [String]? = nil
+
+    public var needsAttention: Bool { level == "pressure" || level == "critical" }
 }
 
 private struct BusyReply: Decodable { let busy: Bool; let error: String? }
+
+/// Вопрос движка человеку: «удалить или оставить?» (decisions.json).
+public struct DiskDecision: Decodable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let sweep: String
+    public let path: String
+    public let short: String
+    public let bytes: Int64
+    public let idle_s: Int
+    public let title: String
+    public let explain: String
+    public let safe: String
+    public let expires: Double
+    /// Глагол кнопки согласия: «Закрыть», «Выключить», «Остановить»; нет — «Удалить».
+    public var verb: String? = nil
+
+    /// Вопрос о памяти: согласие закрывает программу или выключает устройство, а не удаляет файлы.
+    public var isMemory: Bool { sweep.hasPrefix("mem_") }
+
+    public var isFresh: Bool { expires > Date().timeIntervalSince1970 }
+}
+
+private struct DecisionsFile: Decodable { let pending: [DiskDecision]? }
+
+public struct DecisionReply: Decodable, Sendable {
+    public let ok: Bool
+    public let freed: Int64?
+    public let reason: String?
+    public let kept: String?
+}
 
 public struct CleanupPlan: Decodable, Sendable {
     public struct Item: Decodable, Sendable, Identifiable {
@@ -152,7 +202,11 @@ public final class DiskCareBridge: ObservableObject {
     @Published public private(set) var plan: CleanupPlan?
     @Published public private(set) var isPlanning = false
     @Published public private(set) var planError: String?
+    /// Решения, которых движок ждёт от человека; новые показывает DecisionPresenter.
+    @Published public private(set) var decisions: [DiskDecision] = []
     private var planGeneration = UUID()
+    private struct PlanRequest { let deep: Bool; let only: [String]; let cachePaths: [String] }
+    private var planRequest: PlanRequest?
 
     private var scriptsDir: String { EngineConfig.engineDir }
     private var script: String { "\(scriptsDir)/diskcare.py" }
@@ -173,9 +227,14 @@ public final class DiskCareBridge: ObservableObject {
         "spm_dedupe": L("дубли SPM"),
         "worktree_caches": ".build/node_modules",
         "nsird": "NSIRD_*",
+        "sign_clones": L("копии приложений (подпись)"),
+        "tmp_builds": L("сборки в /private/tmp"),
+        "tmp_ask": L("временные папки (с согласия)"),
+        "caches_ask": L("кэши приложений (с согласия)"),
     ] }
 
     private var pollTask: Task<Void, Never>?
+    private var memoryCheckRunning = false
 
     public init() {
         engineMissing = !FileManager.default.fileExists(atPath: script)
@@ -200,9 +259,44 @@ public final class DiskCareBridge: ObservableObject {
     }
 
     public func loadFromDisk() {
+        loadDecisions()
+        PulseNotificationManager.shared.drainQueue()
         guard let data = FileManager.default.contents(atPath: statusPath),
               let s = try? JSONDecoder().decode(DiskCareStatus.self, from: data) else { return }
         status = s
+    }
+
+    private func loadDecisions() {
+        let path = "\(EngineConfig.stateDir)/decisions.json"
+        let fresh = (FileManager.default.contents(atPath: path)
+            .flatMap { try? JSONDecoder().decode(DecisionsFile.self, from: $0) }?.pending ?? [])
+            .filter(\.isFresh)
+        if fresh != decisions { decisions = fresh }
+    }
+
+    /// Ответ на вопрос движка. Удаление движок перепроверяет целиком (кто держит,
+    /// свежие записи, тот же объект) и пишет в журнал «подтверждено человеком».
+    public func answer(_ decision: DiskDecision, delete: Bool,
+                       done: @escaping @MainActor (DecisionReply) -> Void) {
+        guard !engineMissing else {
+            done(DecisionReply(ok: false, freed: nil, reason: "Движок не найден", kept: nil)); return
+        }
+        let args = [script, "decide", "--id", decision.id, delete ? "--approve" : "--decline"]
+        Task.detached(priority: .userInitiated) {
+            let reply: DecisionReply
+            do {
+                let out = try Self.runPython(args, timeout: 420)
+                reply = (try? JSONDecoder().decode(DecisionReply.self, from: out))
+                    ?? DecisionReply(ok: false, freed: nil, reason: "Движок ответил непонятно", kept: nil)
+            } catch {
+                reply = DecisionReply(ok: false, freed: nil, reason: error.localizedDescription, kept: nil)
+            }
+            await MainActor.run {
+                self.loadFromDisk()
+                if delete, reply.ok { DiskScanner.shared.invalidateFolderMeasurements() }
+                done(reply)
+            }
+        }
     }
 
     /// Свежий статус (ps + statfs, ~0,3 с) — при открытии панели.
@@ -212,6 +306,22 @@ public final class DiskCareBridge: ObservableObject {
         Task.detached(priority: .utility) {
             let out = try? Self.runPython([script, "status", "--json"])
             await MainActor.run { self.apply(out) }
+        }
+    }
+
+    /// Проверка памяти: `memory --act --json`. Движок сам решает, действовать ли:
+    /// завершает только строгих сирот и только при давлении или прогнозе < 15 мин,
+    /// остальное кладёт вопросом в decisions.json. Не ждёт уборку диска.
+    public func checkMemory() {
+        guard !engineMissing, !memoryCheckRunning else { return }
+        memoryCheckRunning = true
+        let args = [script, "memory", "--act", "--json", "--trigger", "app"]
+        Task.detached(priority: .userInitiated) {
+            _ = try? Self.runPython(args, timeout: 90)
+            await MainActor.run {
+                self.memoryCheckRunning = false
+                self.loadFromDisk()   // движок дописал секцию memory в status.json
+            }
         }
     }
 
@@ -252,10 +362,13 @@ public final class DiskCareBridge: ObservableObject {
         }
     }
 
-    public func preparePlan(deep: Bool = false, only: [String] = [], cachePaths: [String] = []) {
+    public func preparePlan(deep: Bool = false, only: [String] = [], cachePaths: [String] = [],
+                            keepShown: Bool = false) {
         let generation = UUID()
         planGeneration = generation
-        plan = nil; planError = nil; isPlanning = true
+        planRequest = PlanRequest(deep: deep, only: only, cachePaths: cachePaths)
+        if !keepShown { plan = nil }
+        planError = nil; isPlanning = true
         var args = [script, "plan", "--trigger", "app", "--json", "--budget", "40"]
         if deep { args.append("--deep") }
         if !only.isEmpty { args += ["--only", only.joined(separator: ",")] }
@@ -278,7 +391,15 @@ public final class DiskCareBridge: ObservableObject {
     }
 
     public func resetPlan() {
-        planGeneration = UUID(); plan = nil; planError = nil; isPlanning = false
+        planGeneration = UUID(); plan = nil; planError = nil; isPlanning = false; planRequest = nil
+    }
+
+    /// Движок принимает план не старше 2 минут. Пока окно подтверждения открыто,
+    /// устаревающий план перепроверяется сам — старый виден, кнопка ждёт новый.
+    public func refreshPlanIfStale() {
+        guard let request = planRequest, let plan, !isPlanning, !isCleaning, planError == nil,
+              Date().timeIntervalSince1970 - plan.updated_epoch > 100 else { return }
+        preparePlan(deep: request.deep, only: request.only, cachePaths: request.cachePaths, keepShown: true)
     }
 
     public func setAutoDeep(_ on: Bool) {
