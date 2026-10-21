@@ -18,6 +18,8 @@ CLONES = os.path.join(box, "X"); os.mkdir(CLONES)
 os.environ["DISKCARE_SHARED_TMP"] = SHARED
 os.environ["DISKCARE_SIGN_CLONES"] = CLONES
 os.environ["DISKCARE_REMOVED_LOG"] = os.path.join(box, "removed.jsonl")
+DEV = os.path.join(box, "dev"); os.mkdir(DEV)
+os.environ["DISKCARE_DEV_ROOTS"] = DEV          # «~/Developer» песочницы: основные чекауты
 dc = _engine.load()
 dc.repo_roots = lambda: []   # настоящие воркtree машины тест не обходит
 GB, MB, H = dc.GB, dc.MB, dc.HOUR
@@ -482,5 +484,206 @@ make(f"{sb}/out/Products/Debug/App.o", b"o" * 65536); make(f"{sb}/checkouts/pkg/
 os.symlink("out/Products/Debug", f"{sb}/debug")
 check("swiftbuild: out/ — пересобираемая часть, исходники пакетов — нет",
       [os.path.basename(p) for p in dc.tmp_build_parts(sb)] == ["debug", "out"])
+
+# --- 7и. простаивающие сборки SwiftPM: по самой сборке, каждая часть отдельно ---
+class SpmLive:
+    """Как настоящий Live: путь занят, если открыт он сам или что-то под ним.
+    Открытая папка выше (cwd сессии в корне воркtree) части сборки не занимает."""
+    ps_ok = lsof_ok = True
+    own = ()
+    def __init__(self, open_paths=(), procs=(), mentions=(), running=None):
+        self.open = {os.path.realpath(p) for p in open_paths}
+        self.procs, self._mentions, self._running = list(procs), list(mentions), running
+    def busy(self, p):
+        p = os.path.realpath(p)
+        return any(o == p or o.startswith(p + "/") for o in self.open)
+    def cmd_mentions(self, needle):
+        return any(needle in m for m in self._mentions)
+    def cmd_matches(self, pattern):
+        import re
+        return bool(self._running and re.search(pattern, self._running))
+
+
+def spm_package(root, scratch=".build"):
+    """Пакет с простаивающей (3 дн.) .build: служебное SwiftPM + пересобираемое."""
+    b = os.path.join(root, scratch)
+    make(f"{root}/Package.swift" if scratch == ".build" else f"{os.path.dirname(b)}/Package.swift")
+    make(f"{root}/Sources/App/main.swift")
+    make(f"{b}/workspace-state.json"); make(f"{b}/manifest.pif"); make(f"{b}/.lock")
+    make(f"{b}/checkouts/dep/.git/HEAD"); make(f"{b}/checkouts/dep/Sources/d.swift")
+    make(f"{b}/repositories/dep-1234/HEAD"); make(f"{b}/artifacts/x/y.xcframework/Info.plist")
+    make(f"{b}/out/Products/Debug/App.o", b"o" * 65536); make(f"{b}/out/Intermediates/x/y/z.o")
+    make(f"{b}/plugins/cache/p.o"); make(f"{b}/index-build/arm64-apple-macosx/debug/i.o")
+    make(f"{b}/index-build/checkouts/dep/.git/HEAD")
+    os.symlink("out/Products/Debug", f"{b}/debug")
+    age_tree(root)
+    return b
+
+
+def spm_ctx(live, idle=2 * H):
+    c = FakeCtx(live, deep=True)
+    c.cache_idle = idle
+    return c
+
+
+def spm_items(ctx, cwds=None):
+    with patch.object(dc, "process_cwds", lambda pids: {p: (cwds or {}).get(p) for p in pids}):
+        return list(dc.sweep_spm_builds_idle(ctx))
+
+
+dc.SPM_IDLE_MIN = 1
+dc.APPROVED_IDENTITIES = None   # прошлые разделы подтверждали свои планы
+dc.MEASURED_IDENTITIES.clear()
+main_pkg = os.path.join(DEV, "app")
+mb = spm_package(main_pkg)
+lsp_lock = f"{mb}/index-build/arm64-apple-macosx/debug/index/lock.mdb"
+make(lsp_lock); age_tree(f"{mb}/index-build")
+check("часть .build основного чекаута в белом списке, служебное SwiftPM — нет",
+      dc.permitted(f"{mb}/out") and dc.second_key(f"{mb}/out") and dc.permitted(f"{mb}/index-build")
+      and not dc.permitted(f"{mb}/checkouts") and not dc.permitted(f"{mb}/repositories")
+      and not dc.permitted(mb) and not dc.permitted(f"{main_pkg}/Sources")
+      and not dc.permitted(f"{mb}/workspace-state.json"))
+check("самопроверка правил по-прежнему чистая", dc.safety_selftest() == [])
+check("часть сборки — пересоздаваемый кэш (служебный .git внутри index-build)",
+      dc.disposable_cache(f"{mb}/index-build") and not dc.disposable_cache(f"{mb}/checkouts"))
+
+lsp = SpmLive(open_paths=[lsp_lock])
+items = spm_items(spm_ctx(lsp))
+check("основной чекаут с простаивающей .build — в плане deep",
+      [(i.sweep, i.tier, i.key) for i in items] == [("spm_builds_idle", "deep", mb)])
+check("описание в стиле соседей",
+      items and items[0].desc == "app: .build — сборка не менялась 3 дн., пересоберётся (index-build занят — остаётся)")
+
+dc.DRY_RUN = False
+with patch.object(dc, "guard_live", return_value=lsp), patch.object(dc, "process_cwds", lambda pids: {}):
+    dc.apply_items(spm_ctx(lsp), items, quiet=True)
+check("out, plugins и ссылка debug удалены",
+      not os.path.exists(f"{mb}/out") and not os.path.exists(f"{mb}/plugins") and not os.path.lexists(f"{mb}/debug"))
+check("занятая часть (index-build у sourcekit-lsp) осталась", os.path.exists(lsp_lock))
+check("checkouts, repositories, artifacts, workspace-state.json и исходники остались",
+      all(os.path.exists(p) for p in (f"{mb}/checkouts/dep/.git/HEAD", f"{mb}/repositories/dep-1234/HEAD",
+                                      f"{mb}/artifacts/x/y.xcframework/Info.plist", f"{mb}/workspace-state.json",
+                                      f"{main_pkg}/Package.swift", f"{main_pkg}/Sources/App/main.swift")))
+rows = [json.loads(l) for l in open(dc.REMOVED_LOG, encoding="utf-8")]
+check("журнал: spm_builds_idle", rows[-1]["sweep"] == "spm_builds_idle" and rows[-1]["n_paths"] == 3)
+
+fresh_pkg = os.path.join(DEV, "fresh")
+fb = spm_package(fresh_pkg)
+make(f"{fb}/out/Intermediates/x/new.o")
+def keys(ctx, cwds=None):
+    return [i.key for i in spm_items(ctx, cwds)]
+
+
+check("свежая запись в сборке → пропуск", fb not in keys(spm_ctx(SpmLive())))
+recent = time.time() - 5 * 60
+age_tree(fb, recent)
+check("тишина короче RECENT_WRITE → пропуск даже при нулевом пороге", fb not in keys(spm_ctx(SpmLive(), idle=0)))
+age_tree(fb, time.time() - 3 * H)
+check("3 ч тишины: при пороге 6 ч — пропуск", fb not in keys(spm_ctx(SpmLive(), idle=6 * H)))
+check("3 ч тишины: при пороге 2 ч — в плане", fb in keys(spm_ctx(SpmLive())))
+age_tree(fb, OLD)
+
+build_pkg = os.path.join(DEV, "building")
+bb = spm_package(build_pkg)
+builder = SpmLive(procs=[(4242, 1, 60, "/usr/bin/swift-build --configuration debug")])
+check("идущая сборка в каталоге пакета (cwd) → весь .build пропущен",
+      fb in [i.key for i in spm_items(spm_ctx(builder), {4242: build_pkg + "/Sources"})]
+      and bb not in [i.key for i in spm_items(spm_ctx(builder), {4242: build_pkg + "/Sources"})])
+driver = SpmLive(procs=[(4243, 1, 60, f"swift test --package-path {build_pkg}")])
+check("сборка, чья команда называет пакет → пропуск", bb not in [i.key for i in spm_items(spm_ctx(driver), {4243: "/"})])
+check("cwd сборки не узнать → пропуск", bb not in [i.key for i in spm_items(spm_ctx(builder), {4242: None})])
+check("сборка в другом пакете не мешает",
+      bb in [i.key for i in spm_items(spm_ctx(builder), {4242: os.path.join(DEV, "other")})])
+check("редактор с cwd в пакете — не сборка", bb in [i.key for i in spm_items(
+    spm_ctx(SpmLive(procs=[(4244, 1, 60, "/usr/bin/vim Package.swift")])), {4244: build_pkg})])
+
+# Сборка стартовала, пока план собирался: повторная проверка перед удалением.
+item = next(i for i in spm_items(spm_ctx(SpmLive())) if i.key == bb)
+with patch.object(dc, "guard_live", return_value=builder), \
+        patch.object(dc, "process_cwds", lambda pids: {4242: build_pkg}):
+    lc = spm_ctx(builder)
+    late = dc.apply_items(lc, [item], quiet=True)
+check("сборка стартовала после плана → ничего не удалено", late == {} and os.path.exists(f"{bb}/out/Products/Debug/App.o")
+      and any("идёт сборка" in m for m in lc.skipped))
+make(f"{bb}/plugins/cache/new.o")
+with patch.object(dc, "guard_live", return_value=SpmLive()), patch.object(dc, "process_cwds", lambda pids: {}):
+    lc = spm_ctx(SpmLive())
+    late = dc.apply_items(lc, [item], quiet=True)
+check("свежая запись после плана → ничего не удалено", late == {} and os.path.exists(f"{bb}/out/Products/Debug/App.o")
+      and any("свежая запись" in m for m in lc.skipped))
+
+# Воркtree, в корне которого стоит простаивающая сессия (cwd), а sourcekit-lsp держит
+# index-build: сам воркtree занят, но его .build/out — нет (21.10, причины 2 и 3).
+repo = os.path.join(DEV, "mono")
+wt = os.path.join(repo, ".claude", "worktrees", "feature")
+rb = spm_package(repo)
+wb = spm_package(wt)
+pb = spm_package(wt, "Packages/Kit/.build")
+make(f"{wt}/web/node_modules/left-pad/index.js", b"j" * 65536); age_tree(wt)
+wt_lock = f"{wb}/index-build/arm64-apple-macosx/debug/index/lock.mdb"
+make(wt_lock); age_tree(f"{wb}/index-build")
+session = SpmLive(open_paths=[wt, wt_lock])
+dc.repo_roots = lambda: [repo]
+w_items = spm_items(spm_ctx(session))
+check("воркtree с сессией в корне: .build и Packages/*/.build в плане",
+      {wb, pb} <= {i.key for i in w_items})
+check("Packages/*/.build: подпись с путём от корня воркtree",
+      any(i.desc.startswith("mono/feature: Packages/Kit/.build — ") for i in w_items))
+check("подпись воркtree: mono/feature",
+      any(i.desc.startswith("mono/feature: .build — ") and "index-build занят" in i.desc for i in w_items))
+check("сборка в другом пакете не держит воркtree", wb in [i.key for i in spm_items(
+    spm_ctx(SpmLive(procs=[(4245, 1, 60, "/usr/bin/swift-build")])), {4245: os.path.join(DEV, "app", "x")})])
+in_wt = SpmLive(procs=[(4246, 1, 60, "/usr/bin/swift-build")])
+got = keys(spm_ctx(in_wt), {4246: wt})
+check("сборка в воркtree держит только его, основной чекаут репо — в плане", rb in got and wb not in got)
+wc = FakeCtx(FakeLive(), deep=True); wc.cache_idle = 86400
+with patch.object(dc, "du", return_value=100 * MB):
+    old_cache = [i.key for i in dc.sweep_worktree_caches(wc)]
+check("worktree_caches больше не берёт .build (их берёт spm_builds_idle), node_modules — берёт",
+      not any(k.endswith(".build") for k in old_cache) and f"{wt}/web/node_modules" in old_cache)
+dc.repo_roots = lambda: []
+
+# --- 7к. кэш uv: при простое — safe, живой uv держит его ----------------------
+uv = os.path.join(box, "uv-cache")
+make(f"{uv}/archive-v0/abc/lib/site-packages/x.py"); make(f"{uv}/wheels-v5/pypi/x/x.whl")
+make(f"{uv}/.lock"); make(f"{uv}/CACHEDIR.TAG"); age_tree(uv)
+quiet = SpmLive()
+
+
+class UvCtx:
+    now = time.time()
+    deep = False
+    live = quiet
+    skipped = []
+
+
+def uv_items(live):
+    UvCtx.live = live
+    with patch.object(dc, "UV_CACHE", uv), patch.object(dc, "run", return_value=""), \
+            patch.object(dc, "DEVICE_SUPPORT", os.path.join(box, "none")), \
+            patch.object(dc, "du", return_value=200 * MB):
+        return [i for i in dc.sweep_tool_caches(UvCtx()) if "uv" in i.desc]
+
+
+got = uv_items(quiet)
+check("простаивающий кэш uv — safe-пункт", [i.tier for i in got] == ["safe"] and got[0].key == uv)
+check("в белом списке разделы кэша uv, а не сам кэш и не соседи",
+      dc.permitted(dc.H(".cache/uv/archive-v0")) and not dc.permitted(dc.H(".cache/uv"))
+      and not dc.permitted(dc.H(".cache/other/x")) and not dc.permitted(dc.H(".local/share/uv/tools/x")))
+with patch.object(dc, "UV_CACHE", uv):
+    parts = dc.uv_cache_idle_parts(UvCtx())
+check("удаляются разделы, .lock и CACHEDIR.TAG остаются",
+      sorted(os.path.basename(p) for p in parts) == ["archive-v0", "wheels-v5"])
+check("запущенный uvx держит кэш", uv_items(SpmLive(running="/Users/me/.local/bin/uvx mcp-server-x")) == [])
+check("открытый файл в кэше (python из archive-v0) держит кэш",
+      uv_items(SpmLive(open_paths=[f"{uv}/archive-v0/abc/lib/site-packages/x.py"])) == [])
+dc.DRY_RUN = False
+with patch.object(dc, "guard_live", return_value=SpmLive(running="uv pip install x")):
+    uc = spm_ctx(quiet)
+    late = dc.apply_items(uc, got, quiet=True)
+check("uv запустили после плана → кэш остался", late == {} and any("uv или uvx снова запущен" in m for m in uc.skipped)
+      and os.path.exists(f"{uv}/archive-v0/abc/lib/site-packages/x.py"))
+make(f"{uv}/wheels-v5/pypi/x/new.whl")
+check("в кэш писали меньше часа назад — пропуск", uv_items(quiet) == [])
 
 sys.exit(check.done())

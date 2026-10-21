@@ -40,7 +40,7 @@ Only things that rebuild themselves, and only when nobody is using them:
 |---|---|
 | Xcode build data of deleted projects/worktrees, old `ModuleCache`, `PIFCache` | Xcode build data of projects not opened for 7 days, or of agent worktrees idle for a day |
 | `tmp` of finished Claude Code background jobs (2 h after the session ends) | Simulators created for finished agent jobs |
-| npm / npx / VS Code / headless-Chrome caches, `brew cleanup`, `pnpm store prune`, `uv cache prune` | `.build` / `node_modules` in agent worktrees idle for a day |
+| npm / npx / VS Code / headless-Chrome / pip / uv caches while the tool is not running, `brew cleanup`, `pnpm store prune`, `uv cache prune` | `node_modules` in agent worktrees idle for a day; rebuildable parts of SwiftPM `.build` in any checkout or worktree whose build has been quiet for a day (6 h below 20 GB, 2 h below 8 GB), part by part — a part an editor holds open stays |
 | Leftover Docker Desktop updates, iPhone install deltas, empty temp folders | |
 
 **Never touched:** your documents, desktop, photos, mail, keychains, git repositories and anything with uncommitted or unpushed work, open AI-agent sessions and their memory/history, other agents' folders (`~/.codex`, `~/.gemini`, `~/.cursor`), SwiftPM stores, and anything a running process has open.

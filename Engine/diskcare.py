@@ -94,6 +94,7 @@ MODULE_CACHE = os.path.join(DERIVED, "ModuleCache.noindex")
 SIM_DEVICES = H("Library/Developer/CoreSimulator/Devices")
 DEVICE_SUPPORT = H("Library/Developer/Xcode/iOS DeviceSupport")
 PIP_CACHE = H("Library/Caches/pip")
+UV_CACHE = H(".cache/uv")
 
 # --- Состояние и личные настройки ------------------------------------------
 # Всё, что движок пишет, лежит здесь (DISKCARE_STATE_DIR — для тестов).
@@ -242,6 +243,10 @@ CLANG_MODULE_CACHE = os.environ.get("DISKCARE_CLANG_MODULE_CACHE") or (
     os.path.join(_USER_VAR, "C", "clang", "ModuleCache") if _USER_VAR else None)
 CLANG_MODULE_CACHE = os.path.realpath(CLANG_MODULE_CACHE) if CLANG_MODULE_CACHE else None
 DELETE_ROOTS = [r for r in (HOME, TMPDIR, SHARED_TMP, SIGN_CLONES, CLANG_MODULE_CACHE) if r]
+# Где лежат основные чекауты: их .build смотрит spm_builds_idle (DISKCARE_DEV_ROOTS —
+# для тестов, через двоеточие). Сами папки не удаляются никогда — только части .build.
+DEV_ROOTS = [os.path.realpath(os.path.expanduser(p)) for p in
+             (os.environ.get("DISKCARE_DEV_ROOTS") or H("Developer")).split(os.pathsep) if p]
 
 THRESHOLD_GB = 20      # ниже — deep, если разрешён auto_deep
 EMERGENCY_GB = 3       # ниже — audit советует --emergency
@@ -313,6 +318,7 @@ ALLOWED = [_glob_re(p) for p in [
     H(".npm/_cacache"),
     H(".npm/_npx/*"),
     PIP_CACHE + "/http", PIP_CACHE + "/http-v2",   # скачанные колёса; wheels (сборки) не трогаем
+    UV_CACHE + "/*",                     # разделы кэша uv (archive-v0, wheels-v5, …); сам кэш остаётся
     "**/.claude/worktrees/*/Packages/*/.build",
     "**/.claude/worktrees/*/.build",
     "**/.claude/worktrees/*/node_modules",
@@ -724,7 +730,7 @@ def disposable_cache(path):
     c = canonical(path)
     if os.path.lexists(os.path.join(c, ".git")) or "/.git/" in c + "/":
         return False   # корень репозитория или его история — никогда не кэш
-    if any(r.match(c) for r in _CACHE_RX):
+    if any(r.match(c) for r in _CACHE_RX) or spm_scratch_part(c):
         return True
     parent, name = os.path.split(c)
     if os.path.basename(parent) == "tmp" and os.path.dirname(os.path.dirname(parent)) == canonical(JOBS) \
@@ -981,6 +987,55 @@ def newest_mtime(path):
     except OSError:
         pass
     return max(stamps) if stamps else 0
+
+
+def newest_tree_mtime(path, limit=None, seconds=None):
+    """Новейший mtime под path: все каталоги (каталог меняет mtime, когда в нём
+    создают, переименовывают или удаляют запись — так пишет любая сборка и любой
+    менеджер пакетов) и файлы двух верхних уровней (build.db, description.json,
+    манифесты). Обход ограничен по записям и времени; не уложился, нет прав,
+    другой том — None, и такую папку не трогают."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    newest = st.st_mtime
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return newest
+    dl, ds = scan_budget(True)
+    limit = dl if limit is None else limit
+    deadline = time.monotonic() + _scan_seconds(ds if seconds is None else seconds)
+    stack, seen = [(path, 0)], 0
+    while stack:
+        current, depth = stack.pop()
+        try:
+            it = os.scandir(current)
+        except (FileNotFoundError, NotADirectoryError):
+            if current == path:
+                return None
+            continue   # подкаталог исчез во время обхода
+        except OSError:
+            return None
+        with it:
+            for e in it:
+                seen += 1
+                if seen > limit or time.monotonic() > deadline:
+                    return None
+                try:
+                    is_dir = e.is_dir(follow_symlinks=False)
+                    if not is_dir and depth >= 2:
+                        continue
+                    est = e.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return None
+                if est.st_dev != st.st_dev:
+                    return None
+                newest = max(newest, est.st_mtime)
+                if is_dir:
+                    stack.append((e.path, depth + 1))
+    return newest
 
 
 def free_bytes():
@@ -1881,6 +1936,11 @@ def sweep_tool_caches(ctx):
                 if size > 50 * MB:
                     yield Item("tool_caches", "safe", f"кэш загрузок pip ({os.path.basename(p)})",
                                size, lambda p=p: remove(p), key=p)
+    parts = uv_cache_idle_parts(ctx)
+    size = sum(du(p) for p in parts)
+    if size > 50 * MB:
+        yield Item("tool_caches", "safe", f"кэш uv ({short(UV_CACHE)}: {len(parts)} разд., не писали больше часа)",
+                   size, lambda ps=parts: remove_uv_parts(ctx, ps), key=UV_CACHE)
     if os.path.isdir(DEVICE_SUPPORT):
         vers = sorted((os.path.join(DEVICE_SUPPORT, v) for v in os.listdir(DEVICE_SUPPORT)),
                       key=newest_mtime, reverse=True)
@@ -1888,6 +1948,40 @@ def sweep_tool_caches(ctx):
             yield Item("tool_caches", "safe", f"символы старой iOS {os.path.basename(v)}",
                        du(v), lambda p=v: remove(p), key=v)
     yield from sweep_unavailable_sims(ctx)
+
+
+UV_RUN_RX = r"(^|/)uvx?(\s|$)"
+
+
+def uv_cache_idle_parts(ctx):
+    """Разделы кэша uv (archive-v0, wheels-v5, simple-v*, …), если uv и uvx не
+    запущены, кэш никто не держит и в него не писали час. Это скачанные и
+    собранные пакеты — uv скачает их снова; окружения `uv tool` живут в
+    ~/.local/share/uv и не затрагиваются, служебные .lock и CACHEDIR.TAG
+    остаются. 21.10 при аварии — 1,3 ГБ, а `uv cache prune` идёт только
+    вручную (pkg_prune, медленно). Каталоги, а не `uv cache clean`: uv под
+    launchd часто не в PATH, а удаление идёт через белый список и last_look."""
+    if not os.path.isdir(UV_CACHE) or os.path.islink(UV_CACHE):
+        return []
+    live = ctx.live
+    if live.cmd_matches(UV_RUN_RX) or live.busy(UV_CACHE) or live.cmd_mentions(UV_CACHE):
+        return []   # uvx держит отсюда MCP-серверы и инструменты
+    try:
+        entries = sorted(os.scandir(UV_CACHE), key=lambda e: e.name)
+    except OSError:
+        return []
+    parts = [e.path for e in entries if e.is_dir(follow_symlinks=False)]
+    for p in parts:
+        newest = newest_tree_mtime(p)
+        if newest is None or ctx.now - newest < HOUR:
+            return []
+    return parts
+
+
+def remove_uv_parts(ctx, parts):
+    if not DRY_RUN and guard_live().cmd_matches(UV_RUN_RX):
+        raise Skipped("uv или uvx снова запущен")
+    remove_each(ctx, parts)
 
 
 def sweep_unavailable_sims(ctx):
@@ -2264,15 +2358,16 @@ def sim_still_idle(udid, path):
 
 
 def sweep_worktree_caches(ctx):
-    """Сборочные кэши в воркtree без активности сутки: Packages/*/.build (крупные
-    SDK — до нескольких ГБ) и node_modules. Сам воркtree, ветка и
-    незакоммиченная работа остаются; уходит только то, что в .gitignore."""
+    """node_modules в воркtree без активности сутки. Сам воркtree, ветка и
+    незакоммиченная работа остаются; уходит только то, что в .gitignore.
+    .build (и Packages/*/.build) — в spm_builds_idle: там тишина меряется по
+    самой сборке, а не по воркtree, и занятая часть не держит остальные."""
     for repo in repo_roots():
         for wt in worktrees(repo):
             idle = worktree_idle_for(ctx, wt)
             if idle is None:
                 continue
-            cands = glob.glob(os.path.join(wt, "Packages", "*", ".build")) + [os.path.join(wt, ".build")]
+            cands = []
             for depth in ("", "*", "*/*"):
                 cands += glob.glob(os.path.join(wt, depth, "node_modules"))
             for c in cands:
@@ -2397,6 +2492,178 @@ def tmp_build_parts(path):
     kind = _build_root_kind(names)
     parts = names & (XCODE_DD_PARTS if kind == "xcode" else SPM_SCRATCH_PARTS if kind == "spm" else set())
     return sorted(os.path.join(path, p) for p in parts)
+
+
+# --- Простаивающие сборки SwiftPM в репозиториях ------------------------------
+# .build основного чекаута и воркtree. 21.10 при 4,4 ГБ свободного аварийная
+# чистка сказала «удалять нечего», а вручную нашлось 6 ГБ: .build основных
+# чекаутов не смотрел никто, а воркtree целиком считался занятым — sourcekit-lsp
+# держал .build/index-build, а простаивающая сессия Claude стояла в корне
+# воркtree (cwd). Поэтому тишина и занятость меряются по самой сборке, каждая
+# пересобираемая часть отдельно; checkouts, repositories, artifacts и
+# workspace-state.json остаются, исходники и git не трогаются.
+SPM_IDLE_MIN = 50 * MB
+SPM_BUILD_NAMES = {"swift-build", "swift-test", "swift-package", "swift-run", "xcode" + "build"}
+SPM_DRIVER_RX = re.compile(r"(^|/)swift\s+(build|test|package|run)(\s|$)")
+_SPM_BASES = ["**/.claude/worktrees/*", H("*")] + [r + "/*" for r in DEV_ROOTS]
+SPM_PART_RX = [_glob_re(base + sub + "/.build/" + part)
+               for base in _SPM_BASES for sub in ("", "/Packages/*") for part in sorted(SPM_SCRATCH_PARTS)]
+ALLOWED.extend(SPM_PART_RX)
+
+
+def is_spm_scratch(path):
+    try:
+        return _build_root_kind(set(os.listdir(path))) == "spm"
+    except OSError:
+        return False
+
+
+def spm_scratch_part(path):
+    """Пересобираемая часть .build пакета SwiftPM в чекауте или воркtree."""
+    c = canonical(path)
+    return any(r.match(c) for r in SPM_PART_RX) and is_spm_scratch(os.path.dirname(c))
+
+
+def spm_checkouts():
+    """[(корень, подпись)]: репозитории с воркtree, их воркtree и пакеты в
+    DEV_ROOTS (Package.swift в корне или в Packages/*). Без повторов."""
+    seen, out = set(), []
+
+    def add(root, label):
+        r = os.path.realpath(root)
+        if r not in seen and os.path.isdir(r):
+            seen.add(r)
+            out.append((r, label))
+    def name(d):   # «any» для ~/Developer/any, иначе путь: в доме бывают одноимённые копии
+        return os.path.basename(d) if os.path.dirname(os.path.realpath(d)) in DEV_ROOTS else short(d)
+    for repo in repo_roots():
+        add(repo, name(repo))
+        for wt in worktrees(repo):
+            add(wt, f"{os.path.basename(repo)}/{os.path.basename(wt)}")
+    for root in DEV_ROOTS:
+        base = glob.escape(root)
+        found = glob.glob(os.path.join(base, "*", "Package.swift")) + \
+            [os.path.dirname(os.path.dirname(m)) for m in glob.glob(os.path.join(base, "*", "Packages", "*", "Package.swift"))]
+        for m in sorted(found):
+            d = os.path.dirname(m) if m.endswith("/Package.swift") else m
+            add(d, name(d))
+    return out
+
+
+def spm_scratch_dirs(root):
+    """.build и Packages/*/.build — только настоящие scratch SwiftPM, не ссылки."""
+    cands = [os.path.join(root, ".build")] + sorted(glob.glob(os.path.join(glob.escape(root), "Packages", "*", ".build")))
+    return [c for c in cands if not os.path.islink(c) and os.path.isdir(c) and is_spm_scratch(c)]
+
+
+def spm_builds(live):
+    """[(команда, cwd или None)] идущих сборок SwiftPM/Xcode по снимку ps."""
+    own = getattr(live, "own", ())
+    found = []
+    for pid, _ppid, _et, cmd in getattr(live, "procs", None) or []:
+        if pid in own:
+            continue
+        if os.path.basename(cmd.split(" ", 1)[0]) in SPM_BUILD_NAMES or SPM_DRIVER_RX.search(cmd) \
+                or BUILD_RX.search(cmd):
+            found.append((pid, cmd))
+    cwds = process_cwds([pid for pid, _ in found])
+    return [(cmd, os.path.realpath(cwds[pid]) if cwds[pid] else None) for pid, cmd in found if pid in cwds]
+
+
+def build_in_checkout(builds, root):
+    """Сборка идёт в этом чекауте: её cwd внутри него или команда называет его
+    путь. Воркtree внутри основного чекаута — отдельные чекауты; cwd не узнали —
+    считаем, что здесь."""
+    own_part = re.compile(re.escape(root) + r"(?!/\.claude/worktrees/)(?=/|\s|$|[\"'])")
+    for cmd, cwd in builds:
+        if cwd is None or own_part.match(cwd) or own_part.search(cmd):
+            return True
+    return False
+
+
+def spm_idle_parts(live, scratch, need, now):
+    """(части к удалению, занятые части, новейшая запись) или None. Часть, которую
+    держит или называет живой процесс, остаётся (index-build у sourcekit-lsp), а
+    остальным это не мешает. Тишина — по всем незанятым частям и служебным
+    файлам .build (build.db, manifest.pif …): новейшая запись старше need.
+    Ссылка (debug → out/Products/Debug) уходит только вместе со своей частью."""
+    parts = tmp_build_parts(scratch)
+    busy = {p for p in parts if live.busy(p) or live.cmd_mentions(p) or live.cmd_mentions(os.path.realpath(p))}
+    free = [p for p in parts if p not in busy]
+    if not free:
+        return None
+    stamps = []
+    try:
+        for e in os.scandir(scratch):
+            if e.name != ".lock" and not e.is_dir(follow_symlinks=False):
+                stamps.append(e.stat(follow_symlinks=False).st_mtime)
+    except OSError:
+        return None
+    for p in free:
+        stamps.append(newest_tree_mtime(p))
+    if any(s is None for s in stamps):
+        return None
+    newest = max(stamps)
+    if now - newest < max(need, RECENT_WRITE):
+        return None
+    real_scratch = os.path.realpath(scratch)
+    real = {p for p in free if not os.path.islink(p)}
+    chosen = sorted(real)
+    for p in free:
+        if p in real:
+            continue
+        target = os.path.realpath(p)
+        if not os.path.lexists(target):
+            chosen.append(p)   # висячая ссылка
+        elif target.startswith(real_scratch + "/"):
+            top = os.path.join(scratch, os.path.relpath(target, real_scratch).split("/", 1)[0])
+            if top in real:
+                chosen.append(p)
+    return (sorted(chosen), sorted(busy), newest) if chosen else None
+
+
+def remove_spm_parts_if_idle(ctx, root, scratch, parts):
+    """План собирался минутами: могла стартовать сборка или ожить часть."""
+    if not DRY_RUN:
+        live = guard_live()
+        if build_in_checkout(spm_builds(live), root):
+            raise Skipped("в каталоге пакета идёт сборка")
+        fresh = spm_idle_parts(live, scratch, RECENT_WRITE, time.time())
+        if fresh is None:
+            raise Skipped("в сборке свежая запись или её не удалось проверить")
+        parts = [p for p in parts if p in fresh[0]]
+        if not parts:
+            raise Skipped("части сборки заняты живым процессом")
+    remove_each(ctx, parts)
+
+
+def sweep_spm_builds_idle(ctx):
+    """Сборки SwiftPM (.build) в основных чекаутах и воркtree, которые молчат
+    дольше cache_idle (2 ч при < 8 ГБ, 6 ч при < 20 ГБ, иначе сутки). Удаляются
+    только пересобираемые части; сам чекаут, ветки и незакоммиченное остаются."""
+    need = max(getattr(ctx, "cache_idle", None) or cache_idle_after(getattr(ctx, "free_before", None)),
+               RECENT_WRITE)
+    builds = None
+    for root, label in spm_checkouts():
+        for scratch in spm_scratch_dirs(root):
+            if builds is None:
+                builds = spm_builds(ctx.live)
+            if build_in_checkout(builds, root):
+                break
+            pick = spm_idle_parts(ctx.live, scratch, need, ctx.now)
+            if not pick:
+                continue
+            parts, busy, newest = pick
+            parts = [p for p in parts if permitted(p) and second_key(p)]
+            size = sum(du(p) for p in parts)
+            if not parts or size < SPM_IDLE_MIN:
+                continue
+            note = f" ({', '.join(os.path.basename(b) for b in busy)} занят — остаётся)" if busy else ""
+            yield Item("spm_builds_idle", "deep",
+                       f"{label}: {os.path.relpath(scratch, root)} — сборка не менялась {age(ctx.now - newest)},"
+                       f" пересоберётся{note}",
+                       size, lambda r=root, s=scratch, ps=parts: remove_spm_parts_if_idle(ctx, r, s, ps),
+                       target=scratch, key=scratch)
 
 
 def _tmp_children(ctx):
@@ -2587,6 +2854,7 @@ SWEEPS = [
     ("derived_idle",      "deep", sweep_derived_idle,      set()),
     ("sims",              "deep", sweep_sims,              set()),
     ("worktree_caches",   "deep", sweep_worktree_caches,   set()),
+    ("spm_builds_idle",   "deep", sweep_spm_builds_idle,   set()),
     ("nsird",             "safe", sweep_nsird,             {"long"}),
     ("tmp_ask",           "ask",  sweep_tmp_ask,           set()),
     ("caches_ask",        "ask",  sweep_caches_ask,        set()),
@@ -2597,7 +2865,7 @@ SWEEPS = [
     ("tmp_builds_ask",    "ask",  sweep_tmp_builds_ask,    set()),
 ]
 EMERGENCY_ORDER = ["jobs_tmp", "sign_clones", "tmp_builds", "derived_orphans", "sims", "derived_idle", "pif",
-                   "docker", "coredevice_deltas", "worktree_caches", "module_cache",
+                   "docker", "coredevice_deltas", "spm_builds_idle", "worktree_caches", "module_cache",
                    "tool_caches", "nsird"]
 
 
@@ -3260,7 +3528,8 @@ SWEEP_LABELS = {
     "pkg_prune": "brew/pnpm/uv",
     "derived_idle": "сборки неактивных воркtree",
     "sims": "симуляторы мёртвых задач",
-    "worktree_caches": ".build/node_modules неактивных воркtree",
+    "worktree_caches": "node_modules неактивных воркtree",
+    "spm_builds_idle": "простаивающие сборки SwiftPM (.build)",
     "nsird": "пустые NSIRD_*",
     "sign_clones": "брошенные копии приложений (подпись)",
     "tmp_builds": "сборки в /private/tmp",
@@ -3374,6 +3643,38 @@ def process_cwd(pid):
             except ValueError:
                 ino = None
     return (path, ino) if path else None
+
+
+def process_cwds(pids):
+    """{pid: рабочая папка или None} одним вызовом lsof. None — процесс жив, но
+    его папку узнать не удалось; ушедшие процессы в ответ не попадают."""
+    pids = sorted({int(p) for p in pids})
+    if not pids:
+        return {}
+    out = run(["lsof", "-a", "-d", "cwd", "-p", ",".join(map(str, pids)), "-Fpn"],
+              timeout=20, any_code=True)
+    found, pid = {}, None
+    for line in (out or "").splitlines():
+        if line.startswith("p"):
+            try:
+                pid = int(line[1:])
+            except ValueError:
+                pid = None
+        elif line.startswith("n") and pid is not None:
+            found[pid] = line[1:]
+    result = {}
+    for p in pids:
+        if p in found:
+            result[p] = found[p]
+            continue
+        try:
+            os.kill(p, 0)
+        except ProcessLookupError:
+            continue   # завершился между ps и lsof
+        except OSError:
+            pass
+        result[p] = None
+    return result
 
 
 def cwd_deleted(pid):
