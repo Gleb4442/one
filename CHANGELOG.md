@@ -14,6 +14,8 @@ Sections: **Added**, **Changed**, **Fixed**, **Safety** (anything about what can
 ### Added
 - Hidden caches: DiskPulse now clears the caches of closed apps inside Application Support (Claude, Notion, Figma, VS Code, Slack, browsers and other Electron apps), leftovers of app auto-updates, logs and crash reports older than 30 days, downloaded iPhone firmware, old device symbols and old prisma engines.
 - «Глубже…» also offers, only with your consent: old installers in Downloads, iPhone backups older than six months, and AI models (Hugging Face, LM Studio) you have not downloaded for a month.
+- Git leftovers: temporary pack files that a crashed `git repack` or `git gc` left behind (often gigabytes) are removed once nothing has written them for 30 minutes (15 when space is low), nothing holds them open and no git command is running in that repository.
+- Codex snapshots: when Codex's per-turn snapshots (`refs/codex/…`) keep 500 MB or more of large files that no branch contains, DiskPulse asks once. If you agree, it deletes those snapshots, compacts the repository and adds the folders to `.git/info/exclude` so Codex stops snapshotting them. Your working files stay.
 
 ### Changed
 - DiskPulse no longer asks you to quit apps, shut down simulators or stop Docker when memory or space runs low. If an app is open, you are using it. Under memory pressure it frees disk space for swap instead.
@@ -23,6 +25,7 @@ Sections: **Added**, **Changed**, **Fixed**, **Safety** (anything about what can
 - Hidden caches are taken only from closed apps and only the cache folders themselves: sign-ins, offline data (Service Worker, IndexedDB, Local Storage) and cookies stay. Downloads and iPhone backups are read only when you press «Глубже…», never in the background.
 - Files of an AI-agent task you can still resume (worked on in the last 7 days) are no longer removed automatically: build caches still go, but screenshots, outputs and scripts are only removed after you confirm. Work folders where an agent session ran recently keep their build caches for a full day even when space is low.
 - Hermes Agent data (`~/.hermes`) joins the protected list.
+- Inside `.git` DiskPulse removes only temporary pack files (`objects/pack/tmp_*`, `.tmp-*-pack*`), never packs, objects or refs on its own. Codex snapshots go only with your consent; only those you were shown, and only if they still point to the same state. Compaction waits while git is running in that repository and runs `git fsck` afterwards.
 
 ### Fixed
 - A folder permission prompt during “Clean” no longer closes the panel: it stays open while a plan is prepared or a cleanup runs.

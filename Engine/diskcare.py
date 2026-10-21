@@ -438,6 +438,11 @@ def permitted(path):
     for p in PROTECTED:
         if c == p or c.startswith(p + "/"):
             return False
+    m = GIT_PACK_TMP_RX.match(c)
+    if m:
+        # Единственное исключение из защиты .git: временный файл упаковки прямо в
+        # objects/pack. Сам чекаут при этом не должен быть защищён (работа задачи …).
+        return not any(r.match(m.group(1)) for r in PROTECTED_RE)
     if any(r.match(c) for r in PROTECTED_RE):
         return False
     return any(r.match(c) for r in ALLOWED)
@@ -739,6 +744,11 @@ def second_key(path):
     for rp in _PROTECTED_REAL[1]:
         if real == rp or real.startswith(rp + "/") or rp.startswith(real + "/"):
             return False
+    if GIT_PACK_TMP_RX.match(real):
+        try:   # временный файл упаковки git — только обычным файлом, не каталог и не ссылка
+            return stat.S_ISREG(os.lstat(path).st_mode) and os.path.realpath(path) == real
+        except OSError:
+            return False
     if "/.git/" in real + "/":
         return False
     if not os.path.islink(path) and os.path.isdir(path) \
@@ -967,12 +977,21 @@ def safety_selftest():
                H("Library/Logs"), H("Library/Logs/diskcare-removed.jsonl"), H("Library/Logs/diskcare-shadow.jsonl"),
                H("Downloads"), H("Downloads/x.pdf"), H("Downloads/x"),
                H("Library/Application Support/MobileSync"), H("Library/Application Support/MobileSync/Backup"),
-               H(".cache/huggingface/hub"), H(".cache/huggingface/token")]
+               H(".cache/huggingface/hub"), H(".cache/huggingface/token"),
+               # .git: только временный файл упаковки прямо в objects/pack — ни пакеты, ни ссылки
+               H("Developer/x/.git/objects/pack/pack-abc.pack"), H("Developer/x/.git/objects/pack/pack-abc.idx"),
+               H("Developer/x/.git/objects/pack/tmp_pack_abc/x"), H("Developer/x/.git/objects/ab/cdef"),
+               H("Developer/x/.git/refs/codex/x"), H("Developer/x/.git/info/exclude"),
+               H("Developer/x/.git/modules/m/objects/pack/tmp_pack_abc"),
+               H("Developer/x/sub/objects/pack/tmp_pack_abc"),
+               os.path.join(j, "work", ".git", "objects", "pack", "tmp_pack_abc"),
+               H(".codex/r/.git/objects/pack/tmp_pack_abc"), H("Desktop/r/.git/objects/pack/tmp_pack_abc")]
     refuse = [p for p in refuse if p]
     if CURRENT_JOB:
         refuse += [CURRENT_JOB, os.path.join(CURRENT_JOB, "tmp")]
     allow = [os.path.join(j, "tmp"), os.path.join(DERIVED, "App-abc"),
-             os.path.join(SHARED_TMP, "b", "Build")]
+             os.path.join(SHARED_TMP, "b", "Build"), H("Developer/x/.git/objects/pack/tmp_pack_abc"),
+             H("Developer/x/.git/objects/pack/.tmp-123-pack-abc.pack")]
     if SIGN_CLONES:
         allow.append(os.path.join(SIGN_CLONES, "com.x.code_sign_clone", "code_sign_clone.abc"))
     bad = [p for p in refuse if permitted(p) and second_key(p)]
@@ -3142,6 +3161,705 @@ def sweep_spm_builds_idle(ctx):
                        target=scratch, key=scratch)
 
 
+# --- Мусор git: брошенные временные пакеты и снимки Codex --------------------
+#
+# Авария 2026-10: Codex после каждого хода пишет снимок всей рабочей папки в
+# служебные ссылки refs/codex/** — вместе с неотслеживаемыми файлами, которых
+# нет в .gitignore. Агент сложил 4,4 ГБ роликов в такую папку: за полчаса ~3 ГБ
+# новых объектов, упавший от нехватки места repack оставил в objects/pack
+# временный файл на 1,4 ГБ, а следующий repack — пакет на 4,8 ГБ. Движок не
+# видел ни того, ни другого: .git целиком защищён обоими ключами.
+#
+# Временные файлы упаковки (pack-objects и index-pack пишут их в objects/pack и
+# переименовывают в pack-*.pack, только когда файл готов целиком). Сам git их не
+# читает никогда, `git prune` удаляет tmp_* лишь через две недели. Файл, который
+# не растёт, никем не открыт, при том что в репозитории не идёт ни один git, —
+# остаток упавшей операции: данных в нём нет, есть только место. Поэтому safe.
+GIT_PACK_TMP_PART = r"(?:tmp_(?:pack|idx|rev|mtimes)_[A-Za-z0-9]+|\.tmp-(\d+)-pack[A-Za-z0-9._-]*)"
+GIT_PACK_TMP_NAME = re.compile("^" + GIT_PACK_TMP_PART + "$")
+GIT_PACK_TMP_RX = re.compile(r"^(/.+)/\.git/objects/pack/" + GIT_PACK_TMP_PART + "$")
+GIT_TMP_IDLE = 30 * 60        # не менялся столько — брошен
+GIT_TMP_IDLE_LOW = 15 * 60    # при нехватке места хватает и 15 мин (не меньше RECENT_WRITE)
+GIT_TMP_LOW_GB = 8
+# Процесс git: сам git (в т. ч. по полному пути с пробелами) или его помощник
+# git-<команда>. Демон fsmonitor (WATCHER_RX) работой не считается.
+GIT_PROC_RX = re.compile(r"^(?:.*?/)?git(?:-[a-z][\w.-]*)?(?:\s|$)")
+
+
+def git_common_dir(root):
+    """Общий каталог .git чекаута — по файлам, без запуска git. У воркtree это
+    .git основного чекаута (через commondir). Подмодули и каталоги не с именем
+    .git — None: их движок не трогает."""
+    dotgit = os.path.join(root, ".git")
+    try:
+        st = os.lstat(dotgit)
+    except OSError:
+        return None
+    if stat.S_ISDIR(st.st_mode):
+        g = dotgit
+    elif stat.S_ISREG(st.st_mode):
+        g = git_dir(root)
+        if not g:
+            return None
+        try:
+            with open(os.path.join(g, "commondir"), encoding="utf-8") as fh:
+                common = fh.read().strip()
+            g = common if os.path.isabs(common) else os.path.normpath(os.path.join(g, common))
+        except OSError:
+            return None   # .git-файл без commondir — подмодуль или чужая схема
+    else:
+        return None
+    g = os.path.realpath(g)
+    if os.path.basename(g) != ".git" or not os.path.isdir(os.path.join(g, "objects", "pack")):
+        return None
+    return g
+
+
+def git_dir_allowed(gitdir):
+    """Каталог .git внутри разрешённых корней, не в защищённом и не в каталоге,
+    который защищён целиком (работа задачи, ~/.codex, Desktop, Documents …)."""
+    return permitted(os.path.join(gitdir, "objects", "pack", "tmp_pack_check"))
+
+
+def git_checkouts(gitdir):
+    """Корни чекаутов репозитория: основной и все воркtree (по <.git>/worktrees/*/gitdir)."""
+    out = [os.path.dirname(gitdir)]
+    for f in sorted(glob.glob(os.path.join(glob.escape(gitdir), "worktrees", "*", "gitdir"))):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                p = fh.read().strip()
+        except OSError:
+            continue
+        wt = os.path.realpath(os.path.dirname(p))
+        if wt not in out and os.path.isdir(wt):
+            out.append(wt)
+    return out
+
+
+def git_repos():
+    """[(общий .git, корни чекаутов и сам .git, подпись)]: репозитории с воркtree
+    (repo_roots) и чекауты в DEV_ROOTS. У воркtree общий .git — один раз."""
+    seen, out = set(), []
+    cands = list(repo_roots())
+    for root in DEV_ROOTS:
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        cands += [os.path.join(root, n) for n in names]
+    for d in cands:
+        if not os.path.isdir(d):
+            continue
+        g = git_common_dir(d)
+        if not g or g in seen:
+            continue
+        seen.add(g)
+        if not git_dir_allowed(g):
+            continue
+        out.append((g, [g] + git_checkouts(g), os.path.basename(os.path.dirname(g))))
+    return out
+
+
+def git_procs(live):
+    """[(pid, команда)] живых процессов git по снимку ps — кроме fsmonitor, себя и своих детей."""
+    own = getattr(live, "own", ())
+    out = []
+    for pid, ppid, _et, cmd in getattr(live, "procs", None) or []:
+        if pid in own or ppid in own or WATCHER_RX.search(cmd):
+            continue
+        if GIT_PROC_RX.match(cmd):
+            out.append((pid, cmd))
+    return out
+
+
+def _inside(path, root):
+    return path == root or path.startswith(root + "/")
+
+
+def _git_path_args(cmd, cwd):
+    """Пути из -C / --git-dir / --work-tree команды git, раскрытые от её cwd."""
+    import shlex
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        argv = cmd.split()
+    out, base, i = [], cwd, 0
+    while i < len(argv):
+        a, val = argv[i], None
+        if a in ("-C", "--git-dir", "--work-tree") and i + 1 < len(argv):
+            val = argv[i + 1]
+            i += 1
+        elif a.startswith("--git-dir=") or a.startswith("--work-tree="):
+            val = a.split("=", 1)[1]
+        if val:
+            p = os.path.realpath(os.path.join(base, os.path.expanduser(val)))
+            out.append(p)
+            if a == "-C":
+                base = p
+        i += 1
+    return out
+
+
+def git_busy(live, roots, procs=None, cwds=None):
+    """Идёт ли git, относящийся к этому репозиторию: его cwd внутри репозитория,
+    воркtree или .git, или команда называет такой путь (-C, --git-dir, путь в
+    строке). cwd узнать не удалось — считаем, что идёт (неизвестное не трогаем)."""
+    if not getattr(live, "ps_ok", True):
+        return True
+    procs = git_procs(live) if procs is None else procs
+    if not procs:
+        return False
+    if cwds is None:
+        cwds = process_cwds([pid for pid, _ in procs])
+    roots = [os.path.realpath(r) for r in roots]
+    for pid, cmd in procs:
+        if pid not in cwds:
+            continue   # завершился между ps и lsof
+        cwd = cwds[pid]
+        if cwd is None:
+            return True
+        cwd = os.path.realpath(cwd)
+        if any(_inside(cwd, r) for r in roots):
+            return True
+        if any(re.search(re.escape(r) + r"(?=/|\s|$|[\"'])", cmd) for r in roots):
+            return True
+        if any(_inside(p, r) for p in _git_path_args(cmd, cwd) for r in roots):
+            return True
+    return False
+
+
+def git_tmp_need(free):
+    return GIT_TMP_IDLE_LOW if free is not None and free < GIT_TMP_LOW_GB * GB else GIT_TMP_IDLE
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def git_tmp_files(gitdir, live, need, now):
+    """[(путь, mtime)] брошенных временных файлов упаковки: обычный файл свой,
+    не менялся need, никем не открыт; у .tmp-<pid>-pack* процесс pid не жив."""
+    pack = os.path.join(gitdir, "objects", "pack")
+    found = []
+    try:
+        entries = list(os.scandir(pack))
+    except OSError:
+        return found
+    for e in entries:
+        m = GIT_PACK_TMP_NAME.match(e.name)
+        if not m:
+            continue
+        try:
+            st = e.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            continue
+        if now - st.st_mtime < max(need, RECENT_WRITE):
+            continue
+        if m.group(1) and _pid_alive(int(m.group(1))):
+            continue   # .tmp-<pid>-pack: его repack ещё жив
+        if live.busy(e.path):
+            continue
+        found.append((e.path, st.st_mtime))
+    return found
+
+
+def remove_git_tmp_if_abandoned(ctx, gitdir, roots, path, need):
+    """План мог собираться минутами: git мог стартовать, файл — ожить."""
+    if not DRY_RUN:
+        live = guard_live(fresh=True)
+        if live.busy(path):
+            raise Skipped("временный пакет открыт процессом")
+        if git_busy(live, roots):
+            raise Skipped("в репозитории работает git")
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            raise Skipped("временного пакета уже нет") from exc
+        if time.time() - st.st_mtime < max(need, RECENT_WRITE):
+            raise Skipped("временный пакет менялся недавно")
+    remove(path)
+
+
+def sweep_git_pack_garbage(ctx):
+    """Брошенные временные пакеты git в общих .git репозиториев (safe)."""
+    need = git_tmp_need(getattr(ctx, "free_before", None))
+    cache = {}
+    for gitdir, roots, label in git_repos():
+        files = [(p, m) for p, m in git_tmp_files(gitdir, ctx.live, need, ctx.now) if wanted(p)]
+        files = [(p, m) for p, m in files if permitted(p) and second_key(p)]
+        if not files:
+            continue
+        if "procs" not in cache:
+            cache["procs"] = git_procs(ctx.live)
+            cache["cwds"] = process_cwds([pid for pid, _ in cache["procs"]]) if cache["procs"] else {}
+        if git_busy(ctx.live, roots, cache["procs"], cache["cwds"]):
+            continue
+        for p, mtime in files:
+            yield Item("git_pack_garbage", "safe",
+                       f"{label}: брошенный временный пакет git (упавшая упаковка), не менялся {age(ctx.now - mtime)}",
+                       du(p), lambda g=gitdir, r=roots, q=p: remove_git_tmp_if_abandoned(ctx, g, r, q, need),
+                       target=p, key=p)
+
+
+# Снимки Codex (refs/codex/**: turn-diffs/checkpoints — деревья, snapshots —
+# коммиты). Они держат объекты, которых нет ни в одной ветке; Codex их не
+# удаляет. Удаляются только с согласия человека: пропадает откат этих ходов
+# Codex, а файлы в рабочей папке остаются. Размер — только крупные объекты
+# (CODEX_BIG_BLOB), недостижимые из веток, тегов, remote, других ссылок,
+# reflog и индексов: столько и освободит уплотнение.
+CODEX_REFS = "refs/codex/"
+CODEX_ASK_MIN = 500 * MB
+CODEX_BIG_BLOB = MB
+CODEX_SCAN_SECONDS = 60          # на один репозиторий; не уложились — спросим в другой раз
+CODEX_DIRS_MAX = 5
+CODEX_CACHE = os.path.join(STATE_DIR, "codex-refs-cache.json")
+GIT_REPACK_PENDING = os.path.join(STATE_DIR, "git-repack-pending.json")
+GIT_REPACK_TIMEOUT = 30 * 60
+GIT_REPACK_ASK_TIMEOUT = 5 * 60  # по ответу в панели: DiskPulse ждёт ответа 7 мин
+GIT_REPACK_RESERVE = 512 * MB
+GIT_REPACK_PENDING_TTL = 7 * DAY
+ASK_REFS = None   # decide: снимки, показанные человеку ({ссылка: oid}), — не новее
+
+
+def _git_env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
+def _git(gitdir, args, timeout=60, input=None):
+    """subprocess.CompletedProcess или None (не запустился, не уложился)."""
+    try:
+        return subprocess.run(["git", "--git-dir=" + gitdir, "-c", "core.fsmonitor=false", *args],
+                              input=input, capture_output=True, text=True, timeout=timeout,
+                              check=False, env=_git_env())
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_wt(root, args, timeout=60):
+    """git в рабочей папке чекаута (ls-files, check-ignore) — только чтение."""
+    try:
+        return subprocess.run(["git", "-C", root, "-c", "core.fsmonitor=false", *args], capture_output=True,
+                              text=True, timeout=timeout, check=False, env=_git_env())
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_stream(gitdir, args, seconds, on_line):
+    """Вывод git построчно в on_line. False — ошибка или не уложились в seconds."""
+    try:
+        proc = subprocess.Popen(["git", "--git-dir=" + gitdir, "-c", "core.fsmonitor=false", *args],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=_git_env())
+    except OSError:
+        return False
+    timer = threading.Timer(max(0.1, seconds), proc.kill)
+    timer.start()
+    try:
+        for line in proc.stdout:
+            on_line(line)
+        proc.wait()
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+    return proc.returncode == 0
+
+
+def has_codex_refs(gitdir):
+    """Дёшево, без git: есть ли ссылки refs/codex (россыпью или в packed-refs)."""
+    if os.path.isdir(os.path.join(gitdir, "refs", "codex")):
+        return True
+    try:
+        with open(os.path.join(gitdir, "packed-refs"), "rb") as fh:
+            return b" refs/codex/" in fh.read()
+    except OSError:
+        return False
+
+
+def _codex_ref_bigs(gitdir, oid, seconds):
+    """[[oid, байт на диске, путь]] крупных blob снимка — или None (не уложились)."""
+    lines = []
+    if not _git_stream(gitdir, ["rev-list", "--objects", oid], seconds, lines.append):
+        return None
+    p = _git(gitdir, ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize:disk) %(rest)"],
+             timeout=max(5, seconds), input="".join(lines))
+    if p is None or p.returncode != 0:
+        return None
+    out = []
+    for line in p.stdout.splitlines():
+        parts = line.split(" ", 3)
+        if len(parts) >= 3 and parts[1] == "blob":
+            try:
+                size = int(parts[2])
+            except ValueError:
+                continue
+            if size >= CODEX_BIG_BLOB:
+                out.append([parts[0], size, parts[3] if len(parts) > 3 else ""])
+    return out
+
+
+def _codex_newest(gitdir):
+    """Время последнего снимка: новейший файл ссылки в refs/codex, иначе packed-refs."""
+    newest = 0
+    for cur, _dirs, files in os.walk(os.path.join(gitdir, "refs", "codex")):
+        for f in files:
+            try:
+                newest = max(newest, os.lstat(os.path.join(cur, f)).st_mtime)
+            except OSError:
+                pass
+    if not newest:
+        try:
+            newest = os.lstat(os.path.join(gitdir, "packed-refs")).st_mtime
+        except OSError:
+            pass
+    return newest
+
+
+def codex_heavy(gitdir, cached=True, seconds=CODEX_SCAN_SECONDS):
+    """{"refs": {ссылка: oid}, "bytes", "dirs": [[верхний путь, байт, "dir"|"file"]],
+    "newest"} — снимки Codex, которые держат крупные объекты, недостижимые ни
+    откуда больше. None — не удалось проверить. Крупные объекты снимка кэшируются
+    по его oid (снимок не меняется), итог — по состоянию всех ссылок и HEAD."""
+    deadline = time.monotonic() + seconds
+    p = _git(gitdir, ["for-each-ref", "--format=%(objectname) %(refname)"], timeout=30)
+    if p is None or p.returncode != 0:
+        return None
+    codex = {}
+    for line in p.stdout.splitlines():
+        oid, _, name = line.partition(" ")
+        if name.startswith(CODEX_REFS):
+            codex[name] = oid
+    if not codex:
+        return {"refs": {}, "bytes": 0, "dirs": [], "newest": 0}
+    heads = []
+    for f in [os.path.join(gitdir, "HEAD")] + glob.glob(os.path.join(glob.escape(gitdir), "worktrees", "*", "HEAD")):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                heads.append(fh.read().strip())
+        except OSError:
+            pass
+    key = hashlib.sha1((p.stdout + "\n".join(sorted(heads))).encode()).hexdigest()
+    store = _read_json(CODEX_CACHE, {})
+    repos = store.get("repos") if isinstance(store.get("repos"), dict) else {}
+    prev = repos.get(gitdir) if isinstance(repos.get(gitdir), dict) else {}
+    if cached and prev.get("key") == key and isinstance(prev.get("result"), dict):
+        return prev["result"]
+    objs = prev.get("objects") if isinstance(prev.get("objects"), dict) else {}
+    dirty, complete = False, True
+    for oid in sorted(set(codex.values())):
+        if isinstance(objs.get(oid), list):
+            continue
+        left = deadline - time.monotonic()
+        if left <= 0:
+            complete = False
+            break
+        bigs = _codex_ref_bigs(gitdir, oid, left)
+        if bigs is None:
+            complete = False
+            break
+        objs[oid] = bigs
+        dirty = True
+    result = None
+    if complete:
+        union = {}
+        for oid in set(codex.values()):
+            for b, size, path in objs.get(oid) or []:
+                union.setdefault(b, (size, path))
+        if sum(s for s, _ in union.values()) < CODEX_ASK_MIN:
+            result = {"refs": {}, "bytes": 0, "dirs": [], "newest": 0}
+        else:
+            reachable = set()
+            width = len(next(iter(union)))
+
+            def seen(line):
+                oid = line[:width]
+                if oid in union:
+                    reachable.add(oid)
+            ok = _git_stream(gitdir, ["rev-list", "--objects", "--exclude=" + CODEX_REFS + "*", "--all",
+                                      "--reflog", "--indexed-objects"],
+                             deadline - time.monotonic(), seen)
+            if ok:
+                unique = {b: v for b, v in union.items() if b not in reachable}
+                refs = {n: o for n, o in sorted(codex.items())
+                        if any(b in unique for b, _s, _p in objs.get(o) or [])}
+                tops = {}
+                for size, path in unique.values():
+                    top, sep, _rest = path.partition("/")
+                    if top:
+                        t = tops.setdefault(top, [top, 0, "dir" if sep else "file"])
+                        t[1] += size
+                dirs = sorted(tops.values(), key=lambda t: -t[1])[:CODEX_DIRS_MAX]
+                result = {"refs": refs, "bytes": sum(s for s, _ in unique.values()), "dirs": dirs,
+                          "newest": _codex_newest(gitdir)}
+    if result is not None or dirty:
+        # Крупные объекты снимков — по oid, только для ссылок, которые ещё есть.
+        repos[gitdir] = {"key": key if result is not None else None, "result": result, "ts": int(time.time()),
+                         "objects": {o: v for o, v in objs.items() if o in set(codex.values())}}
+        keep = {g: r for g, r in repos.items() if isinstance(r, dict) and os.path.isdir(g)}
+        _write_atomic(CODEX_CACHE, json.dumps({"repos": keep}, ensure_ascii=False))
+    return result
+
+
+def _codex_dirs_text(dirs):
+    return ", ".join(d[0] + ("/" if d[2] == "dir" else "") for d in dirs) or "—"
+
+
+def codex_exclude_lines(dirs):
+    return ["/" + d[0] + ("/" if d[2] == "dir" else "") for d in dirs]
+
+
+def add_codex_excludes(gitdir, roots, dirs):
+    """Дописать верхние каталоги крупных путей в <.git>/info/exclude, чтобы Codex
+    больше не снимал их: только если строки там ещё нет, путь не отслеживается
+    ни в одном чекауте и не игнорируется уже. Возвращает добавленные строки."""
+    path = os.path.join(gitdir, "info", "exclude")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            have = {ln.strip() for ln in fh}
+    except FileNotFoundError:
+        have = set()
+    except OSError:
+        return []
+    checkouts = [r for r in roots if r != gitdir and os.path.isdir(r)]
+    add = []
+    for d, line in zip(dirs, codex_exclude_lines(dirs)):
+        name = d[0]
+        if line in have or line.rstrip("/") in have or not name or name in (".", "..", ".git"):
+            continue
+        tracked = not checkouts
+        for root in checkouts:
+            p = _git_wt(root, ["ls-files", "--cached", "--", name])
+            if p is None or p.returncode != 0 or p.stdout.strip():
+                tracked = True   # отслеживается или не смогли проверить — не трогаем
+                break
+        if tracked:
+            continue
+        ign = _git_wt(checkouts[0], ["check-ignore", "-q", "--", name + ("/" if d[2] == "dir" else "")])
+        if ign is None or ign.returncode == 0:
+            continue   # уже игнорируется (или не смогли проверить)
+        add.append(line)
+    if not add:
+        return []
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        with open(path, "rb") as fh:
+            tail = fh.read()[-1:]
+    except OSError:
+        tail = b""
+    with open(path, "a", encoding="utf-8") as fh:
+        if tail and tail != b"\n":
+            fh.write("\n")
+        fh.write(f"# DiskPulse {dt.date.today().isoformat()}: крупные неотслеживаемые файлы попадали"
+                 f" в снимки Codex (refs/codex) — с согласия человека\n")
+        for line in add:
+            fh.write(line + "\n")
+    return add
+
+
+def _pack_bytes(gitdir):
+    total = 0
+    for cur, _dirs, files in os.walk(os.path.join(gitdir, "objects")):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(cur, f)).st_blocks * 512
+            except OSError:
+                pass
+    return total
+
+
+def _pending_repacks():
+    data = _read_json(GIT_REPACK_PENDING, {})
+    now = time.time()
+    return {g: v for g, v in data.items() if isinstance(v, dict) and now - v.get("ts", 0) < GIT_REPACK_PENDING_TTL}
+
+
+def _set_pending_repack(gitdir, entry):
+    data = _pending_repacks()
+    if entry is None:
+        data.pop(gitdir, None)
+    else:
+        data[gitdir] = entry
+    _write_atomic(GIT_REPACK_PENDING, json.dumps(data, ensure_ascii=False))
+
+
+def _log_loud(event, **data):
+    """Громко: stderr, журнал фона и уведомление."""
+    print(f"  ✗ {event}: {data}", file=sys.stderr)
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": dt.datetime.now().isoformat(timespec="seconds"), "event": event, **data},
+                                ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def git_repack(gitdir, roots, label, expect, timeout=GIT_REPACK_TIMEOUT):
+    """Уплотнить хранилище после удаления снимков (по согласию человека):
+    git repack -d --cruft --cruft-expiration=now, затем git prune --expire=now.
+    (освобождено байт, отложено-почему или None, ошибки[]). Идёт git в
+    репозитории или мало места под новый пакет — откладывается: фоновая уборка
+    (git_repack_pending) сделает это позже. После — git fsck; не чисто — громко."""
+    live = guard_live(fresh=True)
+    if git_busy(live, roots):
+        _set_pending_repack(gitdir, {"ts": int(time.time()), "bytes": int(expect), "label": label})
+        return 0, "уплотнение отложено: в репозитории сейчас работает git — DiskPulse сделает его позже", []
+    before = _pack_bytes(gitdir)
+    free = free_bytes()
+    if free is not None and free < max(0, before - expect) + GIT_REPACK_RESERVE:
+        _set_pending_repack(gitdir, {"ts": int(time.time()), "bytes": int(expect), "label": label})
+        return 0, "уплотнение отложено: не хватает места под новую упаковку — DiskPulse повторит позже", []
+    assert_config()
+    p = _git(gitdir, ["repack", "-d", "--cruft", "--cruft-expiration=now", "-q"], timeout=timeout)
+    if p is None:
+        _set_pending_repack(gitdir, {"ts": int(time.time()), "bytes": int(expect), "label": label})
+        return 0, "уплотнение не уложилось по времени — DiskPulse закончит его позже", []
+    errors = []
+    if p.returncode != 0:
+        msg = f"git repack в {label} не удался: {(p.stderr or '').strip()[:300]}"
+        _log_loud("git_repack_failed", repo=short(gitdir), output=(p.stderr or "")[:2000])
+        errors.append(msg)
+    else:
+        # repack оставляет недостижимые объекты, лежащие россыпью (свежие снимки ещё
+        # не упакованы): их убирает prune с тем же сроком «сейчас».
+        q = _git(gitdir, ["prune", "--expire=now"], timeout=timeout)
+        if q is None or q.returncode != 0:
+            msg = f"git prune в {label} не удался: {((q.stderr if q else '') or 'нет ответа').strip()[:300]}"
+            _log_loud("git_prune_failed", repo=short(gitdir), output=((q.stderr if q else '') or "")[:2000])
+            errors.append(msg)
+    _set_pending_repack(gitdir, None)   # попытка была: не повторять каждые 5 мин, ошибка уже в журнале
+    after = _pack_bytes(gitdir)
+    f = _git(gitdir, ["fsck", "--connectivity-only", "--no-dangling", "--no-progress"], timeout=GIT_REPACK_TIMEOUT)
+    if f is None or f.returncode != 0 or (f.stdout or "").strip():
+        out = "не завершился" if f is None else ((f.stdout or "") + (f.stderr or "")).strip()
+        msg = f"ВНИМАНИЕ: git fsck --connectivity-only в {label} не чистый после уплотнения: {out[:300]}"
+        _log_loud("git_fsck_failed", repo=short(gitdir), output=out[:4000])
+        errors.append(msg)
+        notify("DiskPulse: проверьте git", f"После уплотнения {label} git fsck сообщил об ошибках — см. журнал.")
+    return max(0, before - after), None, errors
+
+
+def drop_codex_refs(ctx, gitdir, roots, label, refs, dirs, key):
+    """По согласию: удалить показанные снимки Codex (одной транзакцией update-ref,
+    каждая — только если указывает туда же), дописать exclude, уплотнить."""
+    if DRY_RUN:
+        return None
+    assert_config()
+    approved = APPROVED_IDENTITIES is not None and key in APPROVED_IDENTITIES
+    if not approved and not (ASK_PATHS is not None and key in ASK_PATHS):
+        raise Skipped("снимки Codex удаляются только по согласию человека")
+    try:
+        ident = identity(os.lstat(gitdir))
+    except OSError as exc:
+        raise Skipped("репозитория уже нет") from exc
+    if approved and tuple(APPROVED_IDENTITIES[key]) != ident:
+        raise Skipped("Объект заменён после согласия")
+    if not git_dir_allowed(gitdir) or git_common_dir(os.path.dirname(gitdir)) != gitdir:
+        raise Refused(gitdir)
+    fresh = codex_heavy(gitdir, cached=False)
+    if fresh is None:
+        raise Skipped("не удалось заново проверить снимки Codex")
+    todo = {n: o for n, o in refs.items() if n.startswith(CODEX_REFS) and fresh["refs"].get(n) == o}
+    if not todo:
+        raise Skipped("снимки Codex изменились или больше не держат крупных файлов")
+    p = _git(gitdir, ["update-ref", "--stdin"], timeout=120,
+             input="".join(f"delete {n} {o}\n" for n, o in sorted(todo.items())))
+    if p is None or p.returncode != 0:
+        raise Skipped("git не дал удалить снимки: " + ((p.stderr if p else "") or "нет ответа").strip()[:200])
+    REMOVED_NOW.extend(os.path.join(gitdir, n) for n in sorted(todo))
+    result = GroupResult(removed=len(todo))
+    try:
+        added = add_codex_excludes(gitdir, roots, dirs)
+    except (OSError, subprocess.SubprocessError) as exc:
+        added = []
+        result.failed.append(f"не удалось дописать .git/info/exclude: {exc}")
+    if added:
+        print(f"  + .git/info/exclude ({label}): {', '.join(added)}", file=sys.stderr)   # stdout — JSON для DiskPulse
+    timeout = GIT_REPACK_ASK_TIMEOUT if getattr(ctx, "trigger", "") == "decision" else GIT_REPACK_TIMEOUT
+    freed, later, errors = git_repack(gitdir, roots, label, fresh["bytes"], timeout=timeout)
+    result.removed_bytes = freed
+    if later:
+        result.skipped.append(later)
+    result.failed.extend(errors)
+    return result
+
+
+def sweep_codex_refs_ask(ctx):
+    """Снимки Codex с крупными файлами — только вопрос человеку (ask)."""
+    for gitdir, roots, label in git_repos():
+        if getattr(ctx, "out_of_time", lambda: False)():
+            break
+        target = os.path.join(gitdir, "refs", "codex")
+        key = canonical(target)
+        if ASK_PATHS is not None and key not in ASK_PATHS:
+            continue
+        if not wanted(target) or not has_codex_refs(gitdir):
+            continue
+        res = codex_heavy(gitdir)
+        if not res or res["bytes"] < CODEX_ASK_MIN or not res["refs"]:
+            continue
+        refs = dict(res["refs"])
+        if ASK_REFS is not None:
+            refs = {n: o for n, o in refs.items() if ASK_REFS.get(n) == o}
+            if not refs:
+                continue
+        try:
+            # Ключ решения — сам .git (его inode): каталог refs/codex git сносит при pack-refs.
+            MEASURED_IDENTITIES[key] = identity(os.lstat(gitdir))
+        except OSError:
+            continue
+        dirs = [list(d) for d in res["dirs"]]
+        names = _codex_dirs_text(dirs)
+        yield Item("codex_refs_ask", "ask",
+                   f"с вашего согласия: снимки Codex в {label} ({len(refs)} шт.) держат {fmt(res['bytes'])}"
+                   f" крупных файлов ({names}) — удалить снимки, уплотнить git, дописать {names}"
+                   f" в .git/info/exclude; рабочие файлы остаются",
+                   res["bytes"], lambda g=gitdir, r=roots, n=label, rf=refs, d=dirs, k=key:
+                       drop_codex_refs(ctx, g, r, n, rf, d, k),
+                   target=target, key=key,
+                   meta={"name": label, "refs": refs, "dirs": dirs, "count": len(refs),
+                         "idle_s": int(ctx.now - res["newest"]) if res.get("newest") else None})
+
+
+def sweep_git_repack_pending(ctx):
+    """Отложенное уплотнение после удаления снимков Codex — согласие уже дано."""
+    pending = _pending_repacks()
+    if not pending:
+        return
+    procs = git_procs(ctx.live)
+    cwds = process_cwds([pid for pid, _ in procs]) if procs else {}
+    for gitdir, entry in sorted(pending.items()):
+        if not wanted(gitdir) or not os.path.isdir(gitdir) or not git_dir_allowed(gitdir) \
+                or git_common_dir(os.path.dirname(gitdir)) != gitdir:
+            continue
+        roots = [gitdir] + git_checkouts(gitdir)
+        if git_busy(ctx.live, roots, procs, cwds):
+            continue
+        label = entry.get("label") or os.path.basename(os.path.dirname(gitdir))
+
+        def act(g=gitdir, r=roots, n=label, b=int(entry.get("bytes") or 0)):
+            if DRY_RUN:
+                return None
+            freed, later, errors = git_repack(g, r, n, b)
+            if later:
+                raise Skipped(later)
+            return GroupResult(removed_bytes=freed, removed=1, failed=errors)
+        yield Item("git_repack_pending", "safe",
+                   f"{label}: отложенное уплотнение git после удаления снимков Codex (с вашего согласия)",
+                   int(entry.get("bytes") or 0), act, approx=True, target=gitdir, key=gitdir)
+
+
 def _tmp_children(ctx):
     """Свои каталоги верхнего уровня /private/tmp, не защищённые, не занятые."""
     try:
@@ -3686,6 +4404,8 @@ SWEEPS = [
     ("updater_leftovers", "safe", sweep_updater_leftovers, set()),
     ("old_logs",          "safe", sweep_old_logs,          set()),
     ("firmware",          "safe", sweep_firmware,          set()),
+    ("git_pack_garbage",  "safe", sweep_git_pack_garbage,  set()),
+    ("git_repack_pending", "safe", sweep_git_repack_pending, set()),
     ("pkg_prune",         "safe", sweep_pkg_prune,         {"slow"}),
     ("derived_idle",      "deep", sweep_derived_idle,      set()),
     ("sims",              "deep", sweep_sims,              set()),
@@ -3703,8 +4423,9 @@ SWEEPS = [
     ("downloads_ask",     "ask",  sweep_downloads_ask,     {"tcc"}),
     ("iphone_backups_ask", "ask", sweep_iphone_backups_ask, {"tcc"}),
     ("ai_models_ask",     "ask",  sweep_ai_models_ask,     set()),
+    ("codex_refs_ask",    "ask",  sweep_codex_refs_ask,    {"costly"}),
 ]
-EMERGENCY_ORDER = ["jobs_tmp", "sign_clones", "tmp_builds", "derived_orphans", "sims", "derived_idle", "pif",
+EMERGENCY_ORDER = ["jobs_tmp", "git_pack_garbage", "sign_clones", "tmp_builds", "derived_orphans", "sims", "derived_idle", "pif",
                    "docker", "coredevice_deltas", "spm_builds_idle", "app_support_caches", "firmware",
                    "worktree_caches", "module_cache", "tool_caches", "updater_leftovers", "old_logs", "nsird"]
 
@@ -4417,6 +5138,9 @@ SWEEP_LABELS = {
     "jobs_cache_ask": "кэши сборок задач на паузе (с согласия)",
     "jobs_tmp_ask": "файлы задач, к которым можно вернуться (с согласия)",
     "tmp_builds_ask": "недавние сборки в /private/tmp при нехватке места (с согласия)",
+    "git_pack_garbage": "брошенные временные пакеты git",
+    "git_repack_pending": "отложенное уплотнение git (с согласия)",
+    "codex_refs_ask": "снимки Codex с крупными файлами (с согласия)",
 }
 
 BUILD_RX = re.compile(r"(^|/)xcodebuild\s|(^|/)swift-build\s")
@@ -5387,7 +6111,7 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
 
 DECISIONS = os.path.join(STATE_DIR, "decisions.json")
 ASK_SWEEPS = {"tmp_ask", "caches_ask", "derived_ask", "sims_ask", "worktree_ask", "jobs_cache_ask",
-              "tmp_builds_ask", "jobs_tmp_ask"}
+              "tmp_builds_ask", "jobs_tmp_ask", "codex_refs_ask"}
 DECISION_SCAN_EVERY = 30 * 60   # вопросы ищутся чаще, чем идёт поиск неучтённого
 DECISION_TTL = DAY
 DECISION_MAX = 3
@@ -5444,6 +6168,17 @@ def _decision_text(item, idle):
                 f" не менялись {age(idle)}.",
                 "Разговор сохранится, а скриншоты, выводы и скрипты задачи — нет: если продолжить"
                 " сессию, агент их не найдёт. Кэши сборки уходят отдельно без вопросов.")
+    if item.sweep == "codex_refs_ask":
+        dirs = item.meta.get("dirs") or []
+        names = _codex_dirs_text(dirs)
+        return ("Удалить снимки Codex с крупными файлами?",
+                f"В репозитории «{item.meta.get('name', name)}» служебные снимки Codex"
+                f" ({item.meta.get('count', 0)} шт., refs/codex) держат {size} файлов, которых нет ни в одной"
+                f" ветке: {names}.",
+                "Пропадёт только откат этих ходов Codex; файлы в рабочей папке, ветки и коммиты останутся."
+                " Затем DiskPulse уплотнит хранилище git (git repack и prune), если git в репозитории сейчас не"
+                " работает, — иначе сделает это позже, — и допишет " + names + " в .git/info/exclude:"
+                " Codex перестанет их снимать, а git status — показывать.")
     if item.sweep == "caches_ask":
         return ("Удалить кэш приложения?",
                 f"Кэш «{name}» занимает {size} и не обновлялся {age(idle)}. "
@@ -5475,7 +6210,8 @@ def scan_decisions(free, now=None, ctx=None):
             continue   # человек уже сказал «оставить»
         if path not in old and not (free is not None and free < DECISION_FREE_GB * GB) and it.size < DECISION_BIG:
             continue   # места хватает — не дёргать по мелочи
-        idle = int(now - newest_mtime(path))
+        idle = it.meta.get("idle_s")
+        idle = int(now - newest_mtime(path)) if not isinstance(idle, int) else idle
         title, explain, safe = _decision_text(it, idle)
         prev = old.get(path)
         same = prev and tuple(prev.get("identity", ())) == tuple(ident)
@@ -5483,6 +6219,8 @@ def scan_decisions(free, now=None, ctx=None):
                  "sweep": it.sweep, "path": path, "short": short(path), "bytes": it.size, "idle_s": idle,
                  "title": title, "explain": explain, "safe": safe, "identity": list(ident),
                  "created": prev["created"] if same else int(now), "expires": int(now + DECISION_TTL)}
+        if isinstance(it.meta.get("refs"), dict):
+            entry["refs"] = it.meta["refs"]   # снимки Codex: удаляются только показанные
         pending.append(entry)
         if not same:
             new.append(entry)
@@ -5542,18 +6280,25 @@ def answer_decision(decision_id, approve, wait=90):
         if lock.error or time.time() > deadline:
             raise Refused(lock.error or "Идёт другая уборка — попробуйте через минуту")
         time.sleep(3)
-    global ASK_PATHS
+    global ASK_PATHS, ASK_REFS
     ASK_PATHS = {x["path"]}
+    ASK_REFS = x.get("refs") if isinstance(x.get("refs"), dict) else None
     try:
         ctx, results, free_after, status = run_clean(
             load_state(), "decision", "decision", ask=True, only={x["sweep"]}, budget=300,
             approved_identities={x["path"]: x["identity"]})
     finally:
         ASK_PATHS = None
+        ASK_REFS = None
         lock.release()
     update_decisions(forget)
-    if results.get(x["sweep"]):
-        return {"ok": True, "freed": results[x["sweep"]], "free_after": free_after, "path": x["short"]}
+    if results.get(x["sweep"]) or (x["sweep"] == "codex_refs_ask" and x["sweep"] in results):
+        # Снимки Codex удалены, а уплотнение могло отложиться — место освободится позже.
+        out = {"ok": True, "freed": results[x["sweep"]], "free_after": free_after, "path": x["short"]}
+        note = next((s.split(": ", 1)[-1] for s in ctx.skipped + ctx.failed), None)
+        if note:
+            out["note"] = note
+        return out
     why = next((s.split(": ", 1)[-1] for s in ctx.skipped + ctx.failed), None)
     return {"ok": False, "reason": why or "объект изменился или занят — не удалён", "path": x["short"]}
 
