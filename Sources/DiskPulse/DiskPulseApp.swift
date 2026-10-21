@@ -301,7 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         items: [CleanupPlan.Item(sweep: "derived_orphans", tier: "safe",
                             description: "Сборки удалённого проекта Example", bytes: 2 * 1024 * 1024 * 1024,
                             approximate: true, rebuild: "При возвращении к проекту потребуется пересборка")],
-                        skipped: ["Chrome используется — сначала закройте приложение"], failed: [])
+                        skipped: ["Chrome запущен — его кэш подождёт, пока программа закрыта"], failed: [])
                     save(ConfirmSheet(action: action, activity: care.status?.activity, plan: samplePlan,
                                       onCancel: {}, onConfirm: {})
                             .padding(40)
@@ -334,7 +334,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     
     @objc private func handleAppDidResignActive() {
+        guard !keepsPanelWhileBusy else { return }
         closePanel()
+    }
+
+    /// While a plan is being prepared or a cleanup runs, a system dialog (e.g. a folder
+    /// permission prompt) takes focus. Closing the panel then would drop the user's cleanup
+    /// on the floor: keep it until the work is done. Esc and the menu bar icon still close it.
+    private var keepsPanelWhileBusy: Bool {
+        monitor.care.isPlanning || monitor.care.isCleaning
     }
     
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -362,7 +370,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         p.contentViewController = hosting
         p.onResignKey = { [weak self] in
             guard let self = self else { return }
-            if !self.isMouseOverStatusButton() {
+            if self.panel?.isVisible == false {   // Esc already hid it
+                self.monitor.dashboardVisible = false
+                return
+            }
+            if !self.isMouseOverStatusButton() && !self.keepsPanelWhileBusy {
                 self.closePanel()
             }
         }

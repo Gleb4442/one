@@ -37,7 +37,7 @@ PUBLIC_KEY_FILE = ROOT / "Packaging" / "update-public-key.txt"
 SIGNER_SOURCE = ROOT / "scripts" / "update_signer.swift"
 SIGNER = ROOT / ".build" / "update-signer"
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$")
-ENGINE_TESTS = ["test_safety", "test_watch", "test_regressions", "test_audit_fixes", "test_smart"]
+ENGINE_TESTS = ["test_safety", "test_watch", "test_regressions", "test_audit_fixes", "test_smart", "test_resume"]
 
 
 class ReleaseError(Exception):

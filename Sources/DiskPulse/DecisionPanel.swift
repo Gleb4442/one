@@ -139,6 +139,7 @@ struct DecisionCard: View {
         case "sims_ask": return L("Стереть симулятор?", language: language)
         case "worktree_ask": return L("Удалить воркtree?", language: language)
         case "jobs_cache_ask", "tmp_builds_ask": return L("Удалить кэш сборки?", language: language)
+        case "jobs_tmp_ask": return L("Удалить файлы задачи?", language: language)
         default: return L("Удалить «\(d.short)»?", language: language)
         }
     }

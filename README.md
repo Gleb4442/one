@@ -42,6 +42,12 @@ Only things that rebuild themselves, and only when nobody is using them:
 | `tmp` of finished Claude Code background jobs (2 h after the session ends) | Simulators created for finished agent jobs |
 | npm / npx / VS Code / headless-Chrome / pip / uv caches while the tool is not running, `brew cleanup`, `pnpm store prune`, `uv cache prune` | `node_modules` in agent worktrees idle for a day; rebuildable parts of SwiftPM `.build` in any checkout or worktree whose build has been quiet for a day (6 h below 20 GB, 2 h below 8 GB), part by part — a part an editor holds open stays |
 | Leftover Docker Desktop updates, iPhone install deltas, empty temp folders | |
+| Hidden caches of **closed** apps in `~/Library/Application Support` (Electron/Chromium: Claude, Notion, Figma, VS Code, Slack, browsers — `Cache`, `Code Cache`, `GPUCache`, shader caches; never Local Storage, IndexedDB, Service Worker or cookies) | |
+| Auto-update leftovers (`*.ShipIt`, `*-updater`), logs and crash reports older than 30 days, iPhone/iPad firmware (`.ipsw`), old device symbols, old prisma engines | |
+
+**Only with your consent** (listed first in «Глубже…», never from the background): installers and archives in Downloads older than 30 days, iPhone backups older than six months, Hugging Face / LM Studio models not downloaded for a month — plus large unknown temp folders and app caches.
+
+**Open apps are left alone.** If an app is open, you are using it: DiskPulse never asks you to quit it. Its caches simply wait until it is closed.
 
 **Never touched:** your documents, desktop, photos, mail, keychains, git repositories and anything with uncommitted or unpushed work, open AI-agent sessions and their memory/history, other agents' folders (`~/.codex`, `~/.gemini`, `~/.cursor`), SwiftPM stores, and anything a running process has open.
 
@@ -50,8 +56,8 @@ Only things that rebuild themselves, and only when nobody is using them:
 Swap lives on the disk, so a full disk makes macOS run out of memory sooner ("Your system has run out of application memory") and start quitting apps. DiskPulse watches both: system memory-pressure events plus a light `sysctl` check every 15 s while the app runs, and the 5-minute background tick when it does not (`diskcare.py memory --json` shows the same report, `--act` acts).
 
 - **By itself, only under pressure** (or when the forecast says under 15 minutes): it ends strict orphans — MCP and language servers whose parent process is gone and that have no client left, and build tools of finished agent jobs. Polite `SIGTERM` after re-checking the process identity; never `SIGKILL`, `purge` or `sudo`.
-- **Only with your consent**, in the decision panel: quit a heavy app the way ⌘Q does (it still asks about unsaved documents), shut down an idle simulator (data stays), stop Docker Desktop when no containers run.
-- **Never:** system processes, other users' processes, running AI-agent sessions and their children, apps with windows, terminals.
+- **Instead of quitting apps:** swap needs disk space, so under memory pressure DiskPulse frees disk space (an earlier ordinary cleanup) rather than asking you to close anything.
+- **Never:** open apps, running simulators and Docker, system processes, other users' processes, running AI-agent sessions and their children, terminals.
 
 ## Your own rules (optional)
 

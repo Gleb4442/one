@@ -306,6 +306,38 @@ def guarded_run(args, **kw):
     return real_run(args, **kw)
 
 
+# --- 6a. по умолчанию запущенное не останавливается (2026-10-21) --------------
+# Открытой программой пользуются: ни «Закрыть Chrome?», ни «выключить
+# симулятор», ни «остановить Docker». Совет — про место на диске под своп.
+check("по умолчанию MEM_OFFER_STOPS выключен", dc.MEM_OFFER_STOPS is False)
+probes = []
+with patch.object(dc, "notify", lambda t, x: notes.append((t, x))), \
+        patch.object(dc, "process_token", lambda pid: f"tok{pid}"), patch.object(dc, "run", guarded_run), \
+        patch.object(dc, "booted_sims", lambda now=None: probes.append("simctl") or {}), \
+        patch.object(dc, "docker_idle", lambda: probes.append("docker") or True):
+    sec = dc.memory_tick(act=True, now=NOW - 7200, snap=S(pct=5, disk=3 * GB), procs=WORLD, jobs={},
+                         reap=lambda dry: [])
+    check("критично: вопросов закрыть/выключить/остановить нет",
+          sec["offers"] == [] and sec["asked"] == [] and dc.load_decisions()["pending"] == [] and osa == [])
+    check("критично: simctl и docker даже не спрашиваются", probes == [])
+    check("топ: ничего нельзя закрыть", not any(t["can_close"] for t in sec["top"]))
+    check("топ: открытая программа — не трогается",
+          next(t for t in sec["top"] if t["name"] == "Google Chrome")["hint"] == "открытая программа — не трогается")
+    words = " ".join(sec["advice"]) + " " + " ".join(n[1] for n in notes)
+    check("советы и уведомление не предлагают закрыть программу",
+          "Закрыть" not in words and "закрыть ненужные" not in words and "закрыть тяжёлые" not in words)
+    check("совет — про своп на диске и скрытые кэши",
+          any("Своп" in a and "программы закрывать не нужно" in a for a in sec["advice"])
+          and any("Глубже" in a for a in sec["advice"]))
+notes.clear()
+dc.update_decisions(lambda d: d.update(pending=[], declined={}))
+_mem_state = os.path.join(dc.STATE_DIR, "memory.json")
+if os.path.exists(_mem_state):
+    os.unlink(_mem_state)
+
+# --- 6b. старый путь вопросов (MEM_OFFER_STOPS=True) --------------------------
+# Код вопросов и ответов оставлен: на уже показанный вопрос можно ответить.
+dc.MEM_OFFER_STOPS = True
 with patch.object(dc, "notify", lambda t, x: notes.append((t, x))), \
         patch.object(dc, "process_token", lambda pid: f"tok{pid}"), patch.object(dc, "run", guarded_run):
     sec = dc.memory_tick(act=True, now=NOW, snap=S(pct=50), procs=WORLD, jobs={}, sims={}, docker=lambda: True,

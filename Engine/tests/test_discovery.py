@@ -412,9 +412,15 @@ with patch.object(dc, "JOBS", jobs_root):
     jctx.job_settle = 2 * H
     jctx.jobs = {"0000feed": {"dir": os.path.join(jobs_root, "0000feed"), "state": "done",
                               "idle": 3 * H, "terminal": True, "alive": False}}
+    jctx.sessions = {"ids": {}, "cwds": {}, "complete": True}
     descs = [i.desc for i in dc.sweep_jobs_tmp(jctx)]
-    check("tmp задачи: по пункту на каждый кэш и остаток со снимками отдельно",
+    check("tmp задачи: по пункту на каждый кэш; снимки задачи, к которой можно вернуться, — не сами",
+          sum(d.startswith("кэш ") for d in descs) == 5 and not any(d.startswith("tmp задачи") for d in descs))
+    jctx.jobs["0000feed"]["idle"] = 8 * dc.DAY
+    descs = [i.desc for i in dc.sweep_jobs_tmp(jctx)]
+    check("tmp задачи: остывшая задача (8 дней, сессии нет) — остаток со снимками отдельным пунктом",
           sum(d.startswith("кэш ") for d in descs) == 5 and descs[-1].startswith("tmp задачи 0000feed"))
+    jctx.jobs["0000feed"]["idle"] = 3 * H
     jctx.jobs["0000feed"]["idle"] = 30 * 60
     check("tmp задачи: завершилась полчаса назад — не трогать", not list(dc.sweep_jobs_tmp(jctx)))
 

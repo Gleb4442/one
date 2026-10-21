@@ -1,7 +1,14 @@
 #!/bin/bash
 # Builds DiskPulse.app.
 #
-#   ./build_app.sh                       local build, ad-hoc signature (what install.sh uses)
+#   ./build_app.sh                       local build (what install.sh uses): signed with your
+#                                        "Apple Development" certificate if the keychain has one,
+#                                        otherwise ad-hoc
+#   DISKPULSE_LOCAL_IDENTITY="<id>"      local build with this identity; "-" forces ad-hoc
+#
+# Why a certificate: macOS remembers folder permissions (Desktop, Documents) by the app's
+# signature. An ad-hoc signature changes with every build, so each reinstall asked again.
+# A local build is never a release: in-place updates need a Developer ID signature.
 #
 # Release builds (scripts/release.py sets these):
 #   DISKPULSE_UNIVERSAL=1                arm64 + x86_64
@@ -65,8 +72,20 @@ if [ -n "${DISKPULSE_SIGN_IDENTITY:-}" ]; then
         -s "$DISKPULSE_SIGN_IDENTITY" "$APP_DIR"
     codesign --verify --strict --verbose=1 "$APP_DIR"
 else
-    echo "🔏 Ad-hoc code signing (source build: it can see updates, but installs them via ./install.sh)..."
-    codesign --force -s - --entitlements "$DIR/Packaging/DiskPulse.entitlements" "$APP_DIR"
+    LOCAL_ID="${DISKPULSE_LOCAL_IDENTITY:-}"
+    if [ -z "$LOCAL_ID" ]; then
+        LOCAL_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+            | awk '/"Apple Development: /{print $2; exit}')"
+    fi
+    if [ -n "$LOCAL_ID" ] && [ "$LOCAL_ID" != "-" ] \
+        && codesign --force -s "$LOCAL_ID" --entitlements "$DIR/Packaging/DiskPulse.entitlements" "$APP_DIR" 2>/dev/null; then
+        echo "🔏 Signed with your development certificate: macOS keeps folder permissions across rebuilds"
+        echo "   (source build: it can see updates, but installs them via ./install.sh)."
+    else
+        echo "🔏 Ad-hoc code signing (source build: it can see updates, but installs them via ./install.sh)..."
+        echo "   macOS may ask for folder access again after each rebuild."
+        codesign --force -s - --entitlements "$DIR/Packaging/DiskPulse.entitlements" "$APP_DIR"
+    fi
 fi
 if [ -z "$PUBLIC_KEY" ]; then
     echo "ℹ️  No update public key yet (Packaging/update-public-key.txt): update checks are off in this build."

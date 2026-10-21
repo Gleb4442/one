@@ -326,9 +326,11 @@ with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-idle-") as roo
     with open(os.path.join(wt, "Sources", "a.swift"), "a") as f: f.write("edit")
     os.utime(os.path.join(wt, "Sources"), (time.time() - 8 * 3600,) * 2)
     os.utime(wt, (time.time() - 8 * 3600,) * 2)
+    dc.reset_probes()   # each check is a new run: git answers are memoised per run
     check("fresh uncommitted edit keeps the worktree active", dc.worktree_idle_for(c, wt) is None)
     old_t = time.time() - 8 * 3600
     os.utime(os.path.join(wt, "Sources", "a.swift"), (old_t, old_t))
+    dc.reset_probes()
     check("old uncommitted edit allows cache cleanup", dc.worktree_idle_for(c, wt) is not None)
     class Held(QuietLive):
         def busy(self, p): return p == wt

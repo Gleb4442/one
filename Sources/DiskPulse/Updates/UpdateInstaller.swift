@@ -23,8 +23,16 @@ public struct CodeSignatureTrust: BundleTrust {
         guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else { return nil }
         var info: CFDictionary?
         guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-              let dict = info as? [String: Any] else { return nil }
-        return dict[kSecCodeInfoTeamIdentifier as String] as? String
+              let dict = info as? [String: Any],
+              let team = dict[kSecCodeInfoTeamIdentifier as String] as? String,
+              let bundleID = Bundle.main.bundleIdentifier else { return nil }
+        // Only a Developer ID build is a release. A source build signed with a development
+        // certificate (so macOS keeps folder permissions) must stay a source build.
+        var release: SecRequirement?
+        guard SecRequirementCreateWithString(Self.requirement(bundleIdentifier: bundleID, team: team) as CFString,
+                                             [], &release) == errSecSuccess, let release,
+              SecStaticCodeCheckValidity(staticCode, [], release) == errSecSuccess else { return nil }
+        return team
     }
 
     public static func requirement(bundleIdentifier: String, team: String) -> String {

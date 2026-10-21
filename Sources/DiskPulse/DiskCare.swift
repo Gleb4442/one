@@ -248,6 +248,14 @@ public final class DiskCareBridge: ObservableObject {
         "tmp_builds": L("сборки в /private/tmp"),
         "tmp_ask": L("временные папки (с согласия)"),
         "caches_ask": L("кэши приложений (с согласия)"),
+        "jobs_tmp_ask": L("файлы задач, к которым можно вернуться (с согласия)"),
+        "app_support_caches": L("кэши закрытых программ"),
+        "updater_leftovers": L("остатки автообновлений"),
+        "old_logs": L("старые логи"),
+        "firmware": L("прошивки и символы устройств"),
+        "downloads_ask": L("установщики в Загрузках (с согласия)"),
+        "iphone_backups_ask": L("бэкапы iPhone (с согласия)"),
+        "ai_models_ask": L("модели ИИ (с согласия)"),
     ] }
 
     private var pollTask: Task<Void, Never>?
