@@ -751,10 +751,22 @@ def second_key(path):
             return False
     if "/.git/" in real + "/":
         return False
-    if not os.path.islink(path) and os.path.isdir(path) \
-            and os.path.lexists(os.path.join(path, ".git")):
+    if not os.path.islink(path) and os.path.isdir(path) and is_git_marker(os.path.join(path, ".git")):
         return False   # корень репозитория или воркtree
     return True
+
+
+def is_git_marker(dotgit):
+    """.git, по которому git узнаёт репозиторий: каталог, ссылка или непустой
+    файл («gitdir: …»). uv кладёт в свои кэши ПУСТОЙ файл .git — только чтобы
+    git не искал репозиторий выше; это не репозиторий. Не прочли — репозиторий."""
+    try:
+        st = os.lstat(dotgit)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return not stat.S_ISREG(st.st_mode) or st.st_size > 0
 
 
 _CACHE_RX = None
@@ -776,7 +788,7 @@ def disposable_cache(path):
     if not isinstance(path, str) or not path.startswith("/"):
         return False
     c = canonical(path)
-    if os.path.lexists(os.path.join(c, ".git")) or "/.git/" in c + "/":
+    if is_git_marker(os.path.join(c, ".git")) or "/.git/" in c + "/":
         return False   # корень репозитория или его история — никогда не кэш
     if any(r.match(c) for r in _CACHE_RX) or spm_scratch_part(c):
         return True
@@ -937,7 +949,7 @@ def unsaved_git_work(root, depth=3, skip=()):
     for cur, dirs, _files in os.walk(root):
         if cur.count("/") - base >= depth:
             dirs[:] = []
-        if os.path.lexists(os.path.join(cur, ".git")):
+        if is_git_marker(os.path.join(cur, ".git")):
             dirs[:] = []
             # --no-optional-locks: иначе status обновляет индекс, .git получает
             # свежий mtime, и last_look того же запуска видит «запись за 15 мин».

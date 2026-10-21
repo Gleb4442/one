@@ -692,4 +692,22 @@ check("uv запустили после плана → кэш остался", l
 make(f"{uv}/wheels-v5/pypi/x/new.whl")
 check("в кэш писали меньше часа назад — пропуск", uv_items(quiet) == [])
 
+# 22.10: uv кладёт в sdists-v10 пустой файл .git (чтобы git не искал репозиторий
+# выше) — второй ключ принимал раздел за репозиторий и отказывал всему пункту.
+sd = os.path.join(box, "uv-marker", "sdists-v10")
+os.makedirs(sd); open(os.path.join(sd, ".git"), "w").close()
+check("пустой файл .git — не репозиторий", not dc.is_git_marker(os.path.join(sd, ".git")))
+with patch.object(dc, "DELETE_ROOTS", dc.DELETE_ROOTS + [os.path.dirname(sd)]):
+    check("раздел uv с пустым .git проходит второй ключ", dc.second_key(sd))
+    check("…и не считается несохранённой работой", dc.unsaved_git_work(os.path.dirname(sd)) is None)
+real_repo = os.path.join(box, "uv-marker", "real")
+subprocess.run(["git", "init", "-q", real_repo], check=True)
+gitfile = os.path.join(box, "uv-marker", "linked")
+os.makedirs(gitfile); open(os.path.join(gitfile, ".git"), "w").write("gitdir: /elsewhere\n")
+check("каталог .git и файл «gitdir:» — репозиторий",
+      dc.is_git_marker(os.path.join(real_repo, ".git")) and dc.is_git_marker(os.path.join(gitfile, ".git")))
+with patch.object(dc, "DELETE_ROOTS", dc.DELETE_ROOTS + [os.path.join(box, "uv-marker")]):
+    check("настоящий репозиторий и воркtree второй ключ по-прежнему не пускает",
+          not dc.second_key(real_repo) and not dc.second_key(gitfile))
+
 sys.exit(check.done())
