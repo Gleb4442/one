@@ -19,6 +19,9 @@ def load(config=None):
         with open(os.path.join(state, "config.json"), "w", encoding="utf-8") as fh:
             json.dump(config, fh)
     os.environ["DISKCARE_STATE_DIR"] = state
+    # Журнал удалённого — тоже в песочнице: иначе пункты-заглушки тестов
+    # («pif … 1000 байт») попадают в настоящий ~/Library/Logs/diskcare-removed.jsonl.
+    os.environ.setdefault("DISKCARE_REMOVED_LOG", os.path.join(state, "removed.jsonl"))
     spec = importlib.util.spec_from_file_location(f"diskcare_{next(_n)}", ENGINE)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
