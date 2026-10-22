@@ -21,7 +21,7 @@ Only the engine (`Engine/diskcare.py`) deletes. Swift never removes cache conten
 
 ## Temporary folders outside home
 
-Two more roots are allowed besides your home and temp folder: `/private/tmp` and the code-signing clone folder next to your temp folder (`…/X`). Inside `/private/tmp`, AI-agent session scratch (`claude*`), `tmux-*` sockets, `com.apple.*`, hidden entries and `SourcePackages` are protected; inside `…/X` only individual `code_sign_clone.*` copies can be removed, never an app's folder. The roots themselves are never deletable.
+Two more roots are allowed besides your home and temp folder: `/private/tmp` and the code-signing clone folder next to your temp folder (`…/X`). Inside `/private/tmp`, AI-agent session scratch (`claude*`), `tmux-*` sockets, `com.apple.*`, hidden entries and `SourcePackages` (also in a nested build root `/private/tmp/<x>/<y>`) are protected; below `/private/tmp/<x>/<y>` only rebuildable build parts are allowed; inside `…/X` only individual `code_sign_clone.*` copies can be removed, never an app's folder. The roots themselves are never deletable.
 
 ## Levels
 

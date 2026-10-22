@@ -384,6 +384,7 @@ PROTECTED_RE = [_glob_re(p) for p in [
     SHARED_TMP + "/com.apple.*", SHARED_TMP + "/com.apple.*/**",
     SHARED_TMP + "/.*", SHARED_TMP + "/.*/**",
     SHARED_TMP + "/*/SourcePackages",              # SPM-чекауты с .git — не трогаем
+    SHARED_TMP + "/*/*/SourcePackages",            # …и у вложенного корня сборки (/private/tmp/x/dd)
     H("Library/Caches/com.apple.*"), H("Library/Caches/com.apple.*/**"),   # системные кэши macOS
     # Свои журналы (что удалено, теневой журнал эвристик, лог фона) — никогда.
     H("Library/Logs/diskcare*"), H("Library/Logs/disk-sentinel*"),
@@ -796,7 +797,20 @@ def disposable_cache(path):
     if os.path.basename(parent) == "tmp" and os.path.dirname(os.path.dirname(parent)) == canonical(JOBS) \
             and job_tmp_cache(c):
         return True
-    return os.path.dirname(parent) == SHARED_TMP and name in (XCODE_DD_PARTS | SPM_SCRATCH_PARTS) \
+    return tmp_build_part(c)
+
+
+def tmp_build_slot(root):
+    """Где в /private/tmp ищется корень сборки: /private/tmp/<x> и /private/tmp/<x>/<y>
+    (агент кладёт DerivedData в подпапку своей рабочей папки: /private/tmp/x/dd)."""
+    parent = os.path.dirname(root)
+    return parent == SHARED_TMP or os.path.dirname(parent) == SHARED_TMP
+
+
+def tmp_build_part(path):
+    """Пересобираемая часть корня сборки в /private/tmp (глубина 1 или 2)."""
+    parent, name = os.path.split(canonical(path))
+    return name in (XCODE_DD_PARTS | SPM_SCRATCH_PARTS) and tmp_build_slot(parent) \
         and is_tmp_build_root(parent)
 
 
@@ -899,6 +913,14 @@ def recently_written(path, window=RECENT_WRITE, limit=None, seconds=None):
         return False
     if cache and stamps:
         return False   # пройденная часть и все маркеры старые
+    if cache and tmp_build_part(path):
+        # У частей сборки в /private/tmp маркеров часто нет (ModuleCache.noindex,
+        # CompilationCache.noindex), а записей сотни тысяч: под свопом пофайловый
+        # обход не укладывался в бюджет, и такие части не уходили никогда. Добор —
+        # обход одних каталогов (сборка создаёт и переименовывает файлы — mtime
+        # каталога меняется) без stat каждого файла; не уложился и он — «неизвестно».
+        newest = newest_tree_mtime(path)
+        return None if newest is None else newest >= cutoff
     return None
 
 
@@ -980,6 +1002,11 @@ def safety_selftest():
                os.path.join(SHARED_TMP, f"claude-{os.getuid()}", "x"), os.path.join(SHARED_TMP, "tmux-501"),
                os.path.join(SHARED_TMP, "com.apple.x"), os.path.join(SHARED_TMP, ".X11-unix"),
                os.path.join(SHARED_TMP, "b", "SourcePackages"), "/private/var/folders", _USER_VAR,
+               # вложенный корень сборки: только части, не SourcePackages и не чужое служебное
+               os.path.join(SHARED_TMP, "b", "dd", "SourcePackages"),
+               os.path.join(SHARED_TMP, f"claude-{os.getuid()}", "x", "Build"),
+               os.path.join(SHARED_TMP, "tmux-501", "x", "Build"), os.path.join(SHARED_TMP, ".x", "dd", "Build"),
+               os.path.join(SHARED_TMP, "b", "dd", "x", "Build"),
                SIGN_CLONES, SIGN_CLONES and os.path.join(SIGN_CLONES, "com.x.code_sign_clone"),
                SIGN_CLONES and os.path.join(SIGN_CLONES, "com.x.Data"),
                H("Library/Caches"), H("Library/Caches/com.apple.Safari"), H("Library/Caches/com.apple.x/y"),
@@ -1002,7 +1029,8 @@ def safety_selftest():
     if CURRENT_JOB:
         refuse += [CURRENT_JOB, os.path.join(CURRENT_JOB, "tmp")]
     allow = [os.path.join(j, "tmp"), os.path.join(DERIVED, "App-abc"),
-             os.path.join(SHARED_TMP, "b", "Build"), H("Developer/x/.git/objects/pack/tmp_pack_abc"),
+             os.path.join(SHARED_TMP, "b", "Build"), os.path.join(SHARED_TMP, "b", "dd", "Build"),
+             H("Developer/x/.git/objects/pack/tmp_pack_abc"),
              H("Developer/x/.git/objects/pack/.tmp-123-pack-abc.pack")]
     if SIGN_CLONES:
         allow.append(os.path.join(SIGN_CLONES, "com.x.code_sign_clone", "code_sign_clone.abc"))
@@ -2968,6 +2996,9 @@ XCODE_DD_PARTS = {"Build", "Index.noindex", "ModuleCache.noindex", "SDKExplicitP
 SPM_SCRATCH_PARTS = {"arm64-apple-macosx", "x86_64-apple-macosx", "debug", "release",
                      "plugins", "index-build", "out"}
 TMP_BUILD_MIN = 50 * MB
+# Части вложенного корня сборки (/private/tmp/x/dd/Build): глубина 1 и сам
+# /private/tmp/x/y уже есть в ALLOWED, здесь — ровно пересобираемые части на глубине 2.
+ALLOWED.extend(_glob_re(SHARED_TMP + "/*/*/" + part) for part in sorted(XCODE_DD_PARTS | SPM_SCRATCH_PARTS))
 SOURCE_MARKERS = ("Package.swift", ".git", "project.yml", "Podfile", "package.json")
 
 
@@ -3872,10 +3903,10 @@ def sweep_git_repack_pending(ctx):
                    int(entry.get("bytes") or 0), act, approx=True, target=gitdir, key=gitdir)
 
 
-def _tmp_children(ctx):
-    """Свои каталоги верхнего уровня /private/tmp, не защищённые, не занятые."""
+def _own_tmp_dirs(parent):
+    """Свои каталоги (не ссылки) прямо в parent, которые пускают оба ключа."""
     try:
-        entries = list(os.scandir(SHARED_TMP))
+        entries = list(os.scandir(parent))
     except OSError:
         return
     for e in sorted(entries, key=lambda e: e.name):
@@ -3887,60 +3918,153 @@ def _tmp_children(ctx):
             continue
         if not permitted(e.path) or not second_key(e.path):
             continue
-        if ctx.live.busy(e.path) or ctx.live.cmd_mentions(e.path):
-            continue   # идущая сборка с -derivedDataPath сюда
         yield e.path
+
+
+def _tmp_children(ctx):
+    """Свои каталоги верхнего уровня /private/tmp, не защищённые, не занятые."""
+    for path in _own_tmp_dirs(SHARED_TMP):
+        if ctx.live.busy(path) or ctx.live.cmd_mentions(path):
+            continue   # идущая сборка с -derivedDataPath сюда
+        yield path
+
+
+def _build_runs_in(builds, folder):
+    """Идёт сборка, чья рабочая папка внутри folder или чья команда его называет
+    (в командах пишут /tmp/…). Рабочую папку не узнали — считаем, что здесь."""
+    needles = [folder]
+    if folder.startswith("/private/tmp/"):
+        needles.append(folder[len("/private"):])
+    for cmd, cwd in builds:
+        if cwd is None or cwd == folder or cwd.startswith(folder + "/") or any(n in cmd for n in needles):
+            return True
+    return False
+
+
+def _tmp_build_roots(ctx):
+    """Корни сборок в /private/tmp: /private/tmp/<x> и /private/tmp/<x>/<y>.
+    22.10 агент положил DerivedData в /private/tmp/x/dd, рядом — свои рабочие
+    файлы; движок смотрел только /private/tmp/<x> и сборку не видел. У вложенного
+    корня занятость меряется по нему самому: сессия, стоящая в /private/tmp/x
+    (cwd) или держащая там свои файлы, сборке не помеха; идущая сборка из x — помеха.
+    Корень сборки на глубине 1 внутрь не просматривается: его подпапки — части."""
+    builds = None
+    for top in _own_tmp_dirs(SHARED_TMP):
+        if is_tmp_build_root(top):
+            if not (ctx.live.busy(top) or ctx.live.cmd_mentions(top)):
+                yield top
+            continue
+        for sub in _own_tmp_dirs(top):
+            if not is_tmp_build_root(sub) or ctx.live.busy(sub) or ctx.live.cmd_mentions(sub):
+                continue
+            if builds is None:
+                builds = spm_builds(ctx.live)
+            if _build_runs_in(builds, top):
+                continue
+            yield sub
+
+
+def tmp_builds_need(ctx):
+    """Тишина, после которой сборка в /private/tmp уходит в deep: как у кэшей
+    воркtree (cache_idle) — сутки; < 20 ГБ — 6 ч; < 8 ГБ или авария — 2 ч."""
+    return max(getattr(ctx, "cache_idle", None) or cache_idle_after(getattr(ctx, "free_before", None)),
+               RECENT_WRITE)
+
+
+def tmp_build_pick(ctx, root, need):
+    """(части к удалению, занятые части, тишина в секундах) или None. Тишина — по
+    самим частям (обход каталогов по mtime, как у SwiftPM) и файлам корня
+    (info.plist, workspace-state.json); остальное рядом с вложенным корнем не в счёт."""
+    pick = spm_idle_parts(ctx.live, root, need, ctx.now)
+    if not pick:
+        return None
+    parts, busy, newest = pick
+    parts = [p for p in parts if permitted(p) and second_key(p)]
+    return (parts, busy, ctx.now - newest) if parts else None
+
+
+def remove_tmp_build_parts(ctx, root, parts):
+    """План собирался минутами: могла стартовать сборка или ожить часть."""
+    if not DRY_RUN:
+        live = guard_live()
+        if live.busy(root) or live.cmd_mentions(root):
+            raise Skipped("сборку держит или называет живой процесс")
+        top = os.path.dirname(root)
+        if top != SHARED_TMP and _build_runs_in(spm_builds(live), top):
+            raise Skipped("в папке сборки идёт сборка")
+        fresh = spm_idle_parts(live, root, RECENT_WRITE, time.time())
+        if fresh is None:
+            raise Skipped("в сборке свежая запись или её не удалось проверить")
+        parts = [p for p in parts if p in fresh[0]]
+        if not parts:
+            raise Skipped("части сборки заняты живым процессом")
+    remove_each(ctx, parts)
+
+
+def _tmp_build_desc(root, idle, busy):
+    top = os.path.dirname(root)
+    keep = "SourcePackages остаётся" if top == SHARED_TMP else f"остальное в {short(top)} остаётся"
+    note = f"; {', '.join(os.path.basename(b) for b in busy)} занят — остаётся" if busy else ""
+    return f"сборка во временной папке {short(root)} (не трогали {age(idle)}; {keep}{note})"
 
 
 def sweep_tmp_builds(ctx):
     """Сборки, брошенные в /private/tmp: агенты собирают туда, чтобы не трогать
     общий DerivedData, и не убирают за собой (2026-10: 8 ГБ за 4 дня). Без
-    записи сутки — safe, 6 ч — deep. Перед удалением — последний взгляд."""
-    for root in _tmp_children(ctx):
-        parts = tmp_build_parts(root)
-        if not parts:
+    записи сутки — safe; дольше tmp_builds_need (6 ч / 2 ч при нехватке места
+    и в аварии) — deep. 22.10 при 4–5 ГБ свободного аварийная чистка раз за разом
+    говорила «удалять нечего», пока сборка 776 МБ молчала 2+ ч: deep ждал 6 ч.
+    Удаляются только пересобираемые части; перед удалением — последний взгляд."""
+    need = min(tmp_builds_need(ctx), DAY)
+    for root in _tmp_build_roots(ctx):
+        pick = tmp_build_pick(ctx, root, need)
+        if not pick:
             continue
-        # Свежесть — по удаляемым частям: в SourcePackages лежат .git, и проверка
-        # корня целиком всегда «не проверено».
-        if any(recently_written(p, window=6 * HOUR) is not False for p in parts):
-            continue   # пишут, или не удалось проверить — оставить
-        idle_day = all(recently_written(p, window=DAY) is False for p in parts)
-        tier = "safe" if idle_day else "deep"
+        parts, busy, idle = pick
+        tier = "safe" if idle >= DAY else "deep"
         if tier == "deep" and not ctx.deep:
             continue
         size = sum(du(p) for p in parts)
         if size < TMP_BUILD_MIN:
             continue
-        yield Item("tmp_builds", tier,
-                   f"сборка во временной папке {short(root)} (не трогали {'больше суток' if idle_day else '6+ ч'};"
-                   f" SourcePackages остаётся)",
-                   size, lambda ps=parts: remove_each(ctx, ps), key=root)
+        yield Item("tmp_builds", tier, _tmp_build_desc(root, idle, busy), size,
+                   lambda r=root, ps=parts: remove_tmp_build_parts(ctx, r, ps), key=root)
 
 
 def sweep_tmp_builds_ask(ctx):
     """Сборка в /private/tmp, которая молчит меньше 6 ч, — с согласия и только
     когда места мало (< 12 ГБ). Удаляются те же пересобираемые части, что и в
-    tmp_builds; хозяин, если вернётся, соберёт заново за несколько минут."""
+    tmp_builds; хозяин, если вернётся, соберёт заново за несколько минут.
+    Вопрос привязан к корню сборки (его inode) и к inode каждой части: 22.10
+    вопрос не задавался никогда — du мерил только части, у корня не было
+    отпечатка, и scan_decisions молча отбрасывал пункт."""
     need = ask_idle_after(getattr(ctx, "free_before", None), 6 * HOUR)
     if need >= 6 * HOUR:
         return   # места хватает — дождётся tmp_builds
-    for root in _tmp_children(ctx):
+    for root in _tmp_build_roots(ctx):
         if ASK_PATHS is not None and os.path.realpath(root) not in ASK_PATHS:
             continue
-        parts = tmp_build_parts(root)
-        if not parts:
+        pick = tmp_build_pick(ctx, root, need)
+        if not pick:
             continue
-        if all(recently_written(p, window=6 * HOUR) is False for p in parts):
-            continue   # молчит 6+ ч — это уже tmp_builds, без вопросов
-        if any(recently_written(p, window=need) is not False for p in parts):
-            continue
+        parts, busy, idle = pick
+        if idle >= 6 * HOUR or (getattr(ctx, "deep", False) and idle >= tmp_builds_need(ctx)):
+            continue   # это уже tmp_builds (6+ ч или deep при нехватке места) — без вопросов
         size = sum(du(p) for p in parts)
         if size < ASK_MIN:
             continue
-        idle = ctx.now - max(newest_mtime(p) for p in parts)
+        try:
+            MEASURED_IDENTITIES[canonical(root)] = identity(os.lstat(root))
+        except OSError:
+            continue
+        idents = {canonical(p): list(MEASURED_IDENTITIES[canonical(p)]) for p in parts
+                  if canonical(p) in MEASURED_IDENTITIES}
+        if len(idents) != len(parts):
+            continue
         yield Item("tmp_builds_ask", "ask",
                    f"с вашего согласия: сборка во временной папке {short(root)} — не трогали {age(idle)},"
-                   f" пересоберётся", size, lambda ps=parts: remove_each(ctx, ps), target=root, key=root)
+                   f" пересоберётся", size, lambda r=root, ps=parts: remove_tmp_build_parts(ctx, r, ps),
+                   target=root, key=root, meta={"idle_s": int(idle), "parts": idents})
 
 
 def _special_inside(path, deadline):
@@ -4829,7 +4953,7 @@ def classify(path):
         if not permitted(real) or not second_key(real):
             return "unknown", "служебная временная папка (сессии, сокеты, система) — не трогается"
         if tmp_build_parts(real):
-            return "auto", "сборка во временной папке — уберёт tmp_builds после 6–24 ч простоя"
+            return "auto", "сборка во временной папке — уберёт tmp_builds после 2–24 ч простоя (чем меньше места, тем раньше)"
         if is_tmp_build_root(real):
             return "unknown", "остаток сборки: SourcePackages (SPM-чекауты с git) — движок не трогает, удалить можно вручную"
         return "ask", "временная папка — удалить с согласия: DiskPulse → «Глубже…» или `diskcare.py clean --ask --ask-path <путь>`"
@@ -6233,6 +6357,8 @@ def scan_decisions(free, now=None, ctx=None):
                  "created": prev["created"] if same else int(now), "expires": int(now + DECISION_TTL)}
         if isinstance(it.meta.get("refs"), dict):
             entry["refs"] = it.meta["refs"]   # снимки Codex: удаляются только показанные
+        if isinstance(it.meta.get("parts"), dict):
+            entry["parts"] = it.meta["parts"]   # части сборки: удаляются только показанные (те же inode)
         pending.append(entry)
         if not same:
             new.append(entry)
@@ -6246,6 +6372,17 @@ def scan_decisions(free, now=None, ctx=None):
                              if now - v.get("ts", 0) < DECLINE_FORGET}
     update_decisions(merge)
     return new
+
+
+def _decision_parts(x):
+    """Части, которые удаляет решение (tmp_builds_ask удаляет не корень, а части
+    сборки внутри него): {путь: inode}, только внутри самого корня."""
+    parts = x.get("parts")
+    if not isinstance(parts, dict):
+        return {}
+    root = x["path"].rstrip("/") + "/"
+    return {p: v for p, v in parts.items() if isinstance(p, str) and p.startswith(root)
+            and "/" not in p[len(root):] and isinstance(v, list) and len(v) == 3}
 
 
 def is_memory_decision(x):
@@ -6298,7 +6435,7 @@ def answer_decision(decision_id, approve, wait=90):
     try:
         ctx, results, free_after, status = run_clean(
             load_state(), "decision", "decision", ask=True, only={x["sweep"]}, budget=300,
-            approved_identities={x["path"]: x["identity"]})
+            approved_identities={x["path"]: x["identity"], **_decision_parts(x)})
     finally:
         ASK_PATHS = None
         ASK_REFS = None

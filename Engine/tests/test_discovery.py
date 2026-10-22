@@ -710,4 +710,155 @@ with patch.object(dc, "DELETE_ROOTS", dc.DELETE_ROOTS + [os.path.join(box, "uv-m
     check("настоящий репозиторий и воркtree второй ключ по-прежнему не пускает",
           not dc.second_key(real_repo) and not dc.second_key(gitfile))
 
+# --- 7л. 22.10: сборки в /private/tmp при нехватке места и вложенные корни ------
+# Ночью при 4–5 ГБ свободного аварийная чистка раз за разом говорила «удалять
+# нечего»: сборка 776 МБ в /private/tmp/<x> молчала 2+ ч (deep ждал 6 ч), вопрос о
+# ней не задавался, а DerivedData в /private/tmp/<x>/dd движок не видел вовсе.
+dc.TMP_BUILD_MIN = 1
+NOW = time.time()
+
+
+def xcode_root(root, quiet_s, extra=()):
+    for rel in ("info.plist", "Build/Products/Debug/a.o", "Build/Intermediates.noindex/x.o",
+                "ModuleCache.noindex/m.pcm", "CompilationCache.noindex/c", "Logs/Build/x.xcactivitylog",
+                "SourcePackages/checkouts/pkg/.git/HEAD", *extra):
+        make(os.path.join(root, rel))
+    age_tree(root, NOW - quiet_s)
+
+
+def tctx(free, deep=True, live=None, emergency=False, ask=False):
+    c = FakeCtx(live or FakeLive(), deep=deep, ask=ask)
+    c.free_before, c.emergency = free, emergency
+    c.cache_idle = 2 * H if emergency else dc.cache_idle_after(free)
+    return c
+
+
+def tmp_items(c, only="tmp_builds"):
+    fn = dc.sweep_tmp_builds if only == "tmp_builds" else dc.sweep_tmp_builds_ask
+    return {i.key: i for i in fn(c)}
+
+
+em = os.path.join(SHARED, "em-build")
+xcode_root(em, 3 * H)
+check("порог deep: авария/< 8 ГБ — 2 ч, < 20 ГБ — 6 ч, иначе сутки",
+      dc.tmp_builds_need(tctx(4 * GB, emergency=True)) == 2 * H and dc.tmp_builds_need(tctx(15 * GB)) == 6 * H
+      and dc.tmp_builds_need(tctx(30 * GB)) == dc.DAY)
+check("порог deep не короче RECENT_WRITE", dc.tmp_builds_need(type("C", (), {"cache_idle": 60})()) == dc.RECENT_WRITE)
+got = tmp_items(tctx(4 * GB, emergency=True))
+check("авария: корень Xcode молчит 3 ч — deep-пункт", em in got and got[em].tier == "deep")
+check("…текст — с настоящей тишиной", em in got and "не трогали 3 ч" in got[em].desc)
+check("…удаляются только части, не SourcePackages и info.plist",
+      em in got and em not in tmp_items(tctx(4 * GB, deep=False, emergency=True)))
+check("свободно 30 ГБ — 3 ч тишины мало, пункта нет", em not in tmp_items(tctx(30 * GB)))
+check("свободно 15 ГБ (порог 6 ч) — пункта нет", em not in tmp_items(tctx(15 * GB)))
+xcode_root(os.path.join(SHARED, "em-fresh"), 1 * H)
+check("авария, но писали час назад — пропуск", os.path.join(SHARED, "em-fresh") not in tmp_items(tctx(4 * GB, emergency=True)))
+check("safe по-прежнему только после суток", em not in {k for k, i in tmp_items(tctx(4 * GB, deep=False)).items()})
+
+# Вложенный корень: /private/tmp/x/dd, рядом — рабочие файлы сессии, свежие.
+sess = os.path.join(SHARED, "onb-session")
+dd = os.path.join(sess, "dd")
+xcode_root(dd, 3 * H)
+make(f"{sess}/take1.aiff"); make(f"{sess}/scripts/run.sh"); make(f"{sess}/out.wav")   # пишутся прямо сейчас
+check("вложенный корень найден, хотя рядом свежие файлы сессии", dd in tmp_items(tctx(4 * GB, emergency=True)))
+session_live = FakeLive(busy=[f"{sess}/take1.aiff"])   # сессия держит свой файл в x
+check("сессия держит свои файлы в x — сборке dd не помеха", dd in tmp_items(tctx(4 * GB, emergency=True, live=session_live)))
+check("вложенный корень: свободно 30 ГБ — нет", dd not in tmp_items(tctx(30 * GB)))
+check("сама папка сессии — не корень сборки и не пункт", sess not in tmp_items(tctx(4 * GB, emergency=True)))
+check("вложенный: текст — соседнее остаётся", "остальное в" in tmp_items(tctx(4 * GB, emergency=True))[dd].desc)
+
+# Не дублировать: подпапки корня глубины 1 — части, а не вложенные корни.
+fake_nested = os.path.join(em, "Index.noindex")
+make(f"{fake_nested}/info.plist"); make(f"{fake_nested}/Logs/x"); make(f"{fake_nested}/Build/y"); age_tree(em, NOW - 3 * H)
+roots = list(dc._tmp_build_roots(tctx(4 * GB)))
+check("корень глубины 1 внутрь не просматривается", em in roots and fake_nested not in roots and len(roots) == len(set(roots)))
+check("ссылка на сборку — не корень", (os.symlink(dd, os.path.join(sess, "link")) or True)
+      and os.path.join(sess, "link") not in list(dc._tmp_build_roots(tctx(4 * GB))))
+
+# Пропуски: упоминание в команде, идущая сборка из x, свежая запись, занятая часть.
+check("dd упоминает живой xcodebuild — пропуск",
+      dd not in tmp_items(tctx(4 * GB, emergency=True, live=FakeLive(mentions=[f"xcodebuild -derivedDataPath {dd}"]))))
+with patch.object(dc, "spm_builds", return_value=[("xcodebuild -derivedDataPath dd", sess)]):
+    check("сборка идёт из x (cwd) — пропуск", dd not in tmp_items(tctx(4 * GB, emergency=True)))
+with patch.object(dc, "spm_builds", return_value=[("xcodebuild -derivedDataPath dd", None)]):
+    check("cwd сборки не узнали — пропуск", dd not in tmp_items(tctx(4 * GB, emergency=True)))
+check("файл внутри dd открыт живым процессом — пропуск всего корня",
+      dd not in tmp_items(tctx(4 * GB, emergency=True, live=FakeLive(busy=[f"{dd}/Build/Products/Debug/a.o"]))))
+make(f"{dd}/ModuleCache.noindex/new/m2.pcm")   # сборка ожила
+check("свежая запись в части dd — пропуск", dd not in tmp_items(tctx(4 * GB, emergency=True)))
+age_tree(dd, NOW - 3 * H)
+
+# Удаление: только части dd; файлы сессии, info.plist и SourcePackages целы.
+item = tmp_items(tctx(4 * GB, emergency=True))[dd]
+dc.DRY_RUN = False
+with patch.object(dc, "guard_live", return_value=FakeLive()):
+    dc.apply_items(tctx(4 * GB, emergency=True), [item], quiet=True)
+check("части dd удалены", not any(os.path.exists(f"{dd}/{p}") for p in
+                                   ("Build", "ModuleCache.noindex", "CompilationCache.noindex", "Logs")))
+check("соседние файлы x, info.plist и SourcePackages dd целы",
+      all(os.path.exists(p) for p in (f"{sess}/take1.aiff", f"{sess}/scripts/run.sh", f"{sess}/out.wav",
+                                       f"{dd}/info.plist", f"{dd}/SourcePackages/checkouts/pkg/.git/HEAD")))
+# Сборка стартовала из x после плана — повторная проверка перед удалением.
+xcode_root(dd, 3 * H)
+item = tmp_items(tctx(4 * GB, emergency=True))[dd]
+lc = tctx(4 * GB, emergency=True)
+with patch.object(dc, "guard_live", return_value=FakeLive()), \
+        patch.object(dc, "spm_builds", return_value=[("xcodebuild -derivedDataPath dd", sess)]):
+    dc.apply_items(lc, [item], quiet=True)
+check("сборка из x стартовала после плана — части остались", os.path.exists(f"{dd}/Build"))
+
+# Ключи: части на глубине 2 — да; SourcePackages, служебное и глубже — нет.
+check("самопроверка: части вложенного корня", dc.safety_selftest() == [])
+for p in [f"{SHARED}/b/dd/SourcePackages", f"{SHARED}/claude-{UID}/x/Build", f"{SHARED}/tmux-{UID}/x/Build",
+          f"{SHARED}/com.apple.x/dd/Build", f"{SHARED}/.hidden/dd/Build", f"{SHARED}/b/dd/x/Build",
+          f"{SHARED}/b/dd/notes"]:
+    check(f"отказ: {p.replace(box, '<box>')}", not (dc.permitted(p) and dc.second_key(p)))
+check("пересобираемая часть вложенного корня — кэш", dc.disposable_cache(f"{dd}/Build"))
+check("рабочий файл сессии — не кэш", not dc.disposable_cache(f"{sess}/scripts"))
+
+# Причина №1: вопрос tmp_builds_ask не задавался никогда. du мерил только части,
+# у корня не было отпечатка, и scan_decisions молча отбрасывал пункт; а «удалить»
+# отказало бы частям: в подтверждённом были только корень.
+dc.DRY_RUN = True
+qb = os.path.join(SHARED, "audit-build")
+xcode_root(qb, 50 * 60)
+dc.ASK_MIN = 1
+with patch.object(dc, "ASK_SWEEPS", {"tmp_builds_ask"}):
+    dc._write_atomic(dc.DECISIONS, "{}")
+    dc.scan_decisions(5 * GB, ctx=tctx(5 * GB, deep=False, ask=True))
+pend = [x for x in dc.load_decisions()["pending"] if x["sweep"] == "tmp_builds_ask"]
+mine = next((x for x in pend if x["path"] == qb), None)
+check("вопрос о сборке, молчащей 50 мин при 5 ГБ, задан", mine is not None)
+check("…с отпечатками частей, не SourcePackages", mine and sorted(os.path.basename(p) for p in mine["parts"])
+      == ["Build", "CompilationCache.noindex", "Logs", "ModuleCache.noindex"])
+check("…тишина — настоящая", mine and 45 * 60 <= mine["idle_s"] <= 60 * 60)
+deep_ctx = tctx(5 * GB, deep=True, ask=True); deep_ctx.cache_idle = 40 * 60
+check("deep уже берёт сборку (тишина ≥ порога) — вопроса нет, пункт не двоится",
+      qb not in tmp_items(deep_ctx, only="ask") and qb in tmp_items(deep_ctx)
+      and qb in tmp_items(tctx(5 * GB, deep=False, ask=True), only="ask"))
+check("части чужого корня в решение не пролезут",
+      dc._decision_parts({"path": qb, "parts": {f"{SHARED}/other/Build": [1, 2, 3], f"{qb}/Build/x": [1, 2, 3]}}) == {})
+# Большой Build/: пофайловый обход не уложился в бюджет, маркеров нет — добор по каталогам.
+big = f"{qb}/CompilationCache.noindex"
+for i in range(12):
+    make(f"{big}/d{i}/obj{i}")
+age_tree(qb, NOW - 50 * 60)
+check("большая часть сборки: обход не уложился — решают каталоги, не «неизвестно»",
+      dc.recently_written(big, limit=3) is False)
+plain = os.path.join(box, "plain-dir"); [make(f"{plain}/d{i}/f") for i in range(6)]; age_tree(plain)
+check("обычная папка без маркеров при нехватке бюджета — по-прежнему «неизвестно»",
+      dc.recently_written(plain, limit=3) is None)
+make(f"{big}/d99/fresh")
+check("…а свежая подпапка в большой части — «пишут»", dc.recently_written(big, limit=3) is True)
+age_tree(qb, NOW - 50 * 60)
+with patch.object(dc, "ASK_SWEEPS", {"tmp_builds_ask"}):
+    dc.scan_decisions(5 * GB, ctx=tctx(5 * GB, deep=False, ask=True))
+mine = next(x for x in dc.load_decisions()["pending"] if x["path"] == qb)
+with patch.object(dc, "free_bytes", return_value=5 * GB):
+    res = dc.answer_decision(mine["id"], True)
+check("«удалить» по вопросу: части удалены", res.get("ok") and not os.path.exists(f"{qb}/Build")
+      and not os.path.exists(big))
+check("…info.plist и SourcePackages целы", os.path.exists(f"{qb}/info.plist")
+      and os.path.exists(f"{qb}/SourcePackages/checkouts/pkg/.git/HEAD"))
+
 sys.exit(check.done())
