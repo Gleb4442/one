@@ -226,6 +226,7 @@ DOCKER_INSTALL = H("Library/Application Support/com.docker.install/in_progress")
 TMPDIR = user_tmpdir()
 NSIRD_DIR = os.path.join(TMPDIR, "TemporaryItems")
 DOCKER_UPDATES = os.path.join(TMPDIR, "DockerDesktopUpdates")
+DOCKER_APP = "/Applications/Docker.app"   # его CFBundleVersion — установленная сборка
 DATA_VOLUME = "/System/Volumes/Data"
 LOG = H("Library/Logs/diskcare.jsonl")
 # Журнал удалений: что, откуда, почему, кем подтверждено — по строке на пункт.
@@ -2358,9 +2359,48 @@ def attached_images():
             continue
         pid = re.search(r"^process ID\s*:\s*(\d+)", block, re.M)
         devs = re.findall(r"^(/dev/disk\d+)\s", block, re.M)
+        mount = re.search(r"^/dev/disk\S+\t[^\t]*\t(/.*?)\s*$", block, re.M)
         yield {"image": image.group(1).strip(),
                "pid": int(pid.group(1)) if pid else None,
-               "dev": devs[0] if devs else None}
+               "dev": devs[0] if devs else None,
+               "mount": mount.group(1) if mount else None}
+
+
+def docker_build(img):
+    """Номер сборки образа обновления Docker: «Docker (244472).dmg» или
+    точка монтирования «…/com.docker.install/DockerDesktop-244472»."""
+    m = (re.search(r"\((\d+)\)\.dmg$", img["image"])
+         or re.search(r"DockerDesktop-(\d+)$", img.get("mount") or ""))
+    return int(m.group(1)) if m else None
+
+
+def installed_docker_build():
+    try:
+        with open(os.path.join(DOCKER_APP, "Contents/Info.plist"), "rb") as fh:
+            return int(plistlib.load(fh).get("CFBundleVersion"))
+    except Exception:   # нет Docker, битый plist посреди его обновления — сборка неизвестна
+        return None
+
+
+def docker_superseded(img, images, installed):
+    """Чем вытеснен образ обновления: более новым подключённым образом или уже
+    установленной сборкой. None — образ может быть нужен апдейтеру. 2026-10-23
+    их висело четыре по 0,6–0,8 ГБ при 1,5 ГБ свободных, Docker работал."""
+    build = docker_build(img)
+    if build is None:
+        return None
+    newest = max((b for b in map(docker_build, images) if b is not None), default=build)
+    if build < newest:
+        return f"вытеснен сборкой {newest}"
+    if installed is not None and build <= installed:
+        return f"сборка {installed} уже установлена"
+    return None
+
+
+def docker_mount_idle(live, mount):
+    """Никто не держит файлы на точке монтирования и ничего не запущено из неё.
+    Без снимка lsof/ps busy и cmd_mentions отвечают «занято»."""
+    return bool(mount) and not live.busy(mount) and not live.cmd_mentions(mount)
 
 
 def sweep_docker(ctx):
@@ -2372,14 +2412,16 @@ def sweep_docker(ctx):
         if "DockerDesktopUpdates" in name:
             held[pid] = held.get(pid, 0) + size
     attached = set()
-    for img in attached_images():
-        if "DockerDesktopUpdates" not in img["image"] or not img["dev"]:
-            continue
+    docker = [img for img in attached_images()
+              if "DockerDesktopUpdates" in img["image"] and img["dev"]]
+    installed = installed_docker_build()
+    for img in docker:
         attached.add(os.path.realpath(img["image"]) if os.path.exists(img["image"]) else img["image"])
         proc = ctx.live.by_pid.get(img["pid"]) if img["pid"] else None
         up = proc[2] if proc else None
-        if up is not None and up < DAY:
-            continue   # свежий — может идти обновление прямо сейчас
+        why = docker_superseded(img, docker, installed)
+        if up is not None and up < DAY and not (why and docker_mount_idle(ctx.live, img["mount"])):
+            continue   # свежий — может идти обновление прямо сейчас (вытесненный и пустой — нет)
         gone = not os.path.exists(img["image"])
         size = held.get(img["pid"], 0) if gone else du(img["image"])
         dev, image = img["dev"], img["image"]
@@ -2388,11 +2430,18 @@ def sweep_docker(ctx):
             if DRY_RUN:
                 return
             live = guard_live()
-            if live.cmd_matches(r"Docker|com\.docker"):
-                raise Skipped("Docker работает — образ остаётся")
-            current = next((img for img in attached_images() if img.get("dev") == dev), None)
+            now = list(attached_images())
+            current = next((img for img in now if img.get("dev") == dev), None)
             if current is None or current.get("image") != image or os.path.exists(image) == gone:
                 raise Skipped("Образ изменился после планирования")
+            if live.cmd_matches(r"Docker|com\.docker"):
+                # Пока Docker работает — только вытесненный образ, самый новый
+                # может ставить апдейтер. Решение заново, по свежему hdiutil info.
+                docker = [img for img in now if "DockerDesktopUpdates" in img["image"] and img["dev"]]
+                if not docker_superseded(current, docker, installed_docker_build()):
+                    raise Skipped("Docker работает — образ остаётся")
+                if not docker_mount_idle(live, current.get("mount")):
+                    raise Skipped("Docker работает, а образ кем-то занят — остаётся")
             if not gone and (not permitted(image) or not second_key(image)):
                 raise Refused("Защищённый образ")
             if run(["hdiutil", "detach", dev], timeout=60) is None:
@@ -2401,7 +2450,7 @@ def sweep_docker(ctx):
                 remove(image)
         yield Item("docker", "safe",
                    f"отключить образ обновления Docker {os.path.basename(img['image'])}"
-                   f" (подключён {age(up)}{', файл уже удалён' if gone else ''})",
+                   f" (подключён {age(up)}{', файл уже удалён' if gone else ''}{', ' + why if why else ''})",
                    size, detach, key="detach:" + img["image"])
     if os.path.isdir(DOCKER_UPDATES):
         for name in os.listdir(DOCKER_UPDATES):

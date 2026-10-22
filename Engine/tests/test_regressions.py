@@ -579,4 +579,146 @@ check("engine's own command line and its diskcare shell are not 'live users'",
 check("a real process mentioning the job still holds it", lv.cmd_mentions("/x/jobs/J2"))
 check("an ancestor without diskcare in its command still counts", lv.cmd_mentions("/x/jobs/J1/notes"))
 
+# --- 2026-10-23: Docker update images superseded by a newer attached one -------
+# Four mounted update images (0.6–0.8 GB each) were all kept "while Docker runs";
+# free space fell to 1.5 GB. Only fakes here: hdiutil, lsof and ps never run.
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-docker-") as root:
+    updates = os.path.join(root, "DockerDesktopUpdates")
+    install = os.path.join(root, "com.docker.install")
+    builds = {243774: (4, 3 * 86400), 244132: (5, 2 * 86400), 244353: (6, 10 * 3600), 244472: (7, 2 * 3600)}
+
+    def info_block(build, disk, pid):
+        return ("================================================\n"
+                f"image-path      : {updates}/Docker ({build}).dmg\n"
+                "image-type      : UDIF read-only compressed (lzma)\n"
+                f"process ID      : {pid}\n"
+                f"/dev/disk{disk}\tGUID_partition_scheme\t\n"
+                f"/dev/disk{disk}s1\tC12A7328-F81F-11D2-BA4B-00A0C93EC93B\t\n"
+                f"/dev/disk{disk}s2\t48465300-0000-11AA-AA11-00306543ECAC\t{install}/DockerDesktop-{build}\n")
+    other = ("================================================\n"
+             "image-path      : /System/Library/AssetsV2/x.asset/AssetData/Restore/runtime.dmg\n"
+             "process ID      : <in-kernel>\n"
+             "/dev/disk3\tGUID_partition_scheme\t\n"
+             "/dev/disk3s1\t41504653-0000-11AA-AA11-00306543ECAC\t/Library/Developer/CoreSimulator/Volumes/iOS\n")
+    state = {"builds": dict(builds)}
+    detached = []
+
+    def fake_run(args, timeout=60, env=None, any_code=False):
+        if args[:2] == ["hdiutil", "info"]:
+            return "framework       : 704\n" + other + "".join(
+                info_block(b, d, 9000 + d) for b, (d, _up) in sorted(state["builds"].items()))
+        if args[:2] == ["hdiutil", "detach"]:
+            detached.append(args[2])
+            return ""
+        raise AssertionError(f"unexpected command in test: {args}")
+
+    app = os.path.join(root, "Docker.app")
+    touch(os.path.join(app, "Contents", "Info.plist"))
+    with open(os.path.join(app, "Contents", "Info.plist"), "wb") as fh:
+        dc.plistlib.dump({"CFBundleVersion": "227598"}, fh)
+
+    class DockerLive(QuietLive):
+        docker = True
+        busy_paths = ()
+        mentioned = ()
+        def __init__(self):
+            self.by_pid = {9000 + d: (9000 + d, 1, up, "diskimages-helper -uuid X")
+                           for d, up in builds.values()}
+        def busy(self, p): return any(p == b or p.startswith(b + "/") or b.startswith(p + "/") for b in self.busy_paths)
+        def cmd_mentions(self, n): return any(n in m for m in self.mentioned)
+        def cmd_matches(self, pattern): return self.docker and "Docker" in pattern
+        def deleted_open(self): return [(9000 + d, "diskimages-helper", 600 * dc.MB, f"{updates}/Docker ({b}).dmg")
+                                        for b, (d, _up) in builds.items()]
+
+    class DockerCtx:
+        now = time.time()
+        live = DockerLive()
+
+    def plan(live=None):
+        DockerCtx.live = live or DockerLive()
+        with patch.object(dc, "run", side_effect=fake_run), \
+                patch.object(dc, "DOCKER_UPDATES", os.path.join(root, "no-updates")), \
+                patch.object(dc, "DOCKER_INSTALL", os.path.join(root, "no-install")), \
+                patch.object(dc, "DOCKER_APP", app):
+            return {int(i.key.split("(")[1].split(")")[0]): i for i in dc.sweep_docker(DockerCtx())}
+
+    def detach(item, live):
+        detached.clear()
+        with patch.object(dc, "run", side_effect=fake_run), patch.object(dc, "guard_live", return_value=live), \
+                patch.object(dc, "DOCKER_APP", app):
+            item.action()
+        return list(detached)
+
+    with patch.object(dc, "run", side_effect=fake_run):
+        imgs = list(dc.attached_images())
+    dimgs = [i for i in imgs if "DockerDesktopUpdates" in i["image"]]
+    check("hdiutil info: mount point of each Docker image parsed",
+          [i["mount"] for i in dimgs] == [f"{install}/DockerDesktop-{b}" for b in sorted(builds)]
+          and [i["dev"] for i in dimgs] == ["/dev/disk4", "/dev/disk5", "/dev/disk6", "/dev/disk7"])
+    check("build number from image name, else from mount point",
+          dc.docker_build(dimgs[0]) == 243774
+          and dc.docker_build({"image": "/x/Docker.dmg", "mount": "/y/DockerDesktop-244001"}) == 244001
+          and dc.docker_build({"image": "/x/Docker.dmg", "mount": None}) is None)
+    with patch.object(dc, "DOCKER_APP", app):
+        check("installed Docker build read from its Info.plist", dc.installed_docker_build() == 227598)
+    with patch.object(dc, "DOCKER_APP", os.path.join(root, "missing.app")):
+        check("no Docker.app → installed build unknown", dc.installed_docker_build() is None)
+    check("newest attached image is not superseded", dc.docker_superseded(dimgs[3], dimgs, 227598) is None)
+    check("older attached image is superseded by the newest",
+          dc.docker_superseded(dimgs[0], dimgs, 227598) == "вытеснен сборкой 244472")
+    check("image not newer than the installed build is superseded",
+          dc.docker_superseded(dimgs[3], dimgs, 244472) == "сборка 244472 уже установлена")
+    check("single image, installed build unknown → kept",
+          dc.docker_superseded(dimgs[3], dimgs[3:], None) is None)
+
+    items = plan()
+    check("superseded images offered (also the fresh idle one), the fresh newest is not",
+          sorted(items) == [243774, 244132, 244353])
+    check("Docker image items stay in the safe tier", all(i.tier == "safe" for i in items.values()))
+    check("description says what superseded the image", "вытеснен сборкой 244472" in items[244353].desc)
+    busy_live = DockerLive()
+    busy_live.busy_paths = (f"{install}/DockerDesktop-244353/Docker.app/Contents/Info.plist",)
+    check("fresh superseded image with open files is not offered", 244353 not in plan(busy_live))
+    run_live = DockerLive()
+    run_live.mentioned = (f"{install}/DockerDesktop-244353/Docker.app/Contents/MacOS/install --accept-license",)
+    check("fresh superseded image running a process is not offered", 244353 not in plan(run_live))
+
+    dc.DRY_RUN = False
+    check("Docker running: superseded idle image is detached", detach(items[243774], DockerLive()) == ["/dev/disk4"])
+    check("Docker running: fresh superseded idle image is detached", detach(items[244353], DockerLive()) == ["/dev/disk6"])
+    for name, live in (("open files", busy_live), ("a process started from it", run_live)):
+        check(f"Docker running: superseded image with {name} is kept",
+              raises(dc.Skipped, lambda live=live: detach(items[244353], live)) and detached == [])
+    blind = DockerLive()
+    blind.busy = lambda p: True   # lsof не ответил — Live.busy говорит «занято»
+    check("Docker running, no lsof snapshot: superseded image kept",
+          raises(dc.Skipped, lambda: detach(items[243774], blind)) and detached == [])
+
+    builds_saved = dict(builds)
+    builds[244472] = (7, 3 * 86400)   # newest one became old: offered by the age rule
+    items = plan()
+    check("Docker running: the newest image is kept",
+          raises(dc.Skipped, lambda: detach(items[244472], DockerLive())) and detached == [])
+    quiet = DockerLive(); quiet.docker = False
+    check("Docker stopped: the old newest image is detached as before", detach(items[244472], quiet) == ["/dev/disk7"])
+    builds.clear(); builds.update(builds_saved)
+
+    state["builds"] = {244472: builds[244472]}
+    items = plan()
+    check("lone fresh newest image above the installed build: not offered", items == {})
+    with open(os.path.join(app, "Contents", "Info.plist"), "wb") as fh:
+        dc.plistlib.dump({"CFBundleVersion": "244472"}, fh)
+    items = plan()
+    check("lone image already installed: offered", sorted(items) == [244472]
+          and "уже установлена" in items[244472].desc)
+    check("Docker running: already-installed image is detached", detach(items[244472], DockerLive()) == ["/dev/disk7"])
+    state["builds"] = dict(builds)
+    items_all = plan()
+    state["builds"] = {243774: builds[243774]}   # the newer images went away after planning
+    with open(os.path.join(app, "Contents", "Info.plist"), "wb") as fh:
+        dc.plistlib.dump({"CFBundleVersion": "227598"}, fh)
+    check("decision is remade at detach time: no longer superseded → kept",
+          raises(dc.Skipped, lambda: detach(items_all[243774], DockerLive())) and detached == [])
+    state["builds"] = dict(builds)
+
 sys.exit(check.done())
