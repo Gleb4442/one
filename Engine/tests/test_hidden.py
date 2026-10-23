@@ -325,6 +325,91 @@ keys = {i.key for i in dc.prisma_items(ctx())}
 check("prisma: свежий движок остаётся, старые — safe",
       keys == {os.path.join(PR, "aaa"), os.path.join(PR, "bbb")})
 
+# --- 9b. журналы симуляторов (sim_logs, safe) -------------------------------------
+DEV = os.path.join(HOME, "Library/Developer/CoreSimulator/Devices")
+U1, U2 = "11111111-AAAA-4BBB-8CCC-000000000001", "22222222-AAAA-4BBB-8CCC-000000000002"
+dev1, dev2 = os.path.join(DEV, U1), os.path.join(DEV, U2)
+diag1, diag2 = os.path.join(dev1, "data/var/db/diagnostics"), os.path.join(dev2, "data/var/db/diagnostics")
+os.makedirs(dev1)
+with open(os.path.join(dev1, "device.plist"), "wb") as fh:
+    plistlib.dump({"name": "iPhone 17 Pro", "UDID": U1}, fh)
+HOUR_AGO = time.time() - 2 * HOUR
+old_logs = [os.path.join(diag1, "Persist", f"000000000000000{k}.tracev3") for k in range(3)]
+for f in old_logs:
+    make(f, MB, HOUR_AGO)
+special = os.path.join(diag1, "Special/0000000000000009.tracev3")
+make(special, MB, HOUR_AGO)
+held_log = os.path.join(diag1, "Persist/00000000000000aa.tracev3")
+make(held_log, MB, HOUR_AGO)                                      # открыт logd симулятора
+fresh_log = os.path.join(diag1, "Persist/00000000000000ff.tracev3")
+make(fresh_log, MB, time.time() - 20 * 60)                       # моложе часа
+timesync = os.path.join(diag1, "timesync/0000000000000001.timesync")
+make(timesync, MB, HOUR_AGO)
+outside = os.path.join(dev1, "data/Library/Logs/app.tracev3")
+make(outside, MB, HOUR_AGO)
+small = os.path.join(diag2, "Persist/0000000000000001.tracev3")
+make(small, 64 * 1024, HOUR_AGO)
+calls = []
+
+
+def fake_lsof(held=(), fail=False):
+    def f(directory, **_kw):
+        calls.append(directory)
+        return None if fail else {os.path.realpath(h) for h in held if h.startswith(directory + "/")}
+    return f
+
+
+with patch.object(dc, "SIM_DEVICES", DEV), patch.object(dc, "SIM_LOG_MIN", 2 * MB), \
+        patch.object(dc, "open_files_under", fake_lsof([held_log])):
+    items = list(dc.sweep_sim_logs(ctx()))
+    check("sim_logs: один пункт на устройство с журналами, мелкое устройство пропущено",
+          [i.key for i in items] == [diag1] and items[0].tier == "safe" and items[0].sweep == "sim_logs")
+    check("sim_logs: lsof +D — один вызов на устройство, не на файл", sorted(calls) == sorted([diag1, diag2]))
+    check("sim_logs: в описании имя устройства и число файлов",
+          "iPhone 17 Pro" in items[0].desc and "4 файлов" in items[0].desc)
+    check("sim_logs: размер — сумма старых закрытых .tracev3", items[0].size == sum(
+        os.lstat(f).st_blocks * 512 for f in old_logs + [special]))
+    check("sim_logs: занятые по общему снимку lsof не предлагаются",
+          not list(dc.sweep_sim_logs(ctx(FakeLive(busy=old_logs + [special])))))
+    later = os.path.join(diag1, "Persist/0000000000000001.tracev3")   # открыли уже после плана
+    with patch.object(dc, "open_files_under", fake_lsof([held_log, later])):
+        result = real_delete(items[0].action)
+    check("sim_logs: удалены старые закрытые журналы",
+          not any(os.path.exists(f) for f in (old_logs[0], old_logs[2], special)))
+    check("sim_logs: файл, открытый между планом и удалением, остался", os.path.exists(later))
+    check("sim_logs: открытый, свежий, .timesync и всё вне diagnostics — на месте",
+          all(os.path.exists(f) for f in (held_log, fresh_log, timesync, outside, small)))
+    check("sim_logs: устройство и его device.plist не тронуты",
+          os.path.isdir(dev1) and os.path.exists(os.path.join(dev1, "device.plist")) and os.path.isdir(diag1))
+    check("sim_logs: итог пункта считает только удалённое", result.removed == 3)
+    calls.clear()
+    with patch.object(dc, "open_files_under", fake_lsof(fail=True)):
+        c = ctx()
+        check("sim_logs: lsof не ответил — ничего не предлагаем", not list(dc.sweep_sim_logs(c)) and c.skipped)
+check("sim_logs: устройство целиком и каталог diagnostics не разрешены",
+      not dc.permitted(dev1) and not dc.permitted(diag1) and not dc.permitted(timesync)
+      and not dc.permitted(outside))
+check("sim_logs: /Library/Developer/CoreSimulator/Caches вне разрешённого",
+      not dc.permitted("/Library/Developer/CoreSimulator/Caches/dyld/x.tracev3"))
+
+# open_files_under: разбор ответа lsof и настоящий lsof на временной папке
+R = SimpleNamespace
+check("lsof: код 1 без вывода и без ошибки — ничего не открыто",
+      dc.open_files_under("/x", runner=lambda: R(returncode=1, stdout="", stderr="")) == set())
+check("lsof: код 1 с ошибкой и без вывода — нет ответа",
+      dc.open_files_under("/x", runner=lambda: R(returncode=1, stdout="", stderr="lsof: status error")) is None)
+check("lsof: неожиданный код — нет ответа",
+      dc.open_files_under("/x", runner=lambda: R(returncode=2, stdout="p1\nn/x/a", stderr="")) is None)
+check("lsof: код 1 с выводом — снимок годится",
+      dc.open_files_under("/x", runner=lambda: R(returncode=1, stdout="p1\nfcwd\nn/x\nf3\nn/x/a.tracev3\n",
+                                                   stderr="")) == {"/x", "/x/a.tracev3"})
+live_dir = os.path.join(box, "lsof-live")
+make(os.path.join(live_dir, "Persist/held.tracev3"), 10)
+with open(os.path.join(live_dir, "Persist/held.tracev3"), "rb") as _held_fh:
+    got = dc.open_files_under(live_dir)
+    check("lsof +D: настоящий lsof видит открытый файл",
+          got is not None and os.path.join(live_dir, "Persist/held.tracev3") in got)
+
 # --- 10. сообщения не просят закрыть программу --------------------------------------
 src = open(dc.__file__, encoding="utf-8").read()
 check("движок больше не пишет «сначала закройте приложение»", "сначала закройте приложение" not in src)

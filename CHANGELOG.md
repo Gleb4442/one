@@ -16,6 +16,7 @@ Sections: **Added**, **Changed**, **Fixed**, **Safety** (anything about what can
 - «Глубже…» also offers, only with your consent: old installers in Downloads, iPhone backups older than six months, and AI models (Hugging Face, LM Studio) you have not downloaded for a month.
 - Git leftovers: temporary pack files that a crashed `git repack` or `git gc` left behind (often gigabytes) are removed once nothing has written them for 30 minutes (15 when space is low), nothing holds them open and no git command is running in that repository.
 - Codex snapshots: when Codex's per-turn snapshots (`refs/codex/…`) keep 500 MB or more of large files that no branch contains, DiskPulse asks once. If you agree, it deletes those snapshots, compacts the repository and adds the folders to `.git/info/exclude` so Codex stops snapshotting them. Your working files stay.
+- Simulator logs: old unified-log files inside iOS simulators (a long-running simulator can collect gigabytes) are removed once they are an hour old and nothing holds them open. The simulator keeps running.
 
 ### Changed
 - DiskPulse no longer asks you to quit apps, shut down simulators or stop Docker when memory or space runs low. If an app is open, you are using it. Under memory pressure it frees disk space for swap instead.

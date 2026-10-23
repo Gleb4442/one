@@ -252,6 +252,7 @@ public final class DiskCareBridge: ObservableObject {
         "app_support_caches": L("кэши закрытых программ"),
         "updater_leftovers": L("остатки автообновлений"),
         "old_logs": L("старые логи"),
+        "sim_logs": L("журналы симуляторов"),
         "firmware": L("прошивки и символы устройств"),
         "downloads_ask": L("установщики в Загрузках (с согласия)"),
         "iphone_backups_ask": L("бэкапы iPhone (с согласия)"),

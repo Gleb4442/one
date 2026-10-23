@@ -341,6 +341,7 @@ ALLOWED = [_glob_re(p) for p in [
                 "GrShaderCache", "ShaderCache") for d in range(4)],
     *[H("Library/Logs/**." + ext) for ext in LOG_EXTS],                     # старые логи (old_logs)
     H("Library/Logs/**.log.*"),
+    SIM_DEVICES + "/*/data/var/db/diagnostics/**.tracev3",              # журналы симуляторов (sim_logs)
     H("Library/iTunes/*Software Updates/*.ipsw"),                          # прошивки (firmware)
     H("Library/Developer/Xcode/*DeviceSupport/*"),                         # символы устройств
     H("Library/Application Support/MobileSync/Backup/*"),                  # бэкапы iPhone — с согласия
@@ -1016,6 +1017,12 @@ def safety_selftest():
                H("Library/Application Support/x/Local Storage"), H("Library/Application Support/x/IndexedDB"),
                H("Library/Logs"), H("Library/Logs/diskcare-removed.jsonl"), H("Library/Logs/diskcare-shadow.jsonl"),
                H("Downloads"), H("Downloads/x.pdf"), H("Downloads/x"),
+               # симуляторы: только *.tracev3 в data/var/db/diagnostics, не само устройство
+               os.path.join(SIM_DEVICES, "U"), os.path.join(os.path.join(SIM_DEVICES, "U"), "data"), os.path.join(os.path.join(SIM_DEVICES, "U"), "data/var/db/diagnostics"),
+               os.path.join(os.path.join(SIM_DEVICES, "U"), "data/var/db/diagnostics/Persist"),
+               os.path.join(os.path.join(SIM_DEVICES, "U"), "data/var/db/diagnostics/timesync/0.timesync"),
+               os.path.join(os.path.join(SIM_DEVICES, "U"), "data/Library/Logs/x.tracev3"), os.path.join(os.path.join(SIM_DEVICES, "U"), "x.tracev3"),
+               "/Library/Developer/CoreSimulator/Caches/x.tracev3",
                H("Library/Application Support/MobileSync"), H("Library/Application Support/MobileSync/Backup"),
                H(".cache/huggingface/hub"), H(".cache/huggingface/token"),
                # .git: только временный файл упаковки прямо в objects/pack — ни пакеты, ни ссылки
@@ -1032,7 +1039,8 @@ def safety_selftest():
     allow = [os.path.join(j, "tmp"), os.path.join(DERIVED, "App-abc"),
              os.path.join(SHARED_TMP, "b", "Build"), os.path.join(SHARED_TMP, "b", "dd", "Build"),
              H("Developer/x/.git/objects/pack/tmp_pack_abc"),
-             H("Developer/x/.git/objects/pack/.tmp-123-pack-abc.pack")]
+             H("Developer/x/.git/objects/pack/.tmp-123-pack-abc.pack"),
+             os.path.join(os.path.join(SIM_DEVICES, "U"), "data/var/db/diagnostics/Persist/0000000000000001.tracev3")]
     if SIGN_CLONES:
         allow.append(os.path.join(SIGN_CLONES, "com.x.code_sign_clone", "code_sign_clone.abc"))
     bad = [p for p in refuse if permitted(p) and second_key(p)]
@@ -4414,6 +4422,103 @@ def sweep_old_logs(ctx):
                    total, lambda ms=members: remove_group(ms), key=LOGS_DIR)
 
 
+# Единый журнал (unified log) внутри симулятора: data/var/db/diagnostics/**/*.tracev3.
+# Долго запущенный симулятор набрал там 2,4 ГБ (2026-10), а прежние уборки трогали
+# устройство только целиком. Старый .tracev3 logd симулятора больше не пишет и не
+# держит — его удаление не останавливает ни симулятор, ни приложение. Поэтому safe и
+# для загруженных устройств: только *.tracev3 старше часа, не открытые никем (один
+# lsof +D на устройство — lsof на каждый файл шёл бы десятки минут). Само устройство,
+# всё вне diagnostics и /Library/Developer/CoreSimulator/Caches не трогаются.
+SIM_LOG_AGE = HOUR
+SIM_LOG_MIN = 50 * MB
+SIM_LOG_SUBDIR = "data/var/db/diagnostics"
+SIM_LOG_LSOF_TIMEOUT = 120
+
+
+def open_files_under(directory, timeout=SIM_LOG_LSOF_TIMEOUT, runner=None):
+    """Открытые файлы под directory одним `lsof +D` — множество путей или None,
+    если lsof не ответил или ответил ошибкой (тогда ничего не удаляем). Код 1 без
+    вывода и без ошибки — «ничего не открыто»; код 1 с выводом — снимок полный
+    (lsof так выходит, если до чужого процесса не достучался)."""
+    runner = runner or (lambda: subprocess.run(
+        ["lsof", "-n", "-w", "+D", directory, "-Fn"], capture_output=True, text=True, timeout=timeout))
+    try:
+        r = runner()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode not in (0, 1):
+        return None
+    if not r.stdout and (r.returncode != 1 or (r.stderr or "").strip()):
+        return None
+    return {os.path.realpath(line[1:]) for line in r.stdout.splitlines() if line.startswith("n/")}
+
+
+def sim_log_dirs():
+    """[(udid, каталог diagnostics)] — только настоящие каталоги, без ссылок по пути."""
+    out = []
+    for diag in sorted(glob.glob(os.path.join(SIM_DEVICES, "*", SIM_LOG_SUBDIR))):
+        if os.path.realpath(diag) != diag or not os.path.isdir(diag):
+            continue
+        out.append((os.path.basename(diag[:-len(SIM_LOG_SUBDIR) - 1]), diag))
+    return out
+
+
+def _sim_log_files(diag, now, held):
+    """[(путь, байты)] старых закрытых *.tracev3 под diag."""
+    members = []
+    for cur, dirs, files in os.walk(diag):
+        for f in files:
+            if not f.endswith(".tracev3"):
+                continue
+            fp = os.path.join(cur, f)
+            if fp in held or not permitted(fp) or not second_key(fp):
+                continue
+            try:
+                st = os.lstat(fp)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or now - st.st_mtime < SIM_LOG_AGE:
+                continue
+            members.append((fp, st.st_blocks * 512, st))
+    return members
+
+
+def _sim_name(udid):
+    try:
+        with open(os.path.join(SIM_DEVICES, udid, "device.plist"), "rb") as fh:
+            name = plistlib.load(fh).get("name")
+        return name if isinstance(name, str) and name else udid[:8]
+    except Exception:
+        return udid[:8]
+
+
+def sweep_sim_logs(ctx):
+    for udid, diag in sim_log_dirs():
+        if not wanted(diag):
+            continue
+        held = open_files_under(diag)
+        if held is None:
+            ctx.skipped.append(f"журналы симулятора {udid[:8]}: lsof не ответил")
+            continue
+        members = [m for m in _sim_log_files(diag, ctx.now, held) if not ctx.live.busy(m[0])]
+        total = sum(m[1] for m in members)
+        if total < SIM_LOG_MIN:
+            continue
+        for fp, _size, st in members:
+            MEASURED_IDENTITIES[canonical(fp)] = identity(st)
+
+        def clean_logs(d=diag, ms=[(m[0], m[1]) for m in members]):
+            if DRY_RUN:
+                return remove_group(ms)
+            fresh = open_files_under(d)   # прямо перед удалением — заново, один раз
+            if fresh is None:
+                raise Skipped("lsof не ответил — открытые журналы не проверить")
+            return remove_group([m for m in ms if m[0] not in fresh])
+        yield Item("sim_logs", "safe",
+                   f"журналы симулятора «{_sim_name(udid)}» старше часа: {len(members)} файлов .tracev3",
+                   total, clean_logs, key=diag)
+
+
 # Прошивки iPhone/iPad, скачанные Finder: 5–8 ГБ каждая, Finder скачает снова
 # при следующем обновлении устройства.
 FIRMWARE_GLOB = H("Library/iTunes/*Software Updates/*.ipsw")
@@ -4588,6 +4693,7 @@ SWEEPS = [
     ("app_support_caches", "safe", sweep_app_support_caches, set()),
     ("updater_leftovers", "safe", sweep_updater_leftovers, set()),
     ("old_logs",          "safe", sweep_old_logs,          set()),
+    ("sim_logs",          "safe", sweep_sim_logs,          set()),
     ("firmware",          "safe", sweep_firmware,          set()),
     ("git_pack_garbage",  "safe", sweep_git_pack_garbage,  set()),
     ("git_repack_pending", "safe", sweep_git_repack_pending, set()),
@@ -4612,7 +4718,7 @@ SWEEPS = [
 ]
 EMERGENCY_ORDER = ["jobs_tmp", "git_pack_garbage", "sign_clones", "tmp_builds", "derived_orphans", "sims", "derived_idle", "pif",
                    "docker", "coredevice_deltas", "spm_builds_idle", "app_support_caches", "firmware",
-                   "worktree_caches", "module_cache", "tool_caches", "updater_leftovers", "old_logs", "nsird"]
+                   "worktree_caches", "module_cache", "tool_caches", "updater_leftovers", "old_logs", "sim_logs", "nsird"]
 
 
 def collect(ctx, only=None, skip=None, quiet=False):
