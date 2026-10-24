@@ -54,8 +54,10 @@ cp "$BIN_DIR/DiskPulse" "$MACOS_DIR/DiskPulse"
 if [ -f "$DIR/AppIcon.icns" ]; then cp "$DIR/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"; fi
 
 # Cleanup engine (Python 3, standard library only) travels inside the app.
-cp "$DIR/Engine/diskcare.py" "$DIR/Engine/schedule.sh" "$RESOURCES_DIR/engine/"
-chmod +x "$RESOURCES_DIR/engine/diskcare.py" "$RESOURCES_DIR/engine/schedule.sh"
+# cmdclass.py: command parser shared by the guard and ARM; arm.py: Agent Resource Manager.
+cp "$DIR/Engine/diskcare.py" "$DIR/Engine/cmdclass.py" "$DIR/Engine/arm.py" "$DIR/Engine/schedule.sh" \
+   "$RESOURCES_DIR/engine/"
+chmod +x "$RESOURCES_DIR/engine/diskcare.py" "$RESOURCES_DIR/engine/arm.py" "$RESOURCES_DIR/engine/schedule.sh"
 
 # DISKPULSE_BUNDLE_ID exists only for the isolated updater end-to-end test (docs/UPDATES.md).
 BUNDLE_ID="${DISKPULSE_BUNDLE_ID:-com.sverkaus.diskpulse}"

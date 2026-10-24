@@ -1283,6 +1283,25 @@ def _compiled(pattern):
     return re.compile(pattern)
 
 
+def arm_active_paths():
+    """Папки живых задач ARM и зарегистрированных сессий (arm.py рядом с движком).
+    Ошибка чтения — пустой список: ARM только добавляет «занято», не убирает."""
+    try:
+        import arm
+        return arm.active_paths(state_dir=STATE_DIR)
+    except Exception:
+        return []
+
+
+def arm_busy(live, path):
+    """Путь внутри / над папкой живой задачи ARM (без lsof: для DerivedData проекта,
+    который сейчас собирает задача ARM, даже если сборка на паузе)."""
+    if not path:
+        return False
+    p = os.path.realpath(path)
+    return any(p == r or p.startswith(r + "/") or r.startswith(p + "/") for r in getattr(live, "arm_roots", ()))
+
+
 class Live:
     """Снимок процессов и открытых файлов — один на запуск."""
 
@@ -1321,6 +1340,9 @@ class Live:
         self.open_set = names
         self.open_sorted = sorted(names)
         self._deleted = None
+        # Задачи ARM (arm run, хук сборки) и зарегистрированные сессии агентов:
+        # их папки заняты, даже если сейчас никто не держит в них файл.
+        self.arm_roots = arm_active_paths()
 
     def unchecked_reason(self):
         why = [] if self.ps_ok else ["ps не ответил"]
@@ -1329,10 +1351,13 @@ class Live:
         return "Не удалось полностью проверить процессы и открытые файлы" + (f" ({'; '.join(why)})" if why else "")
 
     def busy(self, path):
-        """Кто-то держит этот путь или что-то под ним (или lsof не ответил)."""
+        """Кто-то держит этот путь или что-то под ним (или lsof не ответил), или
+        путь внутри / над папкой живой задачи ARM."""
         if not self.lsof_ok:
             return True
         p = os.path.realpath(path)
+        if arm_busy(self, p):
+            return True
         if p in self.open_set:
             return True
         prefix = p + "/"
@@ -2730,7 +2755,7 @@ def sweep_derived_idle(ctx):
                 reason = f"воркtree {os.path.basename(wt)} без активности {age(idle_wt)}"
         if not reason:
             continue
-        if ctx.live.busy(path) or ctx.live.cmd_mentions(path):
+        if ctx.live.busy(path) or ctx.live.cmd_mentions(path) or arm_busy(ctx.live, ws):
             continue
         yield Item("derived_idle", "deep", f"DerivedData {d['name']} — {reason}",
                    du(path), lambda p=path, w=wt: remove_if_worktree_idle(p, w), target=path, key=path)
@@ -2770,7 +2795,8 @@ def sweep_derived_ask(ctx):
                                 newest_mtime(os.path.join(path, "Build", "Products"))) if s] or [0])
         if ctx.now - last < need:
             continue
-        if ctx.live.busy(path) or ctx.live.cmd_mentions(path) or (wt and ctx.live.busy(wt)):
+        if ctx.live.busy(path) or ctx.live.cmd_mentions(path) or (wt and ctx.live.busy(wt)) \
+                or arm_busy(ctx.live, ws):
             continue
         # du (отдельный процесс) считает, пока Python обходит сборку: по кнопке
         # это самая долгая уборка плана, а вместе выходит время большего из двух.
@@ -7868,147 +7894,15 @@ def watch():
 # зависимостей и симуляторы не запускаются: хук выходит с кодом 2, и агент
 # получает объяснение вместо ENOSPC посреди сборки. Остальные команды идут.
 
-_ASSIGN_RX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_WRAPPERS = {"sudo", "env", "time", "nice", "nohup", "command", "exec", "builtin", "caffeinate",
-             "arch", "stdbuf", "unbuffer"}
-_FLAG_WITH_VALUE = {"-n", "-u", "-g", "-C"}
-_SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
-_LEADING = {"{", "!", "if", "then", "else", "elif", "do", "while", "until"}
-_XCODEBUILD_LIGHT = {"-version", "-showsdks", "-list", "-help", "-usage", "-showBuildSettings",
-                     "-showdestinations", "-showTestPlans"}
-_JS_INSTALL = {"i", "install", "ci", "add"}
-_JS_OTHER = {"run", "run-script", "exec", "help", "view", "info", "why", "explain", "ls", "list",
-             "config", "cache", "test", "start", "dlx", "x"}
-
-
-def _command_segments(command):
-    """Простые команды строки: список argv без кавычек. Разделители внутри кавычек не
-    делят; незакрытая кавычка и висящий `\\` не ломают разбор (guard не вправе падать)."""
-    segments, words, buf = [], [], []
-    state = {"in_word": False}
-    quote = None
-
-    def flush_word():
-        if state["in_word"]:
-            words.append("".join(buf))
-            buf.clear()
-            state["in_word"] = False
-
-    def flush_segment():
-        flush_word()
-        if words:
-            segments.append(list(words))
-            words.clear()
-
-    i, n = 0, len(command)
-    while i < n:
-        ch = command[i]
-        if quote:
-            if ch == quote:
-                quote = None
-            elif ch == "\\" and quote == '"' and i + 1 < n:
-                i += 1
-                buf.append(command[i])
-            else:
-                buf.append(ch)
-        elif ch in "'\"":
-            quote = ch
-            state["in_word"] = True
-        elif ch == "\\":
-            if i + 1 < n:
-                i += 1
-                buf.append(command[i])
-                state["in_word"] = True
-        elif ch in " \t":
-            flush_word()
-        elif ch in ";&|()`\n":
-            flush_segment()
-        elif ch == "$" and command[i + 1:i + 2] == "(":
-            flush_segment()
-            i += 1
-        elif ch == "#" and not state["in_word"]:
-            break
-        else:
-            buf.append(ch)
-            state["in_word"] = True
-        i += 1
-    flush_segment()
-    return segments
-
-
-def _heavy_argv(argv, depth=0):
-    """Название тяжёлой команды или None. Смотрит на позицию команды, а не на любое упоминание."""
-    i = 0
-    while i < len(argv):
-        word = argv[i]
-        base = os.path.basename(word)
-        if _ASSIGN_RX.match(word) or word in _LEADING:
-            i += 1
-        elif base in _WRAPPERS:
-            i += 1
-            while i < len(argv) and (argv[i].startswith("-") or _ASSIGN_RX.match(argv[i])):
-                i += 2 if (argv[i] in _FLAG_WITH_VALUE and base in ("nice", "sudo")) else 1
-        else:
-            break
-    argv = argv[i:]
-    if not argv:
-        return None
-    name, rest = os.path.basename(argv[0]), argv[1:]
-    sub = [a for a in rest if not a.startswith("-")]
-    first = sub[0] if sub else None
-    if name in _SHELLS and depth < 3:
-        for j, arg in enumerate(rest):
-            if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:] and j + 1 < len(rest):
-                return heavy_command(rest[j + 1], depth + 1)
-        return None
-    if name == "eval" and depth < 3:
-        return heavy_command(" ".join(rest), depth + 1)
-    if name == "xcodebuild":
-        return None if any(a in _XCODEBUILD_LIGHT for a in rest) else "xcodebuild"
-    if name == "swift":
-        if first in ("build", "test"):
-            return f"swift {first}"
-        if first == "package" and len(sub) > 1 and sub[1] in ("resolve", "update"):
-            return f"swift package {sub[1]}"
-        return None
-    if name == "docker":
-        if first in ("build", "pull"):
-            return f"docker {first}"
-        if first == "compose" and len(sub) > 1 and sub[1] in ("up", "build", "pull"):
-            return f"docker compose {sub[1]}"
-        return None
-    if name == "docker-compose":
-        return f"docker-compose {first}" if first in ("up", "build", "pull") else None
-    if name in ("npm", "pnpm", "yarn", "bun"):
-        if first in _JS_OTHER:
-            return None
-        for word in sub[:2]:
-            if word in _JS_INSTALL:
-                return f"{name} {word}"
-        return None
-    if name == "pod":
-        return "pod install" if first == "install" else None
-    if name == "cargo":
-        return f"cargo {first}" if first in ("build", "test", "install") else None
-    if name in ("gradlew", "gradle"):
-        return name
-    if name == "fastlane":
-        return "fastlane"
-    if name == "brew":
-        return f"brew {first}" if first in ("install", "upgrade") else None
-    if name == "simctl":
-        return f"simctl {first}" if first in ("create", "clone", "boot", "install") else None
-    if name == "xcrun" and depth < 3:
-        return _heavy_argv(sub, depth + 1) if sub else None
-    return None
-
-
-def heavy_command(command, depth=0):
-    for argv in _command_segments(command):
-        found = _heavy_argv(argv, depth)
-        if found:
-            return found
-    return None
+# Разбор команд — в маленьком cmdclass.py (его же зовёт хук ARM). Имена
+# остаются атрибутами движка: guard и тесты пользуются ими как раньше.
+# realpath: движок зовут и через симлинк (скилл disk-cleanup) — соседи лежат у оригинала.
+_ENGINE_DIR = os.path.dirname(os.path.realpath(__file__))
+if _ENGINE_DIR not in sys.path:
+    sys.path.insert(0, _ENGINE_DIR)
+from cmdclass import (_ASSIGN_RX, _WRAPPERS, _FLAG_WITH_VALUE, _SHELLS, _LEADING,  # noqa: E402,F401
+                      _XCODEBUILD_LIGHT, _JS_INSTALL, _JS_OTHER, _command_segments, _heavy_argv,
+                      heavy_command, command_class)
 
 
 # Сборки, которые пишут гигабайты. Ниже THRESHOLD_GB третья параллельная не
