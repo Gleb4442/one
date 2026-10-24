@@ -3577,6 +3577,9 @@ CODEX_DIRS_MAX = 5
 CODEX_CACHE = os.path.join(STATE_DIR, "codex-refs-cache.json")
 GIT_REPACK_PENDING = os.path.join(STATE_DIR, "git-repack-pending.json")
 GIT_REPACK_TIMEOUT = 30 * 60
+# Недостижимые объекты моложе этого срока repack/prune не трогают: их мог только
+# что записать параллельный git, ещё не обновивший ссылку (как gc.pruneExpire).
+GIT_PRUNE_GRACE = "15.minutes.ago"
 GIT_REPACK_ASK_TIMEOUT = 5 * 60  # по ответу в панели: DiskPulse ждёт ответа 7 мин
 GIT_REPACK_RESERVE = 512 * MB
 GIT_REPACK_PENDING_TTL = 7 * DAY
@@ -3875,7 +3878,12 @@ def git_repack(gitdir, roots, label, expect, timeout=GIT_REPACK_TIMEOUT):
         _set_pending_repack(gitdir, {"ts": int(time.time()), "bytes": int(expect), "label": label})
         return 0, "уплотнение отложено: не хватает места под новую упаковку — DiskPulse повторит позже", []
     assert_config()
-    p = _git(gitdir, ["repack", "-d", "--cruft", "--cruft-expiration=now", "-q"], timeout=timeout)
+    # Срок не «now»: параллельный git (commit/stash в соседнем воркtree) пишет
+    # объекты раньше ссылки на них — с «now» repack/prune мог удалить только что
+    # записанный объект, и ссылка указала бы в пустоту. Снимки Codex старше
+    # GIT_PRUNE_GRACE уходят как раньше; свежее уйдёт при следующем уплотнении.
+    p = _git(gitdir, ["repack", "-d", "--cruft", f"--cruft-expiration={GIT_PRUNE_GRACE}", "-q"],
+             timeout=timeout)
     if p is None:
         _set_pending_repack(gitdir, {"ts": int(time.time()), "bytes": int(expect), "label": label})
         return 0, "уплотнение не уложилось по времени — DiskPulse закончит его позже", []
@@ -3886,8 +3894,14 @@ def git_repack(gitdir, roots, label, expect, timeout=GIT_REPACK_TIMEOUT):
         errors.append(msg)
     else:
         # repack оставляет недостижимые объекты, лежащие россыпью (свежие снимки ещё
-        # не упакованы): их убирает prune с тем же сроком «сейчас».
-        q = _git(gitdir, ["prune", "--expire=now"], timeout=timeout)
+        # не упакованы): их убирает prune с тем же сроком. repack мог идти долго —
+        # git в репозитории проверяется заново прямо перед prune.
+        if git_busy(guard_live(fresh=True), roots):
+            # repack уже сделан; россыпь подберёт отложенное уплотнение позже
+            _set_pending_repack(gitdir, {"ts": int(time.time()), "bytes": 0, "label": label})
+            return max(0, before - _pack_bytes(gitdir)), \
+                "prune отложен: в репозитории начал работать git — DiskPulse закончит позже", []
+        q = _git(gitdir, ["prune", f"--expire={GIT_PRUNE_GRACE}"], timeout=timeout)
         if q is None or q.returncode != 0:
             msg = f"git prune в {label} не удался: {((q.stderr if q else '') or 'нет ответа').strip()[:300]}"
             _log_loud("git_prune_failed", repo=short(gitdir), output=((q.stderr if q else '') or "")[:2000])
@@ -8031,9 +8045,10 @@ def guard_verdict(command, free, cfg, builds=running_builds):
         return None
     return (f"diskcare guard: свободно {fmt(free)} — меньше {limit_gb:g} ГБ. "
             f"«{what}» не запускаю: тяжёлая команда съест последнее место, и упадут "
-            f"все сборки и сессии. Сначала `diskcare.py clean --emergency`, затем "
-            f"`diskcare.py status` — там видно, кто ест место (сборки, симуляторы, "
-            f"сессии). Лишние остановить; повторить, когда свободно ≥ {limit_gb:g} ГБ.")
+            f"все сборки и сессии. Посмотреть, кто ест место: `diskcare.py status` "
+            f"(сборки, симуляторы, сессии); освободить — кнопкой в DiskPulse, где человек "
+            f"видит план. Самому чистку не запускать: она заденет кэши соседних агентов. "
+            f"Повторить, когда свободно ≥ {limit_gb:g} ГБ.")
 
 
 def guard():

@@ -390,4 +390,9 @@ check("Live.cmd_matches compiles each pattern once", compiled["n"] <= 1)
 # --- O5: dead code is gone ---------------------------------------------------
 check("dead SPM sweep removed", not hasattr(dc, "sweep_spm") and "spm_dedupe" not in dc.EMERGENCY_ORDER)
 
+# --- R3: guard never tells an agent to run a plan-less deep clean -------------
+refusal = dc.guard_verdict("xcodebuild build", 1 * dc.GB, {})
+check("R3: guard refusal does not advise clean --emergency",
+      refusal and "clean --emergency" not in refusal and "status" in refusal)
+
 sys.exit(check.done())

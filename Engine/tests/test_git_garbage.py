@@ -240,7 +240,17 @@ def snapshot(repo, ref, kind="tree"):
     tree = g(repo, "write-tree", env=env).stdout.strip()
     oid = tree if kind == "tree" else g(repo, "commit-tree", tree, "-p", "HEAD", "-m", "snap").stdout.strip()
     g(repo, "update-ref", ref, oid)
+    age_objects(repo)
     return oid
+
+
+def age_objects(repo, seconds=3600):
+    """Объекты снимка «старые»: repack/prune оставляют недостижимое моложе
+    GIT_PRUNE_GRACE (его мог только что записать параллельный git)."""
+    old = time.time() - seconds
+    for root, _dirs, files in os.walk(os.path.join(repo, ".git", "objects")):
+        for name in files:
+            os.utime(os.path.join(root, name), (old, old))
 
 
 def codex_items(c=None):
@@ -436,6 +446,51 @@ with patch.object(dc, "_git", bad_fsck), patch.object(dc, "notify", lambda t, m:
 log = open(dc.LOG, encoding="utf-8").read() if os.path.exists(dc.LOG) else ""
 check("fsck не чистый — ошибка громко (результат, журнал, уведомление)",
       later is None and errors and "fsck" in errors[0] and "git_fsck_failed" in log and notes)
+
+# R1: repack/prune не удаляют свежие недостижимые объекты (их мог только что
+# записать параллельный git: объект пишется раньше ссылки на него).
+GR = new_repo("Grace")
+make(os.path.join(GR, "big/old.bin"), BIG)
+snapshot(GR, "refs/codex/turn-diffs/checkpoints/77/88/1/0009")   # старые объекты
+old_blob = g(GR, "hash-object", "big/old.bin").stdout.strip()
+g(GR, "update-ref", "-d", "refs/codex/turn-diffs/checkpoints/77/88/1/0009")
+fresh_blob = g(GR, "hash-object", "-w", "--stdin", input="written by a concurrent git commit\n").stdout.strip()
+with patch.object(dc, "guard_live", lambda fresh=False: FakeLive()), \
+        patch.object(dc, "process_cwds", cwds_of({})):
+    freed, later, errors = dc.git_repack(os.path.join(GR, ".git"), [os.path.join(GR, ".git"), GR], "Grace", 0)
+check("R1: старый недостижимый объект убран", not has_obj(GR, old_blob) and later is None and not errors)
+check("R1: свежий недостижимый объект (параллельный git) цел", has_obj(GR, fresh_blob))
+check("R1: срок — не now", dc.GIT_PRUNE_GRACE != "now" and "minutes" in dc.GIT_PRUNE_GRACE)
+
+# R1: git начал работать, пока шёл repack — prune откладывается, отметка остаётся.
+GB2 = new_repo("Grace2")
+make(os.path.join(GB2, "big/old.bin"), BIG)
+snapshot(GB2, "refs/codex/turn-diffs/checkpoints/99/11/1/0010")
+g(GB2, "update-ref", "-d", "refs/codex/turn-diffs/checkpoints/99/11/1/0010")
+busy_calls = {"n": 0}
+
+
+def live_then_busy(fresh=False):
+    busy_calls["n"] += 1
+    return FakeLive() if busy_calls["n"] == 1 else FakeLive(procs=[(6161, "git commit -m wip")])
+
+
+prune_ran = []
+orig_git2 = dc._git
+
+
+def spy_git(gitdir, args, timeout=60, input=None):
+    if args and args[0] == "prune":
+        prune_ran.append(args)
+    return orig_git2(gitdir, args, timeout=timeout, input=input)
+
+
+with patch.object(dc, "guard_live", live_then_busy), patch.object(dc, "_git", spy_git), \
+        patch.object(dc, "process_cwds", cwds_of({6161: GB2})):
+    freed, later, errors = dc.git_repack(os.path.join(GB2, ".git"), [os.path.join(GB2, ".git"), GB2], "Grace2", 0)
+check("R1: git начался во время repack — prune не запускался", not prune_ran and later and "prune" in later)
+check("R1: отложенное уплотнение запомнено", os.path.join(GB2, ".git") in dc._pending_repacks())
+check("R1: репозиторий цел", g(GB2, "fsck", "--connectivity-only").returncode == 0)
 
 import shutil
 shutil.rmtree(box, ignore_errors=True)
