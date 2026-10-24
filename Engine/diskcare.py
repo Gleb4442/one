@@ -926,6 +926,19 @@ def recently_written(path, window=RECENT_WRITE, limit=None, seconds=None):
     return None
 
 
+def fresh_by_find(path, window, timeout=30):
+    """Есть ли под path запись (файл или каталог, не выходя на другой том) новее
+    window: True / False / None — find не ответил. Обходит дерево целиком в C, без
+    GIL: по кнопке уборки идут в потоках, и Python-обход сборки Xcode (60 тыс.
+    записей) там растягивался с 0,3 до 3 с. Минуты в find округляются вверх, а
+    порог берём на минуту шире — запись на границе считается свежей."""
+    minutes = int(window // 60) + 2
+    out = run(["find", "-x", path, "-mmin", f"-{minutes}", "-print", "-quit"], timeout=timeout)
+    if out is None:
+        return None
+    return bool(out.strip())
+
+
 def _scan_seconds(default):
     """Проверка свежести не должна выходить за бюджет времени всего запуска."""
     if MEASURE_DEADLINE is None:
@@ -1048,6 +1061,26 @@ def safety_selftest():
     return bad
 
 
+IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES = 3
+IOPOL_MATERIALIZE_DATALESS_FILES_OFF = 1
+
+
+def no_cloud_downloads():
+    """Не скачивать выгруженные файлы iCloud («Оптимизировать хранилище»): чтение
+    такого файла иначе тянет его из облака. `git status` в воркtree на iCloud-
+    Рабочем столе так висел по 30–80 с на воркtree (замер 2026-10: план 145 с,
+    из них ~130 — git в двух таких воркtree) и вдобавок занимал место на диске.
+    Политика процесса наследуется дочерними git/du: чтение получает EDEADLK, git
+    выходит с ошибкой — ответ «неизвестно», а неизвестное движок оставляет."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL("/usr/lib/libSystem.dylib")
+        return libc.setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, 0,
+                                   IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0
+    except Exception:
+        return False
+
+
 def background_priority():
     """Уборка не должна тормозить сессии: CPU nice 10, диск — класс utility."""
     try:
@@ -1084,6 +1117,19 @@ def du(path, timeout=300):
         return int(out.split()[0]) * 1024 if out else 0
     except (IndexError, ValueError):
         return 0
+
+
+_SIDE_POOL = None
+_SIDE_LOCK = threading.Lock()
+
+
+def _side_pool():
+    """Потоки для du, который считает, пока уборка проверяет свежесть (только по кнопке)."""
+    global _SIDE_POOL
+    with _SIDE_LOCK:
+        if _SIDE_POOL is None:
+            _SIDE_POOL = ThreadPoolExecutor(max_workers=4)
+        return _SIDE_POOL
 
 
 def newest_mtime(path):
@@ -1419,6 +1465,7 @@ SESSION_SCAN_FILES = 5000          # файлов на обход (у актив
 SESSION_SCAN_SECONDS = 3.0
 SESSION_TAIL = 64 * 1024           # cwd ищется в последних строках транскрипта
 _SESSIONS = None                   # (время снимка, индекс) — один на запуск
+_SESSIONS_LOCK = threading.Lock()
 
 
 def _json_lines(path, tail):
@@ -1537,9 +1584,10 @@ def session_index(now=None, window=RESUME_WINDOW, claude_dir=None, codex_dir=Non
 def warm_sessions(fresh=False):
     """Индекс сессий, один на запуск (обход стоит десятки миллисекунд)."""
     global _SESSIONS
-    if fresh or _SESSIONS is None or time.time() - _SESSIONS[0] > 60:
-        _SESSIONS = (time.time(), session_index())
-    return _SESSIONS[1]
+    with _SESSIONS_LOCK:   # уборки по кнопке идут в потоках — индекс строится один раз
+        if fresh or _SESSIONS is None or time.time() - _SESSIONS[0] > 60:
+            _SESSIONS = (time.time(), session_index())
+        return _SESSIONS[1]
 
 
 def session_warm_in(sessions, folder):
@@ -2724,9 +2772,15 @@ def sweep_derived_ask(ctx):
             continue
         if ctx.live.busy(path) or ctx.live.cmd_mentions(path) or (wt and ctx.live.busy(wt)):
             continue
-        if recently_written(path, window=need, limit=60000) is True:
+        # du (отдельный процесс) считает, пока Python обходит сборку: по кнопке
+        # это самая долгая уборка плана, а вместе выходит время большего из двух.
+        sizing = _side_pool().submit(du, path, 30) if getattr(ctx, "parallel", False) else None
+        fresh = fresh_by_find(path, need)   # C-обход всей сборки; Python-обход — если find не ответил
+        if fresh is None:
+            fresh = recently_written(path, window=need, limit=60000)
+        if fresh is True:
             continue
-        size = du(path, timeout=30)
+        size = sizing.result() if sizing else du(path, timeout=30)
         if size < DERIVED_ASK_MIN:
             continue
         idle = ctx.now - last
@@ -2941,25 +2995,25 @@ def sweep_worktree_caches(ctx):
     pairs = []
     for repo in repo_roots():
         for wt in worktrees(repo):
-            if wanted(wt):
-                pairs.append((repo, wt, worktree_need(ctx, wt)))
+            if not wanted(wt):
+                continue
+            cands = []   # .build — в spm_builds_idle
+            for depth in ("", "*", "*/*"):
+                cands += glob.glob(os.path.join(wt, depth, "node_modules"))
+            # симлинк на общий node_modules места не занимает
+            cands = [c for c in cands if not os.path.islink(c) and os.path.isdir(c) and wanted(c)]
+            if cands:   # убирать нечего — git этому воркtree не нужен (замер 2026-10: 10 из 64)
+                pairs.append((repo, wt, worktree_need(ctx, wt), cands))
     # git нужен только воркtree, прошедшим дешёвые проверки (тишина, никем не занят).
-    slow = [wt for _, wt, need in pairs if need < DAY and worktree_last_activity(wt)
+    slow = [wt for _, wt, need, _ in pairs if need < DAY and worktree_last_activity(wt)
             and ctx.now - worktree_last_activity(wt) >= need
             and not ctx.live.busy(wt) and not ctx.live.cmd_mentions(wt)]
     prefetch_worktrees(ctx, slow, need_edit=True)
-    for repo, wt, need in pairs:
+    for repo, wt, need, cands in pairs:
         idle = worktree_idle_for(ctx, wt, need)
         if idle is None:
             continue
-        cands = []   # .build — в spm_builds_idle
-        for depth in ("", "*", "*/*"):
-            cands += glob.glob(os.path.join(wt, depth, "node_modules"))
         for c in cands:
-            if os.path.islink(c) or not os.path.isdir(c):
-                continue   # симлинк на общий node_modules места не занимает
-            if not wanted(c):
-                continue
             size = du(c)
             if size < 50 * MB:
                 continue
@@ -4331,6 +4385,8 @@ def sweep_app_support_caches(ctx):
             continue
         if not app.is_dir(follow_symlinks=False) or not wanted(app.path):
             continue
+        if ctx.live.busy(app.path) or ctx.live.cmd_mentions(app.path):
+            continue   # открыта (app_open сказал бы то же) — не обходить её папку зря: у Chrome это тысячи каталогов
         caches = _app_caches(app.path)
         caches = [c for c in caches if permitted(c) and second_key(c)]   # wanted(): ключ — папка приложения
         if not caches:
@@ -4403,14 +4459,18 @@ def sweep_old_logs(ctx):
             dirs[:] = []
         dirs[:] = [d for d in dirs if not d.startswith(".")]
         for f in files:
-            p = os.path.join(cur, f)
-            if not _is_log_file(f) or not permitted(p) or not second_key(p):   # ключ пункта — LOGS_DIR
+            if not _is_log_file(f):
                 continue
+            p = os.path.join(cur, f)
             try:
                 st = os.lstat(p)
             except OSError:
                 continue
+            # Дешёвые проверки (возраст, тип, владелец) — до регулярных выражений правил:
+            # свежих логов тысячи, а старых, которым правила вообще нужны, — единицы.
             if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or ctx.now - st.st_mtime < LOG_AGE:
+                continue
+            if not permitted(p) or not second_key(p):   # ключ пункта — LOGS_DIR
                 continue
             if ctx.live.busy(p):
                 continue
@@ -4721,6 +4781,12 @@ EMERGENCY_ORDER = ["jobs_tmp", "git_pack_garbage", "sign_clones", "tmp_builds", 
                    "worktree_caches", "module_cache", "tool_caches", "updater_leftovers", "old_logs", "sim_logs", "nsird"]
 
 
+SWEEP_THREADS = 6   # уборки одновременно по кнопке (ctx.parallel); фон — по одной
+# По кнопке — первыми в очередь потоков: самые долгие (замер 2026-10), чтобы не
+# стартовать последними и не растягивать план. На порядок пунктов не влияет.
+SWEEP_FIRST = ("derived_ask", "app_support_caches", "caches_ask", "old_logs", "tmp_builds_ask", "tool_caches")
+
+
 def collect(ctx, only=None, skip=None, quiet=False):
     if not ctx.live.ps_ok or not ctx.live.lsof_ok:
         ctx.failed.append(ctx.live.unchecked_reason())
@@ -4734,10 +4800,8 @@ def collect(ctx, only=None, skip=None, quiet=False):
         # С бюджетом времени дорогие проходы (git по десяткам воркtree) — последними:
         # если бюджет кончится, потеряются они, а не дешёвые пункты.
         order = sorted(SWEEPS, key=lambda s: "costly" in s[3])
+    chosen = []
     for name, tier, func, flags in order:
-        if ctx.out_of_time():
-            ctx.skipped.append("План неполный: исчерпан бюджет времени")
-            break
         if only and name not in only:
             continue
         if skip and name in skip:
@@ -4752,13 +4816,44 @@ def collect(ctx, only=None, skip=None, quiet=False):
             continue   # launchd/DiskPulse получили бы запрос TCC на чужой контейнер
         if "tcc" in flags and ctx.mode not in TCC_OK_MODES:
             continue   # Загрузки и бэкапы — только по действию человека, не из фона
+        chosen.append((name, func))
+    late = []
+
+    def one(name, func):
+        """Пункты одной уборки; None — не начата: бюджет кончился до её старта."""
+        if ctx.out_of_time():
+            late.append(name)
+            return None
+        got = []
         try:
             for item in func(ctx):
-                items.append(item)
+                got.append(item)
         except Exception as exc:  # одна сломанная уборка не должна срывать остальные
             ctx.failed.append(f"{name}: не удалось построить план")
             if not quiet:
                 print(f"  ! уборка {name} упала при планировании: {exc}", file=sys.stderr)
+        return got
+
+    if getattr(ctx, "parallel", False) and len(chosen) > 1:
+        # По кнопке человек ждёт: уборки почти всё время ждут диск и du/git/lsof,
+        # поэтому идут одновременно (замер 2026-10: 10 с подряд → время самой
+        # долгой). Пункты складываются в порядке SWEEPS — план тот же, что подряд.
+        first = {n: i for i, n in enumerate(SWEEP_FIRST)}
+        start = sorted(range(len(chosen)), key=lambda i: first.get(chosen[i][0], len(first)))
+        with ThreadPoolExecutor(max_workers=SWEEP_THREADS) as pool:
+            futures = {i: pool.submit(one, *chosen[i]) for i in start}
+            results = [futures[i].result() for i in range(len(chosen))]
+    else:
+        results = []   # фон, хук, авария — подряд: не мешать работе, в аварии важен порядок
+        for name, func in chosen:
+            got = one(name, func)
+            if got is None:
+                break
+            results.append(got)
+    for got in results:
+        items.extend(got or [])
+    if late:
+        ctx.skipped.append("План неполный: исчерпан бюджет времени")
     try:
         save_probes()
     except Exception:
@@ -5818,9 +5913,17 @@ def heuristic_mode(name, cfg=None):
     return mode if mode in ("off", "shadow", "on") else HEURISTICS[name]
 
 
+_SHADOW_LOCK = threading.Lock()   # план по кнопке гоняет уборки в потоках
+
+
 def shadow_log(event, now, **data):
     """Дописывает событие в журнал. Повтор того же события — не чаще SHADOW_REPEAT
     (по хвосту самого файла: watch каждый раз новый процесс). Ошибки молча глотаем."""
+    with _SHADOW_LOCK:
+        return _shadow_log(event, now, **data)
+
+
+def _shadow_log(event, now, **data):
     try:
         os.makedirs(os.path.dirname(SHADOW_LOG), exist_ok=True)
         tail = ""
@@ -8185,6 +8288,7 @@ def main():
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    no_cloud_downloads()   # до любого git/du: движок не качает файлы из iCloud
     try:
         main()
     except KeyboardInterrupt:
