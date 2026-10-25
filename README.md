@@ -103,7 +103,7 @@ Details: [IMPLEMENTATION_REPORT.md](docs/IMPLEMENTATION_REPORT.md).
 
 - The app (Swift/SwiftUI) shows things and asks; the engine (`Engine/diskcare.py`, Python standard library only) decides and deletes. See [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - The engine also works from the terminal: `python3 Engine/diskcare.py audit` (what takes space), `plan` (what would be cleaned — dry run), `clean`, `status`.
-- Tests: `swift test` and `for t in safety watch regressions audit_fixes discovery memory smart resume hidden git_garbage speed arm; do python3 Engine/tests/test_$t.py; done`.
+- Tests: `swift test` and `for t in safety watch regressions audit_fixes discovery memory smart resume hidden git_garbage speed arm throttle; do python3 Engine/tests/test_$t.py; done`.
 
 ## License
 

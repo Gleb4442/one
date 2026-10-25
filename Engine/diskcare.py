@@ -49,6 +49,7 @@ import json
 import os
 import plistlib
 import re
+import signal
 import shutil
 import stat
 import subprocess
@@ -150,6 +151,10 @@ def load_config():
       pin                     [str] закрепить: путь (абсолютный или ~/...) — как protect, плюс
                                     виден в статусе; голый id задачи Claude — задача считается
                                     живой всегда, её tmp и симуляторы не трогаются
+      throttle                bool  очередь сборок: при нехватке места приостанавливать
+                                    (SIGSTOP) лишние параллельные сборки (true)
+      throttle_pause_gb       число приостанавливать ниже стольких ГБ свободного (4)
+      throttle_resume_gb      число продолжать от стольких ГБ свободного (8)
       heuristics              {имя: "off"|"shadow"|"on"} режим эвристик (memory_link: on, resume_guard: on);
                                     shadow — только пишет в diskcare-shadow.jsonl, что сделала бы
     """
@@ -6323,6 +6328,7 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None, 
                  "emergency_deep": cfg.get("emergency_deep", True)},
         "unaccounted": disc if disc and time.time() - disc.get("ts", 0) <= 12 * HOUR else None,
         "memory": mem,
+        "throttle": _throttle_status(cfg),
         "attribution": current_attribution(state, now),
         "pins": {"paths": [short(p) for p in PIN_PATHS], "jobs": sorted(PIN_JOBS)},
         "files": {"status": short(STATUS), "report": short(REPORT), "log": short(LOG),
@@ -6332,6 +6338,13 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None, 
         _write_atomic(STATUS, json.dumps(status, ensure_ascii=False, indent=1))
         _write_atomic(REPORT, render_report(status))
     return status
+
+
+def _throttle_status(cfg):
+    try:
+        return throttle_summary(cfg)
+    except Exception:
+        return None
 
 
 def render_report(s):
@@ -6344,6 +6357,11 @@ def render_report(s):
     lines.append(f"- сейчас: сборок {a['builds']}, симуляторов {a['booted_sims']}, "
                  f"сессий Claude {a.get('claude_sessions', 0)} (фоновых задач {a['live_jobs']}), "
                  f"своп {fmt(a['swap_used_bytes'])}")
+    th = s.get("throttle") or {}
+    if th.get("paused"):
+        lines.append(f"- очередь сборок: приостановлено {len(th['paused'])} ("
+                     + ", ".join(f"{x['name']} pid {x['pid']}" for x in th["paused"])
+                     + f"), продолжу от {th['resume_gb']:g} ГБ")
     at = s.get("attribution")
     if at and at.get("top"):
         lines.append(f"- выросло за ~{max(1, round(at['since_s'] / 60))} мин: "
@@ -7833,6 +7851,7 @@ def watch():
         memory_tick(act=True, trigger="watch")
     except Exception:
         pass   # проверка памяти не должна ронять тик диска
+    throttle_safe()   # очередь сборок — тоже мимо блокировки уборки
     lock = Lock()
     if not lock.acquire():
         return   # чистит кто-то другой; его статус и так свежий
@@ -7960,6 +7979,288 @@ def guard():
         sys.exit(2)
 
 
+# --- throttle: очередь сборок ---------------------------------------------
+#
+# guard режет только старт. 2026-10-25 три сборки Acme и swift test уже
+# шли, когда место упало до 2 ГБ (своп 10 ГБ): новые не стартовали, а живые
+# доели диск. Очередь приостанавливает (SIGSTOP) самую молодую из параллельных
+# сборок целиком — корень и потомков, — когда свободно меньше throttle_pause_gb,
+# и продолжает (SIGCONT, старейшую первой), когда свободно ≥ throttle_resume_gb
+# или работающих сборок не осталось. Одно действие за проход, одна сборка
+# всегда работает. Трогаются только процессы сборки этого пользователя;
+# приложения (.app/Contents/MacOS) и сборки, остановленные не нами, — никогда.
+
+THROTTLE_FILE = os.path.join(STATE_DIR, "throttle.json")
+THROTTLE_LOCK = os.path.join(STATE_DIR, "throttle.lock")
+THROTTLE_PAUSE_GB = 4
+THROTTLE_RESUME_GB = 8
+# Корень сборки — по первому слову команды (путь к инструменту), а не по любому
+# упоминанию: «zsh -c 'xcodebuild …'» корнем не считается, его потомок xcodebuild — да.
+THROTTLE_ROOT_RX = re.compile(
+    r"^(?:/Applications/[^/]+\.app/\S*/|[^\s]*/)?(?:(xcodebuild|swift-build|swift-test)(?:\s|$)|(cargo)\s+(?:build|test)\b)")
+_APP_RX = re.compile(r"\.app/Contents/MacOS/")
+
+
+def proc_start(pid):
+    """Время старта процесса из ядра («сек.мкс») или None: чужой uid, нет процесса.
+    Пара pid + старт защищает от переиспользования pid."""
+    if pid <= 1 or pid == os.getpid():
+        return None
+    try:
+        import ctypes
+        class BsdInfo(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint32) for n in
+                        ("flags", "status", "xstatus", "pid", "ppid", "uid", "gid",
+                         "ruid", "rgid", "svuid", "svgid", "reserved")] + [
+                        ("comm", ctypes.c_char * 16), ("name", ctypes.c_char * 32)] + [
+                        (n, ctypes.c_uint32) for n in ("nfiles", "pgid", "pjobc", "tdev", "tpgid")] + [
+                        ("nice", ctypes.c_int32), ("start_sec", ctypes.c_uint64), ("start_usec", ctypes.c_uint64)]
+        info = BsdInfo()
+        libc = ctypes.CDLL("/usr/lib/libSystem.dylib")
+        fn = libc.proc_pidinfo
+        fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        fn.restype = ctypes.c_int
+        if fn(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info):
+            return None
+        if info.pid != pid or info.uid != os.getuid():
+            return None
+        return f"{info.start_sec}.{info.start_usec:06d}"
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def throttle_procs():
+    """[{pid, ppid, uid, stopped, etime, cmd}] или None, если ps не ответил."""
+    out = run(["ps", "-Ao", "pid=,ppid=,uid=,stat=,etime=,command="], timeout=20)
+    if out is None:
+        return None
+    procs = []
+    for line in out.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        try:
+            procs.append({"pid": int(parts[0]), "ppid": int(parts[1]), "uid": int(parts[2]),
+                          "stopped": "T" in parts[3], "etime": etime_seconds(parts[4]), "cmd": parts[5]})
+        except ValueError:
+            continue
+    return procs
+
+
+def _throttle_signal(pid, sig):
+    try:
+        os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
+
+
+def _build_name(cmd):
+    m = THROTTLE_ROOT_RX.match(cmd)
+    tool = (m.group(1) or "cargo") if m else cmd.split()[0].rsplit("/", 1)[-1]
+    sch = re.search(r"\s-scheme\s+(\"[^\"]+\"|'[^']+'|\S+)", cmd)
+    return tool + (" " + sch.group(1).strip("\"'") if sch else "")
+
+
+def build_roots(procs):
+    """Корни сборок этого пользователя: процесс сборки без предка-сборки."""
+    me = os.getuid()
+    by_pid = {p["pid"]: p for p in procs}
+    is_build = {p["pid"] for p in procs if p["uid"] == me and THROTTLE_ROOT_RX.match(p["cmd"])}
+    roots = []
+    for pid in is_build:
+        cur, seen, nested = by_pid[pid]["ppid"], set(), False
+        while cur in by_pid and cur not in seen and cur > 1:
+            if cur in is_build:
+                nested = True
+                break
+            seen.add(cur)
+            cur = by_pid[cur]["ppid"]
+        if not nested:
+            roots.append(by_pid[pid])
+    return roots
+
+
+def build_descendants(procs, root_pid):
+    """Потомки корня сборки (свои, не приложения), от ближних к дальним."""
+    me = os.getuid()
+    kids = {}
+    for p in procs:
+        kids.setdefault(p["ppid"], []).append(p)
+    out, queue, seen = [], [root_pid], {root_pid}
+    while queue:
+        for p in kids.get(queue.pop(0), []):
+            if p["pid"] in seen:
+                continue
+            seen.add(p["pid"])
+            queue.append(p["pid"])
+            if p["uid"] == me and not _APP_RX.search(p["cmd"]) and p["pid"] != os.getpid():
+                out.append(p)
+    return out
+
+
+def _throttle_limits(cfg):
+    def num(key, default):
+        v = cfg.get(key, default)
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else float(default)
+    pause = num("throttle_pause_gb", THROTTLE_PAUSE_GB)
+    resume = max(num("throttle_resume_gb", THROTTLE_RESUME_GB), pause)
+    return pause, resume
+
+
+def load_throttle():
+    data = _read_json(THROTTLE_FILE, {})
+    paused = data.get("paused") if isinstance(data, dict) else None
+    return [e for e in paused if isinstance(e, dict) and isinstance(e.get("pid"), int)] \
+        if isinstance(paused, list) else []
+
+
+def throttle_summary(cfg=None):
+    """Для статуса: что приостановлено очередью сборок (без ps и сигналов)."""
+    cfg = cfg if cfg is not None else config()
+    pause, resume = _throttle_limits(cfg)
+    return {"enabled": cfg.get("throttle", True) is not False, "pause_gb": pause, "resume_gb": resume,
+            "paused": [{"pid": e["pid"], "name": e.get("name"), "since": e.get("ts"),
+                        "free_at_pause": e.get("free"), "children": len(e.get("children") or [])}
+                       for e in load_throttle()]}
+
+
+def _resume_entry(e, act):
+    """SIGCONT потомкам, потом корню — только тем, чей старт совпал с записанным."""
+    done = []
+    for c in (e.get("children") or []) + [{"pid": e["pid"], "start": e.get("start")}]:
+        if c.get("start") and proc_start(c["pid"]) == c["start"]:
+            if not act or _throttle_signal(c["pid"], signal.SIGCONT):
+                done.append(c["pid"])
+    return done
+
+
+def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None):
+    """Один проход очереди сборок. act=False — только сказать, что было бы сделано.
+    Возвращает {"action": None|"pause"|"resume", ...}."""
+    import fcntl
+    cfg = cfg if cfg is not None else config()
+    now = now if now is not None else time.time()
+    enabled = cfg.get("throttle", True) is not False
+    pause_gb, resume_gb = _throttle_limits(cfg)
+    free = free if free is not None else free_bytes()
+    report = {"act": bool(act), "enabled": enabled, "pause_gb": pause_gb, "resume_gb": resume_gb,
+              "free_bytes": free, "action": None, "builds": [], "paused": [], "dropped": []}
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        lock_file = open(THROTTLE_LOCK, "a+")
+    except OSError as exc:
+        report["error"] = str(exc)
+        return report
+    with lock_file:
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    report["busy"] = True
+                    return report
+                time.sleep(0.05)
+        entries = load_throttle()
+        if not enabled and not entries:
+            return report
+        procs = procs if procs is not None else throttle_procs()
+        if procs is None:
+            report["error"] = "ps не ответил"
+            return report
+        by_pid = {p["pid"]: p for p in procs}
+        # Мёртвые и чужие записи вычистить; у ушедшего корня продолжить уцелевших потомков.
+        kept = []
+        for e in entries:
+            root = by_pid.get(e["pid"])
+            alive = root is not None and e.get("start") and proc_start(e["pid"]) == e["start"]
+            if alive and root["stopped"]:
+                kept.append(e)
+                continue
+            # корня нет или его продолжил кто-то другой — потомков не держать замороженными
+            # (у ушедшего корня проверка старта не пройдёт, сигнал получат только потомки)
+            _resume_entry(e, act)
+            report["dropped"].append({"pid": e["pid"], "name": e.get("name"),
+                                      "why": "завершилась" if not alive else "продолжена извне"})
+        entries = kept
+        mine = {e["pid"] for e in entries}
+        roots = build_roots(procs)
+        running = [r for r in roots if r["pid"] not in mine and not r["stopped"]]
+        report["builds"] = [{"pid": r["pid"], "name": _build_name(r["cmd"]), "etime": r["etime"],
+                             "stopped": r["stopped"], "queued": r["pid"] in mine} for r in roots]
+        title = None
+        if entries and (not enabled or (free is not None and free >= resume_gb * GB) or not running):
+            e = min(entries, key=lambda x: float(x.get("start") or 0))
+            pids = _resume_entry(e, act)
+            entries = [x for x in entries if x is not e]
+            report.update(action="resume", target={"pid": e["pid"], "name": e.get("name"), "pids": pids})
+            title = (f"Сборка {e.get('name')} продолжена",
+                     f"свободно {fmt(free)}" if running else f"свободно {fmt(free)}, других сборок нет")
+        elif enabled and free is not None and free < pause_gb * GB and len(running) >= 2:
+            r = min(running, key=lambda x: (x["etime"], -x["pid"]))   # самая молодая
+            start = proc_start(r["pid"])
+            if start:
+                kids = [{"pid": k["pid"], "start": s} for k in build_descendants(procs, r["pid"])
+                        for s in [proc_start(k["pid"])] if s and not k["stopped"]]
+                name = _build_name(r["cmd"])
+                ok = True
+                if act:
+                    ok = _throttle_signal(r["pid"], signal.SIGSTOP)   # корень первым: не плодит новых
+                    for k in kids:
+                        _throttle_signal(k["pid"], signal.SIGSTOP)
+                if ok:
+                    entries.append({"pid": r["pid"], "start": start, "name": name, "cmd": r["cmd"][:300],
+                                    "ts": int(now), "free": free, "children": kids})
+                    report.update(action="pause", target={"pid": r["pid"], "name": name,
+                                                          "pids": [r["pid"]] + [k["pid"] for k in kids]})
+                    title = (f"Сборка {name} приостановлена", f"свободно {fmt(free)}; продолжу от {resume_gb:g} ГБ")
+        report["paused"] = [{"pid": e["pid"], "name": e.get("name"), "since": e.get("ts")} for e in entries]
+        if act:
+            _write_atomic(THROTTLE_FILE, json.dumps({"paused": entries}, ensure_ascii=False))
+            if title and cfg.get("notify", True):
+                try:
+                    notify(title[0], title[1])
+                except Exception:
+                    pass
+            if report["action"]:
+                print(f"{dt.datetime.now().isoformat(timespec='seconds')} throttle: {report['action']} "
+                      f"{report['target']['name']} pid {report['target']['pid']}, свободно {fmt(free)}", flush=True)
+    return report
+
+
+def throttle_safe():
+    """Проход очереди из watch/scheduled: ошибки не роняют тик. Тесты движка
+    (DISKCARE_NO_THROTTLE) живым сборкам сигналов не шлют."""
+    if os.environ.get("DISKCARE_NO_THROTTLE"):
+        return None
+    try:
+        return throttle_tick(act=True)
+    except Exception:
+        return None
+
+
+def throttle_lines(rep):
+    lines = [f"очередь сборок: {'вкл' if rep.get('enabled') else 'выкл'}, пауза ниже {rep.get('pause_gb'):g} ГБ, "
+             f"продолжение от {rep.get('resume_gb'):g} ГБ; свободно {fmt(rep.get('free_bytes'))}"
+             f"{'' if rep.get('act') else ' (без действий)'}"]
+    for b in rep.get("builds") or []:
+        lines.append(f"  сборка pid {b['pid']} {b['name']}, идёт {b['etime']} с"
+                     f"{' — в очереди' if b['queued'] else (' — остановлена не очередью' if b['stopped'] else '')}")
+    for d in rep.get("dropped") or []:
+        lines.append(f"  запись pid {d['pid']} {d['name']}: {d['why']}")
+    if rep.get("action"):
+        t = rep["target"]
+        verb = {"pause": "приостановить", "resume": "продолжить"}[rep["action"]]
+        lines.append(f"  {'сделано' if rep.get('act') else 'было бы'}: {verb} {t['name']} (pid {', '.join(map(str, t['pids']))})")
+    else:
+        lines.append("  действий нет")
+    if rep.get("busy"):
+        lines.append("  занято другим проходом очереди")
+    return lines
+
+
 # --- main ------------------------------------------------------------------
 
 def main():
@@ -7967,7 +8268,7 @@ def main():
     ap = argparse.ArgumentParser(description="Аудит и безопасная чистка диска.")
     ap.add_argument("cmd", choices=["audit", "plan", "clean", "hook", "scheduled", "watch", "status",
                                     "configure", "terminate", "guard", "discover", "history",
-                                    "decisions", "decide", "memory"])
+                                    "decisions", "decide", "memory", "throttle"])
     ap.add_argument("--deep", action="store_true", help="включить deep независимо от свободного места")
     ap.add_argument("--ask", action="store_true",
                     help="plan/clean: включить пункты «с согласия» (человек уже подтвердил их)")
@@ -7985,7 +8286,7 @@ def main():
     ap.add_argument("--big", action="store_true", help="audit: искать файлы > 1 ГБ")
     ap.add_argument("--json", action="store_true", help="clean/status/memory: вывести JSON")
     ap.add_argument("--act", action="store_true",
-                    help="memory: завершить строгих сирот и задать вопросы (без него — только отчёт)")
+                    help="memory: завершить строгих сирот и задать вопросы; throttle: подать сигналы (без него — только отчёт)")
     ap.add_argument("--trigger", default=None, help="clean: кто позвал (app — кнопка DiskPulse)")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--cache-path", action="append", default=None)
@@ -8005,6 +8306,13 @@ def main():
 
     if args.cmd == "guard":
         guard()
+        return
+    if args.cmd == "throttle":
+        rep = throttle_tick(act=args.act)
+        if args.json:
+            print(json.dumps(rep, ensure_ascii=False, indent=1))
+        else:
+            print("\n".join(throttle_lines(rep)))
         return
     if args.cmd == "memory":
         if args.act:
@@ -8115,6 +8423,7 @@ def main():
             return
         budget = args.budget or 30   # таймаут хука в settings.json — 120 с, старт сессии ждёт
     elif args.cmd == "scheduled":
+        throttle_safe()   # до блокировки уборки: чистка может идти минутами
         budget = args.budget or 600
     else:
         budget = args.budget or (900 if args.trigger == "app" else None)
