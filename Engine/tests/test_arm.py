@@ -99,6 +99,12 @@ obs1 = {"compile": [(101, 60)], "install": [], "sim": []}
 check("one observed build → granted", arm.decide(cfg, "build", snap(), [], obs1, now=now)["decision"] == "granted")
 check("memory pressure warn with work running → queued",
       arm.decide(cfg, "build", snap(pressure=2), [], obs1, now=now)["decision"] == "queued")
+check("a booted simulator alone does not make a build wait under memory pressure (long-lived)",
+      arm.decide(cfg, "build", snap(pressure=2), [], {"compile": [], "sim": [(77, 9999)]}, now=now)["decision"]
+      == "granted")
+check("but a running build plus memory pressure still queues",
+      arm.decide(cfg, "build", snap(pressure=2), [], {"compile": [(78, 10)], "sim": [(77, 9999)]},
+                 now=now)["decision"] == "queued")
 check("memory pressure but nothing heavy running → granted (progress guarantee)",
       arm.decide(cfg, "build", snap(pressure=4), [], {"compile": []}, now=now)["decision"] == "granted")
 check("low available memory + swap 80% full → queued",
@@ -324,6 +330,10 @@ t = time.time()
 code, out, err = arm.hook(json.dumps(dict(pre, tool_use_id="toolu_D5")))
 check("pool full: hook waits up to hook_max_wait_s, then allows with a systemMessage",
       code == 0 and time.time() - t >= 0.9 and "systemMessage" in out)
+arm.hook(json.dumps(dict(pre, tool_use_id="toolu_D5", hook_event_name="PostToolUse", duration_ms=500)))
+last = arm.read_tasks()[-1]
+check("a hook that timed out is still recorded (admission timeout)",
+      last.get("admission") == "timeout" and last["run_s"] == 0.5)
 # below guard → exit 2 like the old guard
 write_cfg({"guard_gb": 10 ** 9, "adaptive": {"enabled": False}})
 code, out, err = arm.hook(json.dumps(dict(pre, tool_use_id="toolu_E6")))

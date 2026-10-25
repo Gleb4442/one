@@ -95,8 +95,10 @@ def default_config():
             "compile": {"limit": compile_n, "min": 1, "max": max(compile_n, min(6, ncpu // 2)),
                         "cpu": True, "mem": True, "disk": True, "mem_gb": 3},
             "install": {"limit": 2, "min": 1, "max": 4, "cpu": False, "mem": False, "disk": True, "mem_gb": 1},
+            # Simulators are long-lived: they count against their own pool, but never make a
+            # build wait for them to finish (they will not), see decide().
             "sim": {"limit": max(1, min(3, int(mem_gb // 8))), "min": 1, "max": 4,
-                    "cpu": False, "mem": True, "disk": True, "mem_gb": 2},
+                    "cpu": False, "mem": True, "disk": True, "mem_gb": 2, "long_lived": True},
             # Unknown work: as many as there are cores left for it. Measured (IMPLEMENTATION_REPORT):
             # capping single-threaded CPU work at ncpu/2 cost 43% throughput with no gain.
             "default": {"limit": max(2, ncpu - 2), "min": 1, "max": 2 * ncpu, "cpu": True, "mem": False,
@@ -771,8 +773,11 @@ def decide(cfg, cls, snap, live_leases, obs, cwd=None, now=None, adaptive_state=
     elif cwd and not os.path.exists(cwd):
         return dict(base, decision=REJECTED, reason=f"the task folder is unavailable: {cwd}")
 
+    # Only work that will finish counts here: waiting for a booted simulator (or other
+    # long-lived pool) to end would just stall the queue until max_wait.
     heavy_running = sum(occupancy(cfg, name, live_leases, obs, now)["total"]
-                        for name, q in cfg["pools"].items() if q.get("cpu") or q.get("mem"))
+                        for name, q in cfg["pools"].items()
+                        if (q.get("cpu") or q.get("mem")) and not q.get("long_lived"))
     if occ["total"] == 0 and heavy_running == 0:
         return dict(base, decision=GRANTED, reason="nothing heavy is running")
     if occ["total"] >= limit:
@@ -1288,6 +1293,19 @@ def hook(stdin_text, sleep=time.sleep):
     if outcome == "rejected":
         return 2, "", _refusal(d.get("reason"), command)
     if outcome == "timeout":
+        # Still record the task: PostToolUse finds this file and logs it as admission=timeout.
+        try:
+            _ensure_dirs()
+            now = time.time()
+            _write_json(os.path.join(LEASES, _hook_id(use_id) + ".json"),
+                        {"v": V, "id": _hook_id(use_id), "class": cls, "pool": pool_of(cfg, cls), "source": "hook",
+                         "label": cmdclass.heavy_command(command) or cls, "cwd": cwd, "pid": os.getpid(),
+                         "enqueued": now - info.get("wait_s", 0), "started": now, "expires": now + RESERVATION_TTL,
+                         "wait_s": info.get("wait_s", 0), "sched_cpu_s": info.get("sched_cpu_s", 0),
+                         "admission": "timeout", "agent": "codex" if "turn_id" in data else "claude",
+                         "snap0": _brief(snapshot())})
+        except OSError:
+            pass
         msg = (f"ARM: waited {info.get('wait_s', 0):.0f} s for a free {d.get('pool')} slot "
                f"({d.get('reason')}); letting the command run.")
         return 0, json.dumps({"systemMessage": msg}, ensure_ascii=False), ""
@@ -1335,7 +1353,7 @@ def _hook_post(data, event, command):
                      "agent": res.get("agent"), "label": res.get("label", ""),
                      "enqueued": res.get("enqueued"), "started": res.get("started"), "ended": round(now, 3),
                      "wait_s": res.get("wait_s", 0), "run_s": round(run_s, 3), "exit": None, "outcome": outcome,
-                     "admission": "granted", "sched_cpu_s": res.get("sched_cpu_s", 0),
+                     "admission": res.get("admission", "granted"), "sched_cpu_s": res.get("sched_cpu_s", 0),
                      "snap0": res.get("snap0"), "snap1": snap1})
         with SchedLock(wait=2):
             adapt(cfg, res.get("pool") or "default")

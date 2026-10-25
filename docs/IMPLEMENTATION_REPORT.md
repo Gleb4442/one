@@ -14,7 +14,7 @@ Every number below was measured on the development Mac: M4, 10 cores, 16 GB RAM.
 | ARM | Resource monitor, policy engine, file queue, flock leases, `arm run`, hooks, sessions, MCP server, metrics, adaptive limits, benchmark harness, `integrate` | `Engine/arm.py` (new) |
 | Cleanup honours ARM | `Live.busy()` and the new `arm_busy()` treat the folders of live ARM tasks, recent hook grants (until PostToolUse, at most 2 h) and registered sessions as busy, including the parents of those folders. Roots that are too broad (`~`, `~/Developer`) are ignored. DerivedData of a project under such a folder is kept too (`derived_idle`, `derived_ask`) | `Engine/diskcare.py` |
 | Packaging | `build_app.sh` bundles `cmdclass.py` and `arm.py`. Module imports resolve through `realpath`, so the engine still works through the `disk-cleanup` skill symlink | `build_app.sh` |
-| Tests | `Engine/tests/test_arm.py`: 103 checks. R1 tests in `test_git_garbage.py`, the R3 test in `test_audit_fixes.py` | |
+| Tests | `Engine/tests/test_arm.py`: 106 checks. R1 tests in `test_git_garbage.py`, the R3 test in `test_audit_fixes.py` | |
 | Docs | Audit, gap analysis, plan, this report; README, ARCHITECTURE and CHANGELOG updated | `docs/`, `README.md`, `CHANGELOG.md` |
 
 ### Preserved
@@ -97,7 +97,7 @@ There is no Unix-socket daemon in v1 (see gap analysis §3). The functions above
 | Suite | Result |
 |---|---|
 | `test_safety`, `test_watch`, `test_regressions`, `test_audit_fixes`, `test_discovery`, `test_memory`, `test_smart`, `test_resume`, `test_hidden`, `test_git_garbage`, `test_speed` | ALL OK (no regressions) |
-| `test_arm.py` (103 checks) | ALL OK |
+| `test_arm.py` (106 checks) | ALL OK |
 | `scripts/privacy_check.py`, `scripts/test_privacy_check.py` | passed |
 | `swift build && swift test` | build OK, 49/49 tests passed |
 
@@ -137,9 +137,9 @@ There is no Unix-socket daemon in v1 (see gap analysis §3). The functions above
 | Integration | Result |
 |---|---|
 | **Claude Code 2.1.310**, real `claude -p` with a temporary `--settings` file (hooks pointing at this branch) and a sandbox state dir | PreToolUse granted `swift build --version` (class `build`). PostToolUse recorded it (`run_s` 0.347 from `duration_ms`) and removed the reservation. **With the compile pool held by a 25 s `arm run` build (limit 1), the agent's Bash call waited 19.4 s in the queue and then ran.** |
-| **Codex** | The hook payload shape is covered by tests. A live run with a repo-local `.codex/hooks.json` reached the model call, but the standalone CLI 0.135 rejects the account's models, and the bundled CLI 0.164 hit the account's usage limit. See §6 |
+| **Codex** (CLI 0.164 bundled with the ChatGPT app, real `codex exec`, hooks passed with `-c hooks.…` and `--dangerously-bypass-hook-trust`) | **PreToolUse granted `swift build --version`; PostToolUse recorded it** (`agent: codex`, class `build`, `run_s` 2.3 s). **With the compile pool held by a managed build (limit 1), Codex's Bash call waited 57 s in the queue and then ran.** The real payload has `tool_name: "Bash"`, a string `tool_input.command`, `tool_use_id` and `turn_id`, as the parser expects. Notes: (1) a repo-local `.codex/hooks.json` in an untrusted project was not loaded at all, while user-level config hooks were; (2) Codex does not pass the parent environment to hooks (`DISKCARE_STATE_DIR` was empty), so a custom state dir must be set in the hook command itself (`env DISKCARE_STATE_DIR=… arm.py hook`). The standalone `~/.local/bin/codex` 0.135 cannot run this account's models |
 | **Xcode builds** | `xcodebuild … build/test`, `swift build/test` and `cargo` are classified and counted. Live `xcodebuild` processes are counted as observed. No real Xcode build was run: the disk was nearly full |
-| **iOS Simulator** | A booted simulator was detected live (`sim` pool, observed 1). Its memory weight queued a new `build` under kernel memory pressure (level warn), which is the policy working on the real machine |
+| **iOS Simulator** | A booted simulator was detected live (`sim` pool, observed 1). **The live run found a policy flaw:** an idle booted simulator counted as "heavy work running". Under memory pressure (level warn, frequent on this Mac) that disabled the progress guarantee, so a managed build waited 187 s for a simulator that would never finish. Fixed: pools marked `long_lived` (simulators) no longer make other work wait for them to end; a running build plus memory pressure still queues. Covered by two new checks |
 | **External volume** | Snapshot lists mounted `/Volumes/*` volumes. A build whose folder is on a nearly full mounted volume is rejected while the internal disk is fine. An unplugged path → rejected (tested) |
 
 ### 4.3 Swift
@@ -201,7 +201,8 @@ Memory pressure stayed at level 1, thermal at nominal and swap unchanged in ever
 - **Hooks see only what goes through the agent's Bash tool.** Commands inside scripts, Xcode GUI builds and work started by MCP servers are observed through `ps` (build drivers, `launchd_sim`), not gated.
 - **Observed detection is name-based:** `xcodebuild`, `swift-build`/`swift-test`, `cargo build/test`, `gradle(w)`, `npm/pnpm/yarn/bun install`, `pod install`, `brew install`, `launchd_sim`. A Gradle daemon idling between builds is deliberately not counted.
 - **Per-process disk I/O rate is not measured** (it would need `proc_pid_rusage` per process). The disk growth trend of the existing engine covers the "disk is melting" case.
-- **Codex: no successful live run yet.** The hook format is taken from the official docs (developers.openai.com/codex/hooks) and covered by tests. The two live attempts failed for account reasons (model access, then usage limit).
+- **Codex:** hooks need a one-time trust in Codex (or `--dangerously-bypass-hook-trust` for automation). Repo-local hooks in untrusted projects are not loaded. Hooks do not inherit the environment.
+- **A hook that waited out `hook_max_wait_s`** lets the command run and is recorded with `admission: "timeout"` (counted as `bypassed` in metrics).
 - **DerivedData protection is checked at plan time.** Deletion re-checks the DerivedData folder with lsof but does not look up its workspace again.
 - **A hook reservation protects the task folder from cleanup** until PostToolUse, or for at most 2 h. A background Bash command that outlives that window is then protected only by the engine's usual live checks.
 - **Not changed (recorded in the audit):** R2 (`git worktree remove` also deletes ignored files; consent-only path), R5 (hook latency of `diskcare.py hook`), log rotation of the engine's own logs, and the memory "swap tight" rule (swap ≥ RAM/2) used by cleanup decisions.
