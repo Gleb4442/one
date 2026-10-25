@@ -277,6 +277,11 @@ r = arm_cli("run", "--class", "build", "--", PY, "-c", "print('ran')")
 check("run below guard_gb: rejected, exit 75, not run", r.returncode == 75 and "ran" not in r.stdout)
 
 # --- 6. hooks ---------------------------------------------------------------------------------
+# In-process hook checks must not depend on the real machine (memory pressure, a booted
+# simulator or another agent's build would queue them): calm snapshot, nothing observed.
+_real_snapshot, _real_observed = arm.snapshot, arm.observed
+arm.snapshot = lambda with_volumes=True: snap()
+arm.observed = lambda managed_pids=(), fresh=False: {"compile": [], "install": [], "sim": []}
 reset()
 write_cfg({"reserve_cores": -100, "adaptive": {"enabled": False}, "poll_s": 0.1, "hook_max_wait_s": 2})
 code, out, err = arm.hook(json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash",
@@ -326,6 +331,7 @@ check("hook below guard_gb: exit 2 with a reason, no advice to run cleanup",
       code == 2 and "not started" in err and "clean --emergency" not in err)
 r = arm_cli("hook", stdin="not json")
 check("hook: garbage on stdin → exit 0 (never breaks the agent)", r.returncode == 0)
+arm.snapshot, arm.observed = _real_snapshot, _real_observed
 
 # --- 7. sessions, active paths, cleanup integration ------------------------------------------------
 reset()
