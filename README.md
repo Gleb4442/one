@@ -78,18 +78,30 @@ Create `~/Library/Application Support/diskcare/config.json` to add personal rule
 
 ## Stop builds before the disk hits zero (Claude Code)
 
-Cleaning cannot outrun three parallel Xcode builds. `guard` is a `PreToolUse` hook that costs one `statfs`: below `guard_gb` it refuses `xcodebuild`, `swift build/test`, `npm/pnpm/yarn install`, `docker build`, simulator boots and similar, and tells the agent why. Everything else still runs. In `~/.claude/settings.json`:
+Cleaning cannot outrun three parallel Xcode builds. `guard` is a `PreToolUse` hook (about 0.1 s per Bash call): below `guard_gb` it refuses `xcodebuild`, `swift build/test`, `npm/pnpm/yarn install`, `docker build`, simulator boots and similar, and tells the agent why. Everything else still runs. In `~/.claude/settings.json`:
 
 ```json
 "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command",
   "command": "python3 /Applications/DiskPulse.app/Contents/Resources/engine/diskcare.py guard"}]}]
 ```
 
+## Run more agents without overloading the Mac (ARM)
+
+The Agent Resource Manager (`Engine/arm.py`) decides when heavy work may start, so that parallel agents finish more tasks instead of fighting over CPU, memory, swap and disk. There is no daemon: it costs nothing while idle.
+
+- `arm.py run -- xcodebuild …`: waits for a free slot (builds and tests share one pool sized to your Mac), then runs the command with its own output and exit code.
+- Hook mode for Claude Code and Codex: heavy Bash commands wait in the queue instead of being refused; light commands pass in about 30 ms. It keeps the guard's refusal below `guard_gb` and never rewrites a command or touches permissions. `arm.py integrate claude --print` shows the exact settings change.
+- `arm.py status`, `arm.py metrics` and an optional MCP server (`arm.py mcp`) show resources, queue and completed tasks per hour.
+- Cleanup never touches the folders of running ARM tasks or of registered agent sessions (`arm.py session register`).
+- `arm.py bypass on` turns all waiting off at once.
+
+Details: [IMPLEMENTATION_REPORT.md](docs/IMPLEMENTATION_REPORT.md).
+
 ## For the curious
 
 - The app (Swift/SwiftUI) shows things and asks; the engine (`Engine/diskcare.py`, Python standard library only) decides and deletes. See [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - The engine also works from the terminal: `python3 Engine/diskcare.py audit` (what takes space), `plan` (what would be cleaned — dry run), `clean`, `status`.
-- Tests: `swift test` and `for t in safety watch regressions audit_fixes smart; do python3 Engine/tests/test_$t.py; done`.
+- Tests: `swift test` and `for t in safety watch regressions audit_fixes discovery memory smart resume hidden git_garbage speed arm; do python3 Engine/tests/test_$t.py; done`.
 
 ## License
 

@@ -97,7 +97,9 @@ def default_config():
             "install": {"limit": 2, "min": 1, "max": 4, "cpu": False, "mem": False, "disk": True, "mem_gb": 1},
             "sim": {"limit": max(1, min(3, int(mem_gb // 8))), "min": 1, "max": 4,
                     "cpu": False, "mem": True, "disk": True, "mem_gb": 2},
-            "default": {"limit": max(2, ncpu // 2), "min": 1, "max": ncpu, "cpu": True, "mem": False,
+            # Unknown work: as many as there are cores left for it. Measured (IMPLEMENTATION_REPORT):
+            # capping single-threaded CPU work at ncpu/2 cost 43% throughput with no gain.
+            "default": {"limit": max(2, ncpu - 2), "min": 1, "max": 2 * ncpu, "cpu": True, "mem": False,
                         "disk": False, "mem_gb": 0},
         },
         "classes": {

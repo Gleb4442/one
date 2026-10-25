@@ -19,6 +19,8 @@ DiskPulse has three layers. The split exists so that the look of the app can cha
                                        │ runs /usr/bin/python3, reads status.json
 ┌──────────────────────────────── Engine (Python) ──────────────────────────────────┐
 │ Engine/diskcare.py   decides and deletes (allow-list, protection, live checks)    │
+│ Engine/arm.py        Agent Resource Manager: admission control, never deletes     │
+│ Engine/cmdclass.py   command parser shared by guard and ARM                       │
 │ Engine/schedule.sh   installs/removes the 5-minute LaunchAgent                    │
 └───────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -52,9 +54,23 @@ Engine → app: `~/Library/Application Support/diskcare/status.json`, decoded by
 
 Optional fields the app may show: `status.unaccounted` — read-only discovery of large folders outside the cleanup list (`items[]` with `path`, `bytes`, `kind` = `auto` / `ask` / `unknown`, `hint`); plan items with `tier: "ask"` (deletable only with the confirmed plan, listed first; `downloads_ask` and `iphone_backups_ask` appear only in user-initiated plans) and `ask_bytes` (also counted in `deep_bytes`); `files.removed` — the removal journal. Agents and the CLI also have `diskcare.py discover` and `diskcare.py history`. `status.memory` — RAM (written by `memory` and the 5-minute tick, absent in old files): `level` = `ok` / `tight` / `pressure` / `critical` (worse at once, better only after 3 minutes), `headline`, `pressure` (kernel 1/2/4), `free_percent`, `swap_used_bytes`, `disk_free_bytes`, `eta_minutes` / `eta_reason` (forecast to critical from the free-memory trend and from swap growth against free disk space), `jetsam` (recent `JetsamEvent` reports by name), `top[]` (`name`, `kind`, `bytes`, `count`, `can_close`, `how` = `quit` / `simctl` / `docker`, `hint`), `auto[]` (strict orphans ended, or that would be ended), `offers[]`, `asked[]`, `actions[]`, `advice[]`. Memory decisions (`sweep` = `mem_quit` / `mem_sim` / `mem_docker`) are no longer created: open apps, simulators and Docker are never stopped (`MEM_OFFER_STOPS = False`), so `offers[]` and `asked[]` stay empty and `top[].can_close` is false. The app still decodes and answers such questions so an old pending one does not break. Questions for the person live in `decisions.json` (`pending[]`: `id`, `title`, `explain`, `safe`, `path`, `bytes`, `expires`); the app answers with `diskcare.py decide --id ID --approve|--decline` (JSON `{ok, freed?, reason?}`) and shows them in `DecisionPanel.swift`.
 
+## Agent Resource Manager (ARM)
+
+`Engine/arm.py` decides when heavy work may start (see [ARCHITECTURE_GAP_ANALYSIS.md](ARCHITECTURE_GAP_ANALYSIS.md) and [IMPLEMENTATION_REPORT.md](IMPLEMENTATION_REPORT.md)). It has no daemon. State lives in `<state dir>/arm/`:
+
+- `leases/<id>.json` + `<id>.lock`: a running managed task, alive while its `arm run` process holds the flock.
+- `leases/h-<tool_use_id>.json`: a hook reservation with `expires`.
+- `queue/<id>.json`: a waiter; its mtime is the heartbeat.
+- `sessions/<id>.json`: registered agent sessions.
+- `tasks.jsonl` (1 MB, one rotation), `adaptive.json`, `errors.log`, `BYPASS`.
+
+Optional config: `<state dir>/arm.json`. A broken file means defaults; it never blocks a build.
+
+The cleanup engine reads `arm.active_paths()` in `Live` (`Live.busy`, `arm_busy`): a path inside or above the folder of a live ARM task or registered session counts as busy. Adding ARM can only make the engine keep more.
+
 ## Where the engine lives at runtime
 
-`build_app.sh` copies `Engine/` into `DiskPulse.app/Contents/Resources/engine/`, and the app and the LaunchAgent run it from there. For development, point the app at your checkout: `DISKPULSE_ENGINE=$PWD/Engine .build/release/DiskPulse`.
+`build_app.sh` copies the engine modules (`diskcare.py`, `cmdclass.py`, `arm.py`, `schedule.sh`) into `DiskPulse.app/Contents/Resources/engine/`, and the app and the LaunchAgent run it from there. For development, point the app at your checkout: `DISKPULSE_ENGINE=$PWD/Engine .build/release/DiskPulse`.
 
 ## Snapshot mode
 
