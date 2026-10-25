@@ -247,7 +247,19 @@ ARM has no service to stop.
 
 The baseline is commit `7081ab5`. The main checkout was never modified.
 
-## 8. Not implemented (and why)
+## 8. Deployment on the development Mac
+
+Done on 2026-10-25, at the owner's request to finish the task.
+
+1. **Backups:** the previous app (`ditto` copy) and `~/.claude/settings.json` were saved to `~/Developer/DiskPulse-backups/`. `settings.json.arm-backup` sits next to the settings file.
+2. **Install:** `./install.sh` from branch `arm`. The installed bundle contains `diskcare.py`, `cmdclass.py`, `arm.py` and `schedule.sh`. The LaunchAgent, the app, `diskcare.py guard` and the `disk-cleanup` skill symlink were all checked afterwards.
+3. **Claude Code:** `arm.py integrate claude --apply`. Only the `PreToolUse` Bash guard was replaced, and the PostToolUse/PostToolUseFailure hooks were added; the SessionStart/End hooks are unchanged. A real `claude -p` run on the live settings: the `swift build` call waited **11.2 s** (kernel memory pressure at warn plus another agent's build running), then ran and was recorded.
+4. **Codex:** `~/.codex/hooks.json` was created; the file did not exist before. A real `codex exec` run recorded its `swift build` with a 3.1 s wait. **The Codex app asks once to review and trust these hooks; until then it does not run them.**
+5. **Adaptive limits live:** the compile limit went from 2 to 1 after a task finished under memory pressure ("memory pressure", frozen for 30 min). While another session's `swift-test` ran, ARM made new compile work wait for it.
+
+To undo: `arm.py integrate claude --revert`, delete `~/.codex/hooks.json`, and restore the app from `~/Developer/DiskPulse-backups/DiskPulse-before-arm.app`. `arm.py bypass on` stops all waiting at once.
+
+## 9. Not implemented (and why)
 
 | Item | Reason |
 |---|---|
