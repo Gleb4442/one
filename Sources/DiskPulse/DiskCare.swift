@@ -221,12 +221,15 @@ public final class DiskCareBridge: ObservableObject {
     @Published public private(set) var planError: String?
     /// Решения, которых движок ждёт от человека; новые показывает DecisionPresenter.
     @Published public private(set) var decisions: [DiskDecision] = []
+    /// Подключены ли агенты (Claude Code, Codex) к менеджеру ресурсов ARM (`arm.py agents`).
+    @Published public private(set) var agents: AgentsStatus?
     private var planGeneration = UUID()
     private struct PlanRequest { let deep: Bool; let only: [String]; let cachePaths: [String] }
     private var planRequest: PlanRequest?
 
     private var scriptsDir: String { EngineConfig.engineDir }
     private var script: String { "\(scriptsDir)/diskcare.py" }
+    private var armScript: String { "\(scriptsDir)/arm.py" }
     private var statusPath: String { "\(EngineConfig.stateDir)/status.json" }
     public var reportPath: String { "\(EngineConfig.stateDir)/report.md" }
 
@@ -265,6 +268,7 @@ public final class DiskCareBridge: ObservableObject {
     public init() {
         engineMissing = !FileManager.default.fileExists(atPath: script)
         loadFromDisk()
+        refreshAgents()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 // Файл пишет launchd-тик раз в 5 минут; во время чистки — чаще.
@@ -327,11 +331,56 @@ public final class DiskCareBridge: ObservableObject {
 
     /// Свежий статус (ps + statfs, ~0,3 с) — при открытии панели.
     public func refresh() {
+        refreshAgents()
         guard !engineMissing, !isCleaning else { return }
         let script = self.script
         Task.detached(priority: .utility) {
             let out = try? Self.runPython([script, "status", "--json"])
             await MainActor.run { self.apply(out) }
+        }
+    }
+
+    /// Состояние подключения агентов: читает только их файлы настроек, ~40 мс.
+    public func refreshAgents() {
+        let arm = armScript
+        guard FileManager.default.fileExists(atPath: arm) else { return }
+        Task.detached(priority: .utility) {
+            let data = try? Self.runPython([arm, "agents", "--json"], timeout: 20)
+            let decoded = data.flatMap { try? JSONDecoder().decode(AgentsStatus.self, from: $0) }
+            await MainActor.run { if let decoded, decoded != self.agents { self.agents = decoded } }
+        }
+    }
+
+    /// Снимки вида (DISKPULSE_SNAPSHOT): то же, но сразу, без фоновой задачи.
+    public func refreshAgentsNow() {
+        guard FileManager.default.fileExists(atPath: armScript),
+              let data = try? Self.runPython([armScript, "agents", "--json"], timeout: 20) else { return }
+        agents = try? JSONDecoder().decode(AgentsStatus.self, from: data)
+    }
+
+    /// Подключить / отключить агента. Меняет только хуки ARM в его настройках
+    /// (с резервной копией); разрешения агента не трогаются.
+    public func setAgent(_ name: String, connected: Bool) {
+        let arm = armScript
+        guard AgentsStatus.names.contains(name), FileManager.default.fileExists(atPath: arm) else { return }
+        Task.detached(priority: .utility) {
+            var message: String
+            do {
+                let data = try Self.runPython([arm, "integrate", name, connected ? "--apply" : "--disconnect", "--json"],
+                                              timeout: 30)
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                if obj?["ok"] as? Bool == false {
+                    message = L("Не удалось изменить настройки агента: \(obj?["reason"] as? String ?? "?")")
+                } else if connected {
+                    message = name == "codex" ? L("Codex: осталось одобрить хуки DiskPulse")
+                                              : L("Подключено: работает в новых сессиях агента")
+                } else {
+                    message = L("Отключено")
+                }
+            } catch {
+                message = L("Не удалось изменить настройки агента: \(error.localizedDescription)")
+            }
+            await MainActor.run { self.lastMessage = message; self.refreshAgents() }
         }
     }
 
@@ -552,5 +601,53 @@ public final class DiskCareBridge: ObservableObject {
                           userInfo: [NSLocalizedDescriptionKey: detail.isEmpty ? L("Команда не завершилась успешно") : String(detail.suffix(500))])
         }
         return data
+    }
+}
+
+
+/// `arm.py agents --json`: подключение агентов к менеджеру ресурсов ARM.
+public struct AgentsStatus: Decodable, Equatable, Sendable {
+    public struct Agent: Decodable, Equatable, Sendable {
+        public let present: Bool
+        public let connected: Bool
+        public let working: Bool
+        public let needs_approval: Bool
+        public let path_ok: Bool
+        public let last_seen: Double?
+        public let error: String?
+    }
+    public static let names = ["claude", "codex"]
+    public let claude: Agent
+    public let codex: Agent
+
+    public func agent(_ name: String) -> Agent { name == "codex" ? codex : claude }
+    public static func displayName(_ name: String) -> String { name == "codex" ? "Codex" : "Claude Code" }
+}
+
+/// Что подсказать человеку в панели про агентов (одна подсказка за раз, отклонённые не повторяются).
+public enum AgentsAdvice: Equatable, Sendable {
+    case connect(String)      // агент установлен, но не подключён
+    case reconnect(String)    // хуки указывают на старый путь DiskPulse
+    case approveCodex         // Codex подключён, но хуки ещё не одобрены (/hooks)
+
+    public var key: String {
+        switch self {
+        case .connect(let n): return "connect.\(n)"
+        case .reconnect(let n): return "reconnect.\(n)"
+        case .approveCodex: return "approve.codex"
+        }
+    }
+
+    public static func next(_ status: AgentsStatus?, dismissed: Set<String>) -> AgentsAdvice? {
+        guard let status else { return nil }
+        var candidates: [AgentsAdvice] = []
+        for name in AgentsStatus.names {
+            let a = status.agent(name)
+            guard a.present, a.error == nil else { continue }
+            if a.connected && !a.path_ok { candidates.append(.reconnect(name)) }
+            else if !a.connected { candidates.append(.connect(name)) }
+        }
+        if status.codex.needs_approval && status.codex.path_ok { candidates.append(.approveCodex) }
+        return candidates.first { !dismissed.contains($0.key) }
     }
 }

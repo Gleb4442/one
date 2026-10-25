@@ -64,6 +64,8 @@ Optional fields the app may show: `status.unaccounted` — read-only discovery o
 - `sessions/<id>.json`: registered agent sessions.
 - `tasks.jsonl` (1 MB, one rotation), `adaptive.json`, `errors.log`, `BYPASS`.
 
+The app reads `arm.py agents --json` (Settings → «Агенты», the panel's `AgentsBanner`) and connects or disconnects agents with `arm.py integrate claude|codex --apply|--disconnect --json` through `DiskCareBridge.setAgent`.
+
 Optional config: `<state dir>/arm.json`. A broken file means defaults; it never blocks a build.
 
 The cleanup engine reads `arm.active_paths()` in `Live` (`Live.busy`, `arm_busy`): a path inside or above the folder of a live ARM task or registered session counts as busy. Adding ARM can only make the engine keep more.

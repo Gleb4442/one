@@ -67,6 +67,10 @@ struct SettingsView: View {
                             set: { care.setNotify($0) }))
             }
 
+            group(L("Агенты")) {
+                AgentsSettingsRows(care: care)
+            }
+
             group(L("Обновления")) {
                 UpdateSettingsRows()
             }

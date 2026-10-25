@@ -166,6 +166,10 @@ public struct ContentView: View {
                 // Обновление DiskPulse (появляется только когда есть что сказать)
                 UpdateBanner()
                     .padding(.horizontal, 16)
+
+                // Агенты и менеджер ресурсов (появляется, только если есть что предложить)
+                AgentsBanner(care: care)
+                    .padding(.horizontal, 16)
                 
                 // 2. Цельная карточка памяти (Hero Card)
                 storageHeroCard

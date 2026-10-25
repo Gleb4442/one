@@ -14,7 +14,7 @@ Every number below was measured on the development Mac: M4, 10 cores, 16 GB RAM.
 | ARM | Resource monitor, policy engine, file queue, flock leases, `arm run`, hooks, sessions, MCP server, metrics, adaptive limits, benchmark harness, `integrate` | `Engine/arm.py` (new) |
 | Cleanup honours ARM | `Live.busy()` and the new `arm_busy()` treat the folders of live ARM tasks, recent hook grants (until PostToolUse, at most 2 h) and registered sessions as busy, including the parents of those folders. Roots that are too broad (`~`, `~/Developer`) are ignored. DerivedData of a project under such a folder is kept too (`derived_idle`, `derived_ask`) | `Engine/diskcare.py` |
 | Packaging | `build_app.sh` bundles `cmdclass.py` and `arm.py`. Module imports resolve through `realpath`, so the engine still works through the `disk-cleanup` skill symlink | `build_app.sh` |
-| Tests | `Engine/tests/test_arm.py`: 106 checks. R1 tests in `test_git_garbage.py`, the R3 test in `test_audit_fixes.py` | |
+| Tests | `Engine/tests/test_arm.py`: 117 checks. R1 tests in `test_git_garbage.py`, the R3 test in `test_audit_fixes.py` | |
 | Docs | Audit, gap analysis, plan, this report; README, ARCHITECTURE and CHANGELOG updated | `docs/`, `README.md`, `CHANGELOG.md` |
 
 ### Preserved
@@ -97,9 +97,9 @@ There is no Unix-socket daemon in v1 (see gap analysis §3). The functions above
 | Suite | Result |
 |---|---|
 | `test_safety`, `test_watch`, `test_regressions`, `test_audit_fixes`, `test_discovery`, `test_memory`, `test_smart`, `test_resume`, `test_hidden`, `test_git_garbage`, `test_speed` | ALL OK (no regressions) |
-| `test_arm.py` (106 checks) | ALL OK |
+| `test_arm.py` (117 checks) | ALL OK |
 | `scripts/privacy_check.py`, `scripts/test_privacy_check.py` | passed |
-| `swift build && swift test` | build OK, 49/49 tests passed |
+| `swift build && swift test` | build OK, 50/50 tests passed |
 
 ### 4.1 What `test_arm.py` covers
 
@@ -247,6 +247,22 @@ ARM has no service to stop.
 
 The baseline is commit `7081ab5`. The main checkout was never modified.
 
+## 7a. Onboarding for every user of the Mac
+
+DiskPulse explains and sets up the agent integration on its own, separately for each macOS user (their own `~/.claude`, `~/.codex`, DiskPulse settings and ARM state).
+
+- **Panel banner** (`AgentsBanner`, shown under the update banner). It makes one suggestion at a time, and «Не сейчас» / «Понятно» hides that suggestion for good (`agents.dismissed` in the user's defaults):
+  - an installed agent that is not connected → «Подключить Claude Code / Codex к менеджеру ресурсов?» with a «Подключить» button;
+  - hooks that point at an old DiskPulse location (the app was moved) → reconnect;
+  - Codex connected but its hooks not yet approved → «Откройте Codex, введите /hooks и отметьте хуки DiskPulse как доверенные. Пока они не одобрены, Codex работает как раньше».
+- **Settings → «Агенты»**: status and a Connect/Disconnect button per agent. The statuses are «Не установлен», «Не подключён», «Ждёт одобрения в Codex (/hooks)», «Подключён, ждёт первой команды», «Подключён и работает» and «Путь к DiskPulse изменился».
+- **How DiskPulse knows Codex approved the hooks.** Every hook call touches `arm/seen-<agent>`. Codex runs non-managed hooks only after the user trusts them, so a touch newer than the connection time proves approval. Until the first Codex command after approval, the status stays «Ждёт одобрения».
+- **Engine side.** `arm.py agents --json` and `arm.py integrate claude|codex --apply|--disconnect`:
+  - `--disconnect` removes only ARM's hooks and puts back the old `diskcare.py guard` if it was there; later edits by the user are kept;
+  - a broken settings file is never overwritten;
+  - a Codex `hooks.json` that only ever held ARM's hooks is removed on disconnect.
+- **Tests.** 11 new checks in `test_arm.py` (117 in total). The Swift test `agentsStatusDecodesAndAdviceIsOneAtATime` brings the Swift suite to 50 tests. All new interface strings have translations in all 7 languages; the existing catalog test enforces this. Verified visually in snapshot mode (panel, banner, settings; light and dark).
+
 ## 8. Deployment on the development Mac
 
 Done on 2026-10-25, at the owner's request to finish the task.
@@ -264,5 +280,5 @@ To undo: `arm.py integrate claude --revert`, delete `~/.codex/hooks.json`, and r
 | Item | Reason |
 |---|---|
 | Unix-socket daemon | Not needed for v1: every decision happens at request time, and flock leases make crash and reboot recovery automatic. The contract is versioned, so a socket can be added behind the same functions |
-| Showing ARM in the Swift app | A frontend/core change; CLAUDE.md requires the user's go-ahead. The data is ready in `arm.py status --json` |
+| Live queue/pool view in the Swift app | The app shows agent connection status and onboarding (§7a). A live view of pools, queue and metrics in the panel is not built yet; the data is in `arm.py status --json` and `arm.py metrics --json` |
 | CLAUDE.md check list update | Writing to that file is guarded and needs the user's confirmation. Proposed change: add `python3 Engine/tests/test_speed.py` and `python3 Engine/tests/test_arm.py` to rule 5, and note that `arm.py` and `cmdclass.py` are engine files that `build_app.sh` must bundle |

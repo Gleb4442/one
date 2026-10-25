@@ -490,11 +490,63 @@ arm.integrate("claude", "apply", settings)
 new2 = json.load(open(settings))
 check("integrate apply twice: idempotent", sum("arm.py" in h["command"] for g in new2["hooks"]["PreToolUse"]
                                                for h in g["hooks"]) == 1)
+# the user edits settings after connecting: disconnect keeps the edit, restores the old guard
+s3 = json.load(open(settings))
+s3["theme"] = "dark"
+s3["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": "notify.sh"}]}]
+arm._write_json(settings, s3)
+arm.integrate("claude", "disconnect", settings)
+after = json.load(open(settings))
+after_cmds = [h["command"] for ev in after["hooks"].values() for g in ev for h in g["hooks"]]
+check("disconnect: ARM hooks gone, old guard back, later user edits kept",
+      not any("arm.py" in c for c in after_cmds) and any("diskcare.py guard" in c for c in after_cmds)
+      and "notify.sh" in after_cmds and "lint.sh" in after_cmds and after["theme"] == "dark")
 arm.integrate("claude", "revert", settings)
-check("integrate revert: original restored", "diskcare.py guard" in open(settings).read())
-cx = arm.integrate("codex", "print")
-check("integrate codex: printed only, PreToolUse+PostToolUse", "PreToolUse" in cx["content"]["hooks"]
-      and "PostToolUseFailure" not in cx["content"]["hooks"])
+check("disconnect twice: idempotent", json.load(open(settings)) == after)
+with open(settings, "w") as fh:
+    fh.write("{broken json")
+r = arm.integrate("claude", "apply", settings)
+check("a broken settings file is never overwritten", r["ok"] is False and open(settings).read() == "{broken json")
+
+# Codex: hooks.json created / merged / removed; status for the app's onboarding
+codex_dir = os.path.join(STATE, "codex-home")
+os.makedirs(codex_dir)
+codex_file = os.path.join(codex_dir, "hooks.json")
+claude_dir = os.path.join(STATE, "claude-home")
+os.makedirs(claude_dir)
+claude_file = os.path.join(claude_dir, "settings.json")
+paths = {"codex": codex_file, "claude": claude_file}
+st = arm.agents_status(paths)
+check("agents: installed but not connected", st["codex"]["present"] and not st["codex"]["connected"]
+      and not st["codex"]["needs_approval"] and st["claude"]["present"] and not st["claude"]["connected"])
+st_missing = arm.agents_status({"codex": os.path.join(STATE, "nope", "hooks.json"), "claude": claude_file})
+check("agents: Codex not installed → present false", st_missing["codex"]["present"] is False)
+cx = arm.integrate("codex", "print", codex_file)
+check("integrate codex print: PreToolUse+PostToolUse, no file written", "PreToolUse" in cx["content"]["hooks"]
+      and "PostToolUseFailure" not in cx["content"]["hooks"] and not os.path.exists(codex_file))
+arm.integrate("codex", "apply", codex_file)
+st = arm.agents_status(paths)
+check("agents: Codex connected → waiting for approval until a hook really runs",
+      st["codex"]["connected"] and st["codex"]["needs_approval"] and not st["codex"]["working"] and st["codex"]["path_ok"])
+arm.hook(json.dumps({"hook_event_name": "PreToolUse", "turn_id": "t", "tool_input": {"command": "ls"}}))
+st = arm.agents_status(paths)
+check("agents: after Codex runs a hook → working, no approval needed", st["codex"]["working"]
+      and not st["codex"]["needs_approval"])
+arm.integrate("codex", "disconnect", codex_file)
+check("codex disconnect: a file that only held ARM's hooks is removed", not os.path.exists(codex_file))
+arm._write_json(codex_file, {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine.sh"}]}]}})
+arm.integrate("codex", "apply", codex_file)
+merged = json.load(open(codex_file))
+check("codex apply merges with the user's own hooks", "Stop" in merged["hooks"] and "PreToolUse" in merged["hooks"])
+arm.integrate("codex", "disconnect", codex_file)
+check("codex disconnect keeps the user's own hooks", json.load(open(codex_file)) ==
+      {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine.sh"}]}]}})
+arm._write_json(claude_file, {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+    {"type": "command", "command": "/usr/bin/python3 /gone/DiskPulse.app/engine/arm.py hook"}]}]}})
+check("agents: hook pointing at a moved/deleted engine → path_ok false",
+      arm.agents_status(paths)["claude"]["path_ok"] is False)
+r = arm_cli("agents", "--json")
+check("CLI agents --json is valid JSON with both agents", set(json.loads(r.stdout)) >= {"claude", "codex", "v"})
 
 # --- 12. packaging -------------------------------------------------------------------------------------
 build = open(os.path.join(os.path.dirname(ENGINE), "build_app.sh")).read()

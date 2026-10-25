@@ -18,6 +18,7 @@ Sections: **Added**, **Changed**, **Fixed**, **Safety** (anything about what can
 
 ### Added
 - Agent Resource Manager (ARM): heavy builds, tests, installs and simulator boots from parallel agents now wait for a free slot instead of overloading the Mac or being refused. It watches memory pressure, swap, CPU load, heat and free space, adjusts how many builds run at once, and has no background process. Works as `arm.py run -- <command>`, as a Claude Code / Codex hook, and as an optional MCP server.
+- Agents in Settings and in the panel: DiskPulse finds Claude Code and Codex, offers to connect them with one click (and to disconnect, restoring your previous hooks), and tells you when Codex still needs you to approve the hooks (`/hooks` in Codex).
 - Hidden caches: DiskPulse now clears the caches of closed apps inside Application Support (Claude, Notion, Figma, VS Code, Slack, browsers and other Electron apps), leftovers of app auto-updates, logs and crash reports older than 30 days, downloaded iPhone firmware, old device symbols and old prisma engines.
 - «Глубже…» also offers, only with your consent: old installers in Downloads, iPhone backups older than six months, and AI models (Hugging Face, LM Studio) you have not downloaded for a month.
 - Git leftovers: temporary pack files that a crashed `git repack` or `git gc` left behind (often gigabytes) are removed once nothing has written them for 30 minutes (15 when space is low), nothing holds them open and no git command is running in that repository.

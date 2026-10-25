@@ -256,6 +256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             let demo = await UpdateSnapshotDemo.controller()
+            care.refreshAgentsNow()
             for dark in [false, true] {
                 let snapshotScheme: ColorScheme = dark ? .dark : .light
                 let snapshotSuffix = dark ? "-dark.png" : ".png"
@@ -287,6 +288,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         .background(Color(NSColor.windowBackgroundColor))
                         .environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: suffix))
+                save(AgentsBanner(care: care).frame(width: 408).padding(16)
+                        .background(Color.dpWindow).environment(\.colorScheme, scheme),
+                     path.replacingOccurrences(of: ".png", with: "-agents-banner" + suffix))
                 save(SettingsView(care: care).environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-settings" + suffix))
                 save(ManagementView(monitor: monitor).frame(width: 760, height: 720)

@@ -1267,6 +1267,7 @@ def hook(stdin_text, sleep=time.sleep):
     event = data.get("hook_event_name") or "PreToolUse"
     tool_input = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
     command = tool_input.get("command")
+    _seen("codex" if "turn_id" in data else "claude")
     if isinstance(command, list):   # some Codex shells send argv
         command = " ".join(_shellquote(str(a)) for a in command)
     if not isinstance(command, str):
@@ -1482,46 +1483,170 @@ def claude_hooks(cfg=None):
     }
 
 
-def integrate(tool, action, settings_path=None):
-    """print: show the exact change; apply: write it (with a backup); revert: restore it."""
+CLAUDE_SETTINGS = os.path.join(HOME, ".claude", "settings.json")
+CODEX_HOOKS = os.path.join(HOME, ".codex", "hooks.json")
+INTEGRATIONS = os.path.join(ARM_DIR, "integrations.json")
+AGENTS = ("claude", "codex")
+
+
+def _is_arm_cmd(cmd):
+    return isinstance(cmd, str) and "arm.py" in cmd and re.search(r"\bhook\b", cmd) is not None
+
+
+def _is_guard_cmd(cmd):
+    return isinstance(cmd, str) and "diskcare.py guard" in cmd
+
+
+def _hooks_for(tool, cfg=None):
+    hooks = claude_hooks(cfg)
     if tool == "codex":
-        cfg = load_config()
-        hooks = claude_hooks(cfg)
         hooks.pop("PostToolUseFailure")   # Codex has no such event
-        return {"file": os.path.expanduser("~/.codex/hooks.json"), "content": {"hooks": hooks},
-                "note": "Codex asks to review and trust non-managed hooks before they run. "
-                        "ARM does not edit Codex config itself."}
-    path = settings_path or os.path.expanduser("~/.claude/settings.json")
-    backup = path + ".arm-backup"
-    if action == "revert":
-        if not os.path.exists(backup):
-            return {"ok": False, "reason": "no backup"}
-        os.replace(backup, path)
-        return {"ok": True, "restored": path}
+    return hooks
+
+
+def _agent_file(tool, path=None):
+    return path or (CODEX_HOOKS if tool == "codex" else CLAUDE_SETTINGS)
+
+
+def _load_hooks_file(path):
+    """(data, error). A missing file is an empty object; a broken one is an error, and
+    ARM never overwrites a file it could not read."""
     try:
         with open(path, encoding="utf-8") as fh:
-            settings = json.load(fh)
+            data = json.load(fh)
     except FileNotFoundError:
-        settings = {}
-    hooks = dict(settings.get("hooks") or {})
-    new = claude_hooks()
+        return {}, None
+    except (OSError, ValueError) as exc:
+        return None, f"cannot read {path}: {exc}"
+    if not isinstance(data, dict):
+        return None, f"{path} is not a JSON object"
+    return data, None
+
+
+def _commands(group):
+    return [h.get("command", "") for h in (group.get("hooks") or []) if isinstance(h, dict)]
+
+
+def integrate(tool, action, path=None):
+    """Connect ARM to an agent's hooks, or disconnect it.
+
+    print: the exact change, nothing written. apply: write it (a one-time backup
+    <file>.arm-backup; the old diskcare guard group is replaced and remembered).
+    disconnect (alias revert): remove only ARM's hooks and put the remembered guard
+    back; everything else the user changed since stays. Idempotent both ways."""
+    if tool not in AGENTS:
+        return {"ok": False, "reason": f"unknown agent {tool}"}
+    path = _agent_file(tool, path)
+    data, err = _load_hooks_file(path)
+    if err:
+        return {"ok": False, "reason": err}
+    hooks = dict(data.get("hooks") or {})
+    records = _read_json(INTEGRATIONS) or {}
+    if action in ("disconnect", "revert"):
+        for event in list(hooks):
+            kept = []
+            for g in hooks[event]:
+                if not isinstance(g, dict):
+                    kept.append(g)
+                    continue
+                handlers = [h for h in (g.get("hooks") or []) if not (isinstance(h, dict) and _is_arm_cmd(h.get("command")))]
+                if handlers:
+                    kept.append(dict(g, hooks=handlers))
+            hooks[event] = kept
+        rec = records.get(tool) or {}
+        for event, group in rec.get("replaced", []):
+            if not any(_commands(g) == _commands(group) for g in hooks.get(event, []) if isinstance(g, dict)):
+                hooks.setdefault(event, []).append(group)
+        hooks = {k: v for k, v in hooks.items() if v}
+        updated = dict(data, hooks=hooks) if hooks else {k: v for k, v in data.items() if k != "hooks"}
+        if tool == "codex" and not updated and os.path.exists(path):
+            _unlink(path)   # the file only ever held ARM's hooks
+        elif os.path.exists(path):
+            _write_json(path, updated)
+        records.pop(tool, None)
+        _ensure_dirs()
+        _write_json(INTEGRATIONS, records)
+        return {"ok": True, "file": path, "disconnected": tool}
+    new = _hooks_for(tool)
+    replaced = []
     for event, groups in new.items():
         kept = []
         for g in hooks.get(event, []):
-            cmds = [h.get("command", "") for h in g.get("hooks", [])]
-            # replace the old diskcare guard and any earlier ARM hook for Bash
-            if g.get("matcher") == "Bash" and any(("diskcare.py guard" in c) or ("arm.py hook" in c) for c in cmds):
+            cmds = _commands(g) if isinstance(g, dict) else []
+            if isinstance(g, dict) and g.get("matcher") == "Bash" and any(_is_arm_cmd(c) or _is_guard_cmd(c) for c in cmds):
+                if any(_is_guard_cmd(c) for c in cmds):
+                    replaced.append([event, g])
                 continue
             kept.append(g)
         hooks[event] = kept + groups
-    updated = dict(settings, hooks=hooks)
+    updated = dict(data, hooks=hooks)
     if action == "print":
-        return {"file": path, "hooks": {k: hooks[k] for k in new}}
-    if not os.path.exists(backup) and os.path.exists(path):
+        note = ("Codex asks to review and trust new hooks once: open Codex and use /hooks."
+                if tool == "codex" else "Takes effect in new Claude Code sessions.")
+        return {"file": path, "hooks": {k: hooks[k] for k in new}, "content": {"hooks": new}, "note": note}
+    backup = path + ".arm-backup"
+    if os.path.exists(path) and not os.path.exists(backup):
         with open(path, encoding="utf-8") as src, open(backup, "w", encoding="utf-8") as dst:
             dst.write(src.read())
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     _write_json(path, updated)
+    rec = records.get(tool) or {}
+    if not rec:
+        rec = {"connected_at": time.time(), "replaced": replaced}
+    elif replaced:
+        rec["replaced"] = replaced
+    records[tool] = rec
+    _ensure_dirs()
+    _write_json(INTEGRATIONS, records)
     return {"ok": True, "file": path, "backup": backup}
+
+
+def _seen(agent):
+    """Hooks touch arm/seen-<agent> on every call (cheap): proof that the agent really runs them."""
+    try:
+        os.makedirs(ARM_DIR, mode=0o700, exist_ok=True)
+        path = os.path.join(ARM_DIR, f"seen-{agent}")
+        with open(path, "a"):
+            pass
+        os.utime(path, None)
+    except OSError:
+        pass
+
+
+def agents_status(paths=None):
+    """For the app's onboarding: is each agent installed, connected, actually running
+    the hooks, and does Codex still wait for the user's approval (/hooks)?"""
+    paths = paths or {}
+    records = _read_json(INTEGRATIONS) or {}
+    out = {"v": V}
+    for tool in AGENTS:
+        path = _agent_file(tool, paths.get(tool))
+        data, err = _load_hooks_file(path)
+        cmds = []
+        for groups in ((data or {}).get("hooks") or {}).values():
+            for g in groups if isinstance(groups, list) else []:
+                if isinstance(g, dict):
+                    cmds += _commands(g)
+        arm_cmds = [c for c in cmds if _is_arm_cmd(c)]
+        engines = [w for c in arm_cmds for w in re.findall(r"(/\S*arm\.py)", c.replace("'", ""))]
+        connected = bool(arm_cmds)
+        try:
+            seen = os.stat(os.path.join(ARM_DIR, f"seen-{tool}")).st_mtime
+        except OSError:
+            seen = None
+        since = (records.get(tool) or {}).get("connected_at", 0)
+        working = bool(connected and seen and seen >= since)
+        out[tool] = {
+            "present": os.path.isdir(os.path.dirname(path)),
+            "connected": connected,
+            "working": working,
+            "needs_approval": tool == "codex" and connected and not working,
+            "path_ok": all(os.path.exists(e) for e in engines) if engines else True,
+            "legacy_guard": any(_is_guard_cmd(c) for c in cmds),
+            "last_seen": round(seen) if seen else None,
+            "error": err,
+        }
+    return out
 
 
 # --- MCP adapter (stdio, JSON-RPC 2.0, newline-delimited) -------------------------------
@@ -1720,7 +1845,8 @@ USAGE = """usage: arm.py <command> [options]
   session register --agent NAME [--cwd D] [--pid P] [--ttl S] [--path P]... | heartbeat ID | end ID
   hook                   Claude Code / Codex hook handler (JSON on stdin)
   mcp                    MCP server on stdio
-  integrate claude|codex [--print|--apply|--revert]
+  integrate claude|codex [--print|--apply|--disconnect]
+  agents [--json]        is each agent connected, working, or (Codex) waiting for approval
   bench --mode A|B|C [--tasks N] [--work N] [--mb N] [--limit N]
   bypass on|off          emergency bypass: never wait (file arm/BYPASS)
 classes: build, test, install, sim, default
@@ -1831,8 +1957,22 @@ def main(argv=None):
         return 0
     if cmd == "integrate":
         tool = args[0] if args else "claude"
-        action = "apply" if _flag(args, "--apply") else "revert" if _flag(args, "--revert") else "print"
-        print(json.dumps(integrate(tool, action, _opt(args, "--settings")), ensure_ascii=False, indent=1))
+        action = ("apply" if _flag(args, "--apply") else
+                  "disconnect" if (_flag(args, "--disconnect") or _flag(args, "--revert")) else "print")
+        r = integrate(tool, action, _opt(args, "--settings"))
+        print(json.dumps(r, ensure_ascii=False, indent=None if as_json else 1))
+        return 0 if r.get("ok", True) else 1
+    if cmd == "agents":
+        st = agents_status()
+        if as_json:
+            print(json.dumps(st, ensure_ascii=False))
+        else:
+            for tool in AGENTS:
+                a = st[tool]
+                state = ("not installed" if not a["present"] else "not connected" if not a["connected"]
+                         else "waiting for approval in Codex (/hooks)" if a["needs_approval"]
+                         else "connected, working" if a["working"] else "connected (no agent command seen yet)")
+                print(f"{tool}: {state}")
         return 0
     if cmd == "bench":
         r = bench(_opt(args, "--mode", "A"), _opt(args, "--tasks", 20, int), _opt(args, "--work", 20000, int),

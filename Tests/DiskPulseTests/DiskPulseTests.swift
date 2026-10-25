@@ -355,3 +355,32 @@ private final class LockedBox<T>: @unchecked Sendable {
     let (level, free) = DiskMonitor.memoryProbe()
     #expect(level != nil && free != nil)
 }
+
+@Test func agentsStatusDecodesAndAdviceIsOneAtATime() throws {
+    func status(claude: String, codex: String) throws -> AgentsStatus {
+        let json = "{\"v\":1,\"claude\":\(claude),\"codex\":\(codex)}"
+        return try JSONDecoder().decode(AgentsStatus.self, from: Data(json.utf8))
+    }
+    func agent(present: Bool = true, connected: Bool = false, working: Bool = false,
+               approval: Bool = false, pathOK: Bool = true) -> String {
+        "{\"present\":\(present),\"connected\":\(connected),\"working\":\(working),\"needs_approval\":\(approval)," +
+        "\"path_ok\":\(pathOK),\"legacy_guard\":false,\"last_seen\":null,\"error\":null}"
+    }
+    // A new user with both agents installed: offer Claude first, then Codex.
+    var s = try status(claude: agent(), codex: agent())
+    #expect(AgentsAdvice.next(s, dismissed: []) == .connect("claude"))
+    #expect(AgentsAdvice.next(s, dismissed: ["connect.claude"]) == .connect("codex"))
+    #expect(AgentsAdvice.next(s, dismissed: ["connect.claude", "connect.codex"]) == nil)
+    // Codex connected but its hooks not approved yet: explain /hooks.
+    s = try status(claude: agent(connected: true, working: true), codex: agent(connected: true, approval: true))
+    #expect(AgentsAdvice.next(s, dismissed: []) == .approveCodex)
+    #expect(AgentsAdvice.next(s, dismissed: ["approve.codex"]) == nil)
+    // Everything working: nothing to say. Agent not installed: never offered.
+    s = try status(claude: agent(connected: true, working: true), codex: agent(present: false))
+    #expect(AgentsAdvice.next(s, dismissed: []) == nil)
+    // App moved: hooks point to an old path → reconnect.
+    s = try status(claude: agent(connected: true, pathOK: false), codex: agent(present: false))
+    #expect(AgentsAdvice.next(s, dismissed: []) == .reconnect("claude"))
+    #expect(AgentsAdvice.next(nil, dismissed: []) == nil)
+    #expect(L("Подключить \("Codex") к менеджеру ресурсов?", language: .english) == "Connect Codex to the resource manager?")
+}
