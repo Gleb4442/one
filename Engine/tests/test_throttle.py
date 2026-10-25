@@ -22,7 +22,7 @@ def P(pid, ppid, cmd, etime, stopped=False, uid=None):
             "etime": etime, "cmd": cmd}
 
 
-XB = "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -project G.xcodeproj -scheme Acme build"
+XB = "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -project App.xcodeproj -scheme App build"
 SB = "/Applications/Xcode.app/Contents/SharedFrameworks/SwiftBuild.framework/Versions/A/PlugIns/SWBBuildService.bundle/Contents/MacOS/SWBBuildService"
 
 
@@ -30,7 +30,7 @@ def world(stopped=()):
     """Две сборки xcodebuild (старая 100, молодая 200 с потомками), swift test, посторонние."""
     return [
         P(50, 1, "/bin/zsh -c xcodebuild -scheme Old", 4000),
-        P(100, 50, XB.replace("Acme", "Old"), 3000, stopped=100 in stopped),
+        P(100, 50, XB.replace("App build", "Old build"), 3000, stopped=100 in stopped),
         P(200, 1, XB, 600, stopped=200 in stopped),
         P(201, 200, SB, 590, stopped=201 in stopped),
         P(202, 201, "/usr/bin/clang -cc1 x.c", 5, stopped=202 in stopped),
