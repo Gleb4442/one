@@ -56,6 +56,8 @@ Optional fields the app may show: `status.unaccounted` — read-only discovery o
 
 ## Agent Resource Manager (ARM)
 
+The full guide to how ARM works is [ARM.ru.md](ARM.ru.md).
+
 `Engine/arm.py` decides when heavy work may start (see [ARCHITECTURE_GAP_ANALYSIS.md](ARCHITECTURE_GAP_ANALYSIS.md) and [IMPLEMENTATION_REPORT.md](IMPLEMENTATION_REPORT.md)). It has no daemon. State lives in `<state dir>/arm/`:
 
 - `leases/<id>.json` + `<id>.lock`: a running managed task, alive while its `arm run` process holds the flock.

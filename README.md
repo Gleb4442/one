@@ -87,6 +87,8 @@ Cleaning cannot outrun three parallel Xcode builds. `guard` is a `PreToolUse` ho
 
 ## Run more agents without overloading the Mac (ARM)
 
+Full guide (in Russian): [docs/ARM.ru.md](docs/ARM.ru.md) — how it decides, queues, adapts, integrates with Claude Code and Codex, and how to configure, check and turn it off.
+
 The Agent Resource Manager (`Engine/arm.py`) decides when heavy work may start, so that parallel agents finish more tasks instead of fighting over CPU, memory, swap and disk. There is no daemon: it costs nothing while idle.
 
 - `arm.py run -- xcodebuild …`: waits for a free slot (builds and tests share one pool sized to your Mac), then runs the command with its own output and exit code.
