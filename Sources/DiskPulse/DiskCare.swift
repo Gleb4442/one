@@ -144,6 +144,90 @@ public struct DiskDecision: Decodable, Sendable, Identifiable, Equatable {
 
 private struct DecisionsFile: Decodable { let pending: [DiskDecision]? }
 
+/// Сессия агента из `diskcare.py sessions --json` (sessions.json): задача Claude,
+/// воркtree Claude/Codex, артефакты треда Codex или ничья папка в /private/tmp.
+public struct AgentSession: Decodable, Sendable, Identifiable, Equatable {
+    public struct Part: Decodable, Sendable, Equatable {
+        public let path: String
+        /// cache — пересобираемый кэш, data — данные, worktree — воркtree целиком.
+        public let cat: String
+        public let bytes: Int64
+        /// rebuild / full / partial / none / git — что останется в бэкапе.
+        public let copy: String
+    }
+    public struct Checks: Decodable, Sendable, Equatable {
+        /// ok / bad / unknown / na
+        public let procs: String
+        public let clean: String
+        public let pushed: String
+    }
+    public struct Blocker: Decodable, Sendable, Equatable {
+        public let code: String
+        public let text: String
+        public var n: Int? = nil
+        public var state: String? = nil
+        public var github: Bool? = nil
+    }
+    public struct Git: Decodable, Sendable, Equatable {
+        public var github: Bool? = nil
+        public var branch: String? = nil
+    }
+    public let id: String
+    public let kind: String
+    public let agent: String
+    public let name: String
+    public var title: String? = nil
+    public var project: String? = nil
+    public let root: String
+    public let size: Int64
+    public var idle_s: Int? = nil
+    public let parts: [Part]
+    public let checks: Checks
+    public let blockers: [Blocker]
+    public var git: Git? = nil
+    public var cache_bytes: Int64? = nil
+    public var whole_bytes: Int64? = nil
+    public var can_cache: Bool? = nil
+    public var can_whole: Bool? = nil
+    public var offered: Bool? = nil
+    public var inactive: Bool? = nil
+    public var pinned: Bool? = nil
+    public var freeable: Int64? = nil
+    public var fingerprint: String? = nil
+    public var whole_reason: String? = nil
+
+    public var isOffered: Bool { offered ?? false }
+    public var canCache: Bool { can_cache ?? false }
+    public var canWhole: Bool { can_whole ?? false }
+}
+
+public struct SessionsReport: Decodable, Sendable, Equatable {
+    public struct Backups: Decodable, Sendable, Equatable {
+        public let bytes: Int64
+        public let count: Int
+        public let days: Double
+    }
+    public var scan_id: String? = nil
+    public let updated_epoch: Double
+    public let idle_hours: Double
+    public let sessions: [AgentSession]
+    public let offered_bytes: Int64
+    public var backups: Backups? = nil
+
+    /// Что показать в окне: предложенные сессии, крупные первыми.
+    public var offered: [AgentSession] { sessions.filter(\.isOffered) }
+}
+
+/// Ответ `diskcare.py session …`.
+public struct SessionReply: Decodable, Sendable {
+    public let ok: Bool
+    public var freed: Int64? = nil
+    public var reason: String? = nil
+    public var backups: [String]? = nil
+    public var kept: String? = nil
+    public var pinned: String? = nil
+}
+
 public struct DecisionReply: Decodable, Sendable {
     public let ok: Bool
     public let freed: Int64?
@@ -221,6 +305,9 @@ public final class DiskCareBridge: ObservableObject {
     @Published public private(set) var planError: String?
     /// Решения, которых движок ждёт от человека; новые показывает DecisionPresenter.
     @Published public private(set) var decisions: [DiskDecision] = []
+    /// Сессии агентов (sessions.json): что из завершённого можно убрать.
+    @Published public private(set) var sessions: SessionsReport?
+    @Published public private(set) var isScanningSessions = false
     /// Подключены ли агенты (Claude Code, Codex) к менеджеру ресурсов ARM (`arm.py agents`).
     @Published public private(set) var agents: AgentsStatus?
     private var planGeneration = UUID()
@@ -290,6 +377,7 @@ public final class DiskCareBridge: ObservableObject {
 
     public func loadFromDisk() {
         loadDecisions()
+        loadSessions()
         PulseNotificationManager.shared.drainQueue()
         guard let data = FileManager.default.contents(atPath: statusPath),
               let s = try? JSONDecoder().decode(DiskCareStatus.self, from: data) else { return }
@@ -302,6 +390,51 @@ public final class DiskCareBridge: ObservableObject {
             .flatMap { try? JSONDecoder().decode(DecisionsFile.self, from: $0) }?.pending ?? [])
             .filter(\.isFresh)
         if fresh != decisions { decisions = fresh }
+    }
+
+    public func loadSessions() {
+        let path = "\(EngineConfig.stateDir)/sessions.json"
+        guard let data = FileManager.default.contents(atPath: path),
+              let report = try? JSONDecoder().decode(SessionsReport.self, from: data) else { return }
+        if report != sessions { sessions = report }
+    }
+
+    /// Пройти сессии заново (только читает: du, git, lsof). До пары минут на холодном диске.
+    public func scanSessions() {
+        guard !engineMissing, !isScanningSessions else { return }
+        isScanningSessions = true
+        let args = [script, "sessions", "--scan", "--json"]
+        Task.detached(priority: .userInitiated) {
+            let data = try? Self.runPython(args, timeout: 400)
+            let report = data.flatMap { try? JSONDecoder().decode(SessionsReport.self, from: $0) }
+            await MainActor.run {
+                self.isScanningSessions = false
+                if let report { self.sessions = report } else { self.loadSessions() }
+            }
+        }
+    }
+
+    /// cache / whole / keep / pin для сессии (или id "all" — кэш у всех). Движок
+    /// проверяет всё заново, делает бэкап и удаляет только показанное (отпечаток token).
+    public func sessionAction(_ id: String, action: String, token: String,
+                              done: @escaping @MainActor (SessionReply) -> Void) {
+        guard !engineMissing else { done(SessionReply(ok: false, reason: "Движок не найден")); return }
+        let args = [script, "session", "--id", id, "--action", action, "--token", token, "--approve", "--json"]
+        Task.detached(priority: .userInitiated) {
+            let reply: SessionReply
+            do {
+                let out = try Self.runPython(args, timeout: 900)
+                reply = (try? JSONDecoder().decode(SessionReply.self, from: out))
+                    ?? SessionReply(ok: false, reason: "Движок ответил непонятно")
+            } catch {
+                reply = SessionReply(ok: false, reason: error.localizedDescription)
+            }
+            await MainActor.run {
+                self.loadSessions()
+                if reply.ok, action == "cache" || action == "whole" { DiskScanner.shared.invalidateFolderMeasurements() }
+                done(reply)
+            }
+        }
     }
 
     /// Ответ на вопрос движка. Удаление движок перепроверяет целиком (кто держит,

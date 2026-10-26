@@ -49,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: FloatingPanel?
     private var managementWindow: NSWindow?
     private var decisions: DecisionPresenter?
+    private var sessionsWindow: SessionsPresenter?
     private var updateWindow: NSWindow?
     private var welcomeWindow: NSWindow?
     private var moveController: MoveToApplicationsController?
@@ -97,6 +98,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: Notification.Name("DiskPulse.openManagement"), object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(openQuickPanel),
             name: Notification.Name("DiskPulse.openQuickPanel"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(openSessions),
+            name: Notification.Name("DiskPulse.openSessions"), object: nil)
         setupNotifications()
         setupUpdates()
         startFirstRunFlow()
@@ -333,6 +336,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                          path.replacingOccurrences(of: ".png", with: "-decision-\(name)" + suffix))
                 }
             }
+            // Окно «Неактивные сессии»: образцы без настоящих путей.
+            let sampleSessions = SessionsSnapshotDemo.report()
+            for dark in [false, true] {
+                let scheme: ColorScheme = dark ? .dark : .light
+                let suffix = dark ? "-dark.png" : ".png"
+                save(SessionsWindowView(care: care).environment(\.colorScheme, scheme),
+                     path.replacingOccurrences(of: ".png", with: "-sessions" + suffix))
+                save(VStack(spacing: 10) {
+                        ForEach(sampleSessions.sessions) { SessionCard(session: $0) }
+                     }.frame(width: 484).padding(18).background(Color.dpWindow).environment(\.colorScheme, scheme),
+                     path.replacingOccurrences(of: ".png", with: "-session-cards" + suffix))
+            }
             NSApp.terminate(nil)
         }
     }
@@ -483,6 +498,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openManagement() { showManagement() }
 
+    /// «Неактивные сессии» — из строки в панели меню-бара или из меню приложения.
+    @objc func openSessions() {
+        closePanel()
+        if sessionsWindow == nil { sessionsWindow = SessionsPresenter(care: monitor.care) }
+        sessionsWindow?.show()
+    }
+
     public func showManagement() {
         closePanel()
         if managementWindow == nil {
@@ -597,6 +619,7 @@ struct DiskPulseApp: App {
             CommandGroup(after: .appInfo) {
                 Button(L("Открыть DiskPulse")) { appDelegate.showManagement() }
                     .keyboardShortcut("0", modifiers: .command)
+                Button(L("Неактивные сессии")) { appDelegate.openSessions() }
                 Button(L("Проверить обновления…")) { appDelegate.checkForUpdatesFromMenu() }
             }
         }

@@ -7,5 +7,10 @@
   "spm_store": "~/Library/Caches/my-spm-store",
   "agent_sim_prefix": "myapp-",
   "erase_idle_simulators": false,
-  "hotspots": [["My big folder", "~/Movies/Raw"]]
+  "hotspots": [["My big folder", "~/Movies/Raw"]],
+  "session_idle_hours": 24,
+  "session_scan_hours": 6,
+  "backup_days": 14,
+  "backup_untracked_mb": 50,
+  "backup_artifacts_mb": 50
 }

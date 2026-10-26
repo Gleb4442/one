@@ -18,6 +18,7 @@ struct DiskCareCard: View {
                 header
                 memoryLine
                 adviceList
+                sessionsRow
                 orphanList
                 buttons
                 if showDetails { details }
@@ -95,6 +96,35 @@ struct DiskCareCard: View {
             .padding(.vertical, 4)
             .background(Color.dpRaised.opacity(0.6))
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+    }
+
+    /// Неактивные сессии агентов (sessions.json): строка открывает их окно.
+    @ViewBuilder
+    private var sessionsRow: some View {
+        let offered = care.sessions?.offered ?? []
+        if !offered.isEmpty {
+            let bytes = offered.filter { $0.canCache || $0.canWhole }.reduce(Int64(0)) { $0 + ($1.freeable ?? 0) }
+            Button {
+                NotificationCenter.default.post(name: Notification.Name("DiskPulse.openSessions"), object: nil)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "rectangle.stack.badge.person.crop")
+                        .font(.system(size: 9.5))
+                    Text(L("Неактивные сессии агентов: \(offered.count) · \(DecisionCard.size(bytes))"))
+                        .font(.system(size: 10.5))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                }
+                .foregroundColor(.primary.opacity(0.85))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.dpRaised.opacity(0.6))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
     }
 

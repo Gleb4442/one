@@ -18,6 +18,13 @@
     diskcare.py status [--json]                статус и короткий отчёт (их же читает DiskPulse)
     diskcare.py memory [--json] [--act]        оперативная память: уровень, прогноз, кто ест;
                                                --act — завершить строгих сирот и спросить о прочем
+    diskcare.py sessions [--json] [--scan] [--dry-run] [--all]
+                                               сессии агентов (Claude/Codex): какие неактивны,
+                                               сколько освободится, почему целиком нельзя
+    diskcare.py session --id ID|all --action cache|whole|keep|pin --token T [--approve|--dry-run]
+                                               удалить кэш / сессию целиком (с бэкапом) по согласию
+    diskcare.py restore --session ID [--dry-run]
+                                               вернуть то, что есть в бэкапе сессии
 
 Флаги clean: --json (итог — статус JSON), --trigger app|manual|… (кто позвал, пишется в историю).
 
@@ -91,6 +98,13 @@ def user_tmpdir():
 
 CLAUDE = H(".claude")
 JOBS = H(".claude", "jobs")
+# Codex: всё в ~/.codex — контекст агента (сессии, история тредов, логи, настройки)
+# и под защитой целиком, КРОМЕ двух мест: воркtree завершённых задач
+# (~/.codex/worktrees/<имя>/<репо>, удаляются только `git worktree remove` без
+# --force) и артефактов тредов (~/.codex/visualizations/<гггг>/<мм>/<дд>/<тред>).
+CODEX_HOME = H(".codex")
+CODEX_WT = os.path.join(CODEX_HOME, "worktrees")
+CODEX_VIS = os.path.join(CODEX_HOME, "visualizations")
 DERIVED = H("Library/Developer/Xcode/DerivedData")
 MODULE_CACHE = os.path.join(DERIVED, "ModuleCache.noindex")
 SIM_DEVICES = H("Library/Developer/CoreSimulator/Devices")
@@ -157,6 +171,12 @@ def load_config():
       throttle_resume_gb      число продолжать от стольких ГБ свободного (8)
       heuristics              {имя: "off"|"shadow"|"on"} режим эвристик (memory_link: on, resume_guard: on);
                                     shadow — только пишет в diskcare-shadow.jsonl, что сделала бы
+      session_idle_hours      число сессия агента неактивна после стольких часов без активности (24)
+      session_scan_hours      число watch ищет неактивные сессии раз в столько часов (6)
+      backup_days             число сколько дней хранить бэкапы перед удалением сессий (14)
+      backup_untracked_mb     число неотслеживаемые файлы воркtree в бэкап до стольких МБ (50);
+                                    больше — воркtree целиком не удаляется
+      backup_artifacts_mb     число текстовые артефакты сессии в бэкап до стольких МБ (50)
     """
     cfg = {"notify": True, "auto_deep": False, "emergency_deep": True, "guard_gb": GUARD_GB}
     try:
@@ -186,6 +206,14 @@ def load_config():
                 raise ValueError("invalid pin")
             if any(pin_kind(p)[0] is None for p in data["pin"]):
                 raise ValueError("invalid pin entry")
+        for key in ("session_idle_hours", "session_scan_hours", "backup_days"):
+            if key in data and (isinstance(data[key], bool) or not isinstance(data[key], (int, float))
+                                or data[key] < 1):
+                raise ValueError("invalid " + key)
+        for key in ("backup_untracked_mb", "backup_artifacts_mb"):
+            if key in data and (isinstance(data[key], bool) or not isinstance(data[key], (int, float))
+                                or data[key] < 0):
+                raise ValueError("invalid " + key)
         if "heuristics" in data:
             h = data["heuristics"]
             if (not isinstance(h, dict) or set(h) - set(HEURISTICS)
@@ -336,6 +364,10 @@ ALLOWED = [_glob_re(p) for p in [
     "**/.claude/worktrees/*/node_modules",
     "**/.claude/worktrees/*/*/node_modules",
     "**/.claude/worktrees/*/*/*/node_modules",
+    # Воркtree Codex: только пересобираемые кэши внутри (сам воркtree — git worktree remove)
+    CODEX_WT + "/*/*/Packages/*/.build", CODEX_WT + "/*/*/.build",
+    CODEX_WT + "/*/*/node_modules", CODEX_WT + "/*/*/*/node_modules", CODEX_WT + "/*/*/*/*/node_modules",
+    CODEX_VIS + "/*/*/*/*",              # артефакты треда Codex (сессии агентов, с бэкапом)
     SHARED_TMP + "/*/*",                 # части сборок в /private/tmp (tmp_builds)
     SHARED_TMP + "/*",                   # временная папка целиком — только с согласия (tmp_ask)
     H("Library/Caches/*"),               # кэш приложения целиком — только с согласия (caches_ask)
@@ -371,7 +403,7 @@ PROTECTED = [p for p in [
     CURRENT_JOB,                   # своя задача целиком
     SPM_CANONICAL,                 # общий склад чекаутов (если задан в config.json)
     H("Library/Caches/org.swift.swiftpm"),   # бинарные артефакты SwiftPM
-    H(".codex"), H(".gemini"), H(".cursor"),  # контекст других агентов
+    H(".gemini"), H(".cursor"),    # контекст других агентов (~/.codex — codex_closed ниже)
     H(".hermes"),                  # сессии, память и навыки Hermes Agent
     H("Library/Keychains"), H("Library/Mail"), H("Library/Messages"),
     H("Documents"), H("Desktop"), H("Pictures"), H("Movies"), H("Music"),
@@ -383,6 +415,7 @@ PROTECTED_RE = [_glob_re(p) for p in [
     JOBS + "/*/work", JOBS + "/*/work/**",
     JOBS + "/*/state.json", JOBS + "/*/timeline.jsonl",
     "**/.claude/worktrees/*",                      # сам воркtree — только кэши внутри
+    CODEX_WT + "/*", CODEX_WT + "/*/*",            # воркtree Codex — тоже (git worktree remove)
     "**/.git", "**/.git/**",                       # история и незакоммиченное
     # /private/tmp: черновики и выводы сессий Claude, сокеты tmux, служебное
     # macOS и скрытое — никогда, ни целиком, ни частями.
@@ -439,9 +472,25 @@ def canonical(path):
                         os.path.basename(path))
 
 
+_CODEX_OPEN = [_glob_re(CODEX_WT + "/*/*/**"), _glob_re(CODEX_VIS + "/*/*/*/*"),
+               _glob_re(CODEX_VIS + "/*/*/*/*/**")]
+
+
+def codex_closed(real):
+    """~/.codex закрыт целиком (сам каталог, sessions, archived_sessions,
+    thread_history, logs, auth, config, plugins, packages, hooks, …), кроме
+    содержимого воркtree (~/.codex/worktrees/<имя>/<репо>/…) и артефактов тредов
+    (~/.codex/visualizations/<гггг>/<мм>/<дд>/<тред>[/…])."""
+    if real != CODEX_HOME and not real.startswith(CODEX_HOME + "/"):
+        return False
+    return not any(r.match(real) for r in _CODEX_OPEN)
+
+
 def permitted(path):
     c = canonical(path)
     if not any(c.startswith(r + "/") for r in DELETE_ROOTS):
+        return False
+    if codex_closed(c):
         return False
     for p in PROTECTED:
         if c == p or c.startswith(p + "/"):
@@ -542,6 +591,31 @@ def assert_config():
         raise Refused("Настройки повреждены или изменились — обновите план")
 
 
+FUTURE_SLACK = HOUR   # mtime дальше now + 1 ч — выставлен вручную, не запись
+
+
+def write_time(st, now=None):
+    """Время последней записи по stat. mtime из будущего — не «пишут прямо
+    сейчас», а выставленное значение (у файлов Codex mtime в 2036 г., и папка
+    из-за них была «вечно свежей»): вместо него ctime / время создания — их
+    вручную не выставить. Разумного нет ни одного — «сейчас» (держать)."""
+    now = time.time() if now is None else now
+    if st.st_mtime <= now + FUTURE_SLACK:
+        return st.st_mtime
+    alts = [t for t in (st.st_ctime, getattr(st, "st_birthtime", None))
+            if t is not None and t <= now + FUTURE_SLACK]
+    return max(alts) if alts else now
+
+
+def activity_time(st, now=None):
+    """Последняя активность записи: max(mtime, ctime, birthtime) без времени из
+    будущего (> now + 1 ч). Ничего разумного — «сейчас»."""
+    now = time.time() if now is None else now
+    vals = [t for t in (st.st_mtime, st.st_ctime, getattr(st, "st_birthtime", None))
+            if t is not None and t <= now + FUTURE_SLACK]
+    return max(vals) if vals else now
+
+
 def _open_directory(path):
     """Anchor every path component; never follow a parent symlink."""
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
@@ -564,7 +638,7 @@ def _remove_at(parent, name, expected, device, empty_only=False, nested_git_ok=F
     current = os.stat(name, dir_fd=parent, follow_symlinks=False)
     if identity(current) != expected or current.st_dev != device:
         raise Skipped("Объект заменён или находится на другом томе")
-    if current.st_uid != os.getuid() or current.st_mtime > time.time() - RECENT_WRITE:
+    if current.st_uid != os.getuid() or write_time(current) > time.time() - RECENT_WRITE:
         raise Skipped("Владелец изменился или появилась свежая запись")
     if stat.S_ISDIR(current.st_mode):
         if empty_only:
@@ -582,7 +656,7 @@ def _remove_at(parent, name, expected, device, empty_only=False, nested_git_ok=F
                 if st.st_uid != os.getuid():
                     raise Skipped("Объект принадлежит другому пользователю")
                 # A writer resumed after last_look; retain the remaining tree.
-                if st.st_mtime > time.time() - RECENT_WRITE:
+                if write_time(st) > time.time() - RECENT_WRITE:
                     raise Skipped("Во время удаления появилась свежая запись")
                 _remove_at(fd, child, identity(st), device, nested_git_ok=nested_git_ok, top=False)
         finally:
@@ -752,6 +826,10 @@ def second_key(path):
     for rp in _PROTECTED_REAL[1]:
         if real == rp or real.startswith(rp + "/") or rp.startswith(real + "/"):
             return False
+    codex_real = os.path.realpath(CODEX_HOME)
+    if codex_closed(real) or codex_real.startswith(real + "/") or \
+            (real.startswith(codex_real + "/") and codex_closed(CODEX_HOME + real[len(codex_real):])):
+        return False
     if GIT_PACK_TMP_RX.match(real):
         try:   # временный файл упаковки git — только обычным файлом, не каталог и не ссылка
             return stat.S_ISREG(os.lstat(path).st_mode) and os.path.realpath(path) == real
@@ -792,6 +870,8 @@ def disposable_cache(path):
             "**/.claude/worktrees/*/.build", "**/.claude/worktrees/*/Packages/*/.build",
             "**/.claude/worktrees/*/node_modules", "**/.claude/worktrees/*/*/node_modules",
             "**/.claude/worktrees/*/*/*/node_modules",
+            CODEX_WT + "/*/*/.build", CODEX_WT + "/*/*/Packages/*/.build",
+            CODEX_WT + "/*/*/node_modules", CODEX_WT + "/*/*/*/node_modules", CODEX_WT + "/*/*/*/*/node_modules",
             DERIVED + "/*", SIM_DEVICES + "/*")]
     if not isinstance(path, str) or not path.startswith("/"):
         return False
@@ -837,7 +917,7 @@ def cache_marker_stamps(path):
     for rel in CACHE_MARKERS:
         for p in glob.glob(os.path.join(glob.escape(path), rel)):
             try:
-                stamps.append(os.lstat(p).st_mtime)
+                stamps.append(write_time(os.lstat(p)))
             except OSError:
                 pass
     wt = worktree_of(canonical(path))
@@ -870,7 +950,7 @@ def recently_written(path, window=RECENT_WRITE, limit=None, seconds=None):
         st = os.lstat(path)
     except OSError:
         return None
-    if st.st_mtime >= cutoff:
+    if write_time(st) >= cutoff:
         return True
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         return False
@@ -912,7 +992,7 @@ def recently_written(path, window=RECENT_WRITE, limit=None, seconds=None):
                     return None
                 if e.name == ".git" and not cache:
                     return None
-                if est.st_mtime >= cutoff:
+                if write_time(est) >= cutoff:
                     return True
                 if stat.S_ISDIR(est.st_mode):
                     queue.append(e.path)
@@ -1050,11 +1130,23 @@ def safety_selftest():
                H("Developer/x/.git/modules/m/objects/pack/tmp_pack_abc"),
                H("Developer/x/sub/objects/pack/tmp_pack_abc"),
                os.path.join(j, "work", ".git", "objects", "pack", "tmp_pack_abc"),
-               H(".codex/r/.git/objects/pack/tmp_pack_abc"), H("Desktop/r/.git/objects/pack/tmp_pack_abc")]
+               H(".codex/r/.git/objects/pack/tmp_pack_abc"), H("Desktop/r/.git/objects/pack/tmp_pack_abc"),
+               # ~/.codex: закрыт целиком, кроме содержимого воркtree и артефактов тредов
+               CODEX_HOME, H(".codex/sessions"), H(".codex/sessions/2026/10/22/rollout-x.jsonl"),
+               H(".codex/archived_sessions/x"), H(".codex/thread_history_1.sqlite"),
+               H(".codex/state_5.sqlite"), H(".codex/logs_2.sqlite"), H(".codex/log/x.log"),
+               H(".codex/auth.json"), H(".codex/config.toml"), H(".codex/plugins/x"),
+               H(".codex/packages/x"), H(".codex/hooks.json"), H(".codex/memories/x"),
+               CODEX_WT, os.path.join(CODEX_WT, "w"), os.path.join(CODEX_WT, "w", "r"),
+               os.path.join(CODEX_WT, "w", ".codex-worktree-name"), os.path.join(CODEX_WT, "w", "r", "Sources"),
+               os.path.join(CODEX_WT, "w", "r", ".git"), CODEX_VIS, os.path.join(CODEX_VIS, "2026"),
+               os.path.join(CODEX_VIS, "2026", "10", "22"), os.path.join(CODEX_VIS, "2026", "10", "22", "t", "x.wav")]
     refuse = [p for p in refuse if p]
     if CURRENT_JOB:
         refuse += [CURRENT_JOB, os.path.join(CURRENT_JOB, "tmp")]
     allow = [os.path.join(j, "tmp"), os.path.join(DERIVED, "App-abc"),
+             os.path.join(CODEX_VIS, "2026", "10", "22", "t"), os.path.join(CODEX_WT, "w", "r", "node_modules"),
+             os.path.join(CODEX_WT, "w", "r", ".build"), os.path.join(CODEX_WT, "w", "r", "Packages", "P", ".build"),
              os.path.join(SHARED_TMP, "b", "Build"), os.path.join(SHARED_TMP, "b", "dd", "Build"),
              H("Developer/x/.git/objects/pack/tmp_pack_abc"),
              H("Developer/x/.git/objects/pack/.tmp-123-pack-abc.pack"),
@@ -1141,11 +1233,11 @@ def newest_mtime(path):
     """mtime самого каталога и его прямых детей — дёшево и обычно достаточно."""
     stamps = []
     try:
-        stamps.append(os.lstat(path).st_mtime)
+        stamps.append(write_time(os.lstat(path)))
         with os.scandir(path) as it:
             for e in it:
                 try:
-                    stamps.append(e.stat(follow_symlinks=False).st_mtime)
+                    stamps.append(write_time(e.stat(follow_symlinks=False)))
                 except OSError:
                     pass
     except OSError:
@@ -1163,7 +1255,7 @@ def newest_tree_mtime(path, limit=None, seconds=None):
         st = os.lstat(path)
     except OSError:
         return None
-    newest = st.st_mtime
+    newest = write_time(st)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         return newest
     dl, ds = scan_budget(True)
@@ -1196,7 +1288,7 @@ def newest_tree_mtime(path, limit=None, seconds=None):
                     return None
                 if est.st_dev != st.st_dev:
                     return None
-                newest = max(newest, est.st_mtime)
+                newest = max(newest, write_time(est))
                 if is_dir:
                     stack.append((e.path, depth + 1))
     return newest
@@ -1457,7 +1549,7 @@ def load_jobs():
         path = os.path.join(JOBS, entry)
         if not os.path.isdir(path):
             continue
-        state, idle, sessions, cwd = None, None, set(), None
+        state, idle, sessions, cwd, name = None, None, set(), None, None
         try:
             state_path = os.path.join(path, "state.json")
             idle = now - os.path.getmtime(state_path)
@@ -1468,6 +1560,7 @@ def load_jobs():
             sessions = {data.get(k) for k in ("sessionId", "resumeSessionId")
                         if isinstance(data.get(k), str) and data.get(k)}
             cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else None
+            name = data.get("name") if isinstance(data.get("name"), str) else None   # подпись для окна сессий
         except (OSError, ValueError, AttributeError):
             pass
         alive = live is None or entry in live or entry in PIN_JOBS   # pin: всегда живая
@@ -1475,7 +1568,7 @@ def load_jobs():
         terminal = isinstance(state, str) and state.lower() in TERMINAL_STATES and not alive
         jobs[entry] = {"dir": os.path.realpath(path), "state": state,
                        "idle": idle, "terminal": terminal, "alive": alive,
-                       "sessions": sessions, "cwd": cwd}
+                       "sessions": sessions, "cwd": cwd, "name": name}
     return jobs
 
 
@@ -1917,6 +2010,8 @@ def worktree_idle_for(ctx, wt, need=None):
 
 def worktree_of(path):
     m = re.match(r"^(.*/\.claude/worktrees/[^/]+)(/|$)", path or "")
+    if not m and (path or "").startswith(CODEX_WT + "/"):
+        m = re.match("^(" + re.escape(CODEX_WT) + r"/[^/]+/[^/]+)(/|$)", path)
     return os.path.realpath(m.group(1)) if m else None
 
 
@@ -4820,6 +4915,9 @@ SWEEPS = [
     ("iphone_backups_ask", "ask", sweep_iphone_backups_ask, {"tcc"}),
     ("ai_models_ask",     "ask",  sweep_ai_models_ask,     set()),
     ("codex_refs_ask",    "ask",  sweep_codex_refs_ask,    {"costly"}),
+    # Подтверждённое в окне «Неактивные сессии» (session --approve): пункты собирает
+    # session_action после проверок и бэкапа; без него уборка пуста.
+    ("session_act",       "ask",  lambda ctx: sweep_session_act(ctx), set()),
 ]
 EMERGENCY_ORDER = ["jobs_tmp", "git_pack_garbage", "sign_clones", "tmp_builds", "derived_orphans", "sims", "derived_idle", "pif",
                    "docker", "coredevice_deltas", "spm_builds_idle", "app_support_caches", "firmware",
@@ -6542,7 +6640,7 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
         except Exception:
             pass   # предложение человеку не должно ронять чистку
     status = refresh_status(state, procs=ctx.live.procs, jobs=ctx.jobs)
-    if trigger != "decision":
+    if trigger not in ("decision", "session"):
         maybe_notify_blocked(state, rec, time.time())
     if not quiet and rec.get("blocked_bytes", 0) >= USELESS_FREED:
         print(f"\nЗаблокировано проверками: {fmt(rec['blocked_bytes'])} (это не «мусора нет»):")
@@ -6779,6 +6877,1511 @@ def journal_note(x, why):
                                  "paths": [x["short"]]}, ensure_ascii=False) + "\n")
     except OSError:
         pass
+
+
+
+# --- Сессии агентов: инвентарь, неактивность, бэкап, удаление ----------------
+#
+# Сессия агента — то, что оставляет за собой одна задача: tmp фоновой задачи
+# Claude (~/.claude/jobs/<id>/tmp), воркtree Claude (**/.claude/worktrees/<имя>)
+# и Codex (~/.codex/worktrees/<имя>/<репо>), артефакты треда Codex
+# (~/.codex/visualizations/<гггг>/<мм>/<дд>/<тред>) и сборки в /private/tmp,
+# привязанные к ней по имени (без привязки — «ничья»). 2026-10: за неделю
+# скопилось ~23 ГБ таких остатков, и ни одна уборка их не предлагала (~/.codex
+# был закрыт целиком, mtime файлов Codex — 2036 г., кандидаты искались только
+# при нехватке места). Здесь — единая модель: кто владелец, когда была последняя
+# активность, кто её держит и чем рискуем при удалении.
+#
+# Неактивна = нет активности session_idle_hours (24 ч; время из будущего не в
+# счёт), ни один процесс не держит и не упоминает её пути, транскрипт сессии не
+# трогали за этот срок. Независимо от свободного места: watch проверяет раз в
+# session_scan_hours и предлагает заранее. Ничего не удаляется без явного
+# согласия (окно DiskPulse или `session --approve`); прямо перед удалением всё
+# проверяется заново (отпечаток сессии), и данные сначала уходят в бэкап.
+
+SESSIONS_FILE = os.path.join(STATE_DIR, "sessions.json")
+SESSIONS_STATE = os.path.join(STATE_DIR, "sessions-state.json")   # «оставить», объявленные события
+BACKUP_ROOT = os.path.join(STATE_DIR, "backups")
+SESSION_IDLE_HOURS = 24
+SESSION_SCAN_HOURS = 6
+BACKUP_DAYS = 14
+BACKUP_UNTRACKED_MB = 50       # неотслеживаемые (и игнорируемые, не кэш) файлы воркtree в архив
+BACKUP_ARTIFACTS_MB = 50       # текстовые артефакты (json/log/md/txt…) в архив
+BACKUP_HASH_MAX = MB           # sha256 в манифесте — для файлов не больше
+BACKUP_MAX_FILES = 200_000
+SESSION_SHOW_MIN = 5 * MB      # мельче — не показывать в окне
+TMP_SESSION_MIN = 50 * MB      # ничья папка в /private/tmp — от такого размера
+SESSION_SCAN_BUDGET = 150      # с на весь инвентарь; не успели — сессия «не проверена»
+SESSION_KEEP_FORGET = 30 * DAY
+ACTIVITY_LIMIT = 400_000       # записей на обход одной сессии
+ACTIVITY_SECONDS = 20.0
+# Пересобираемое и служебное: внутри смотрим только каталоги (активность), в
+# бэкап не берём.
+REBUILD_DIRS = {"node_modules", ".build", "DerivedData", "build", "dist", ".next", "target", "__pycache__",
+                ".venv", "venv", "Pods", ".gradle", ".swiftpm", "ModuleCache", "ModuleCache.noindex",
+                ".cache", ".pytest_cache", ".mypy_cache", ".turbo", ".parcel-cache", "SourcePackages"}
+TEXT_EXTS = {"json", "jsonl", "log", "md", "txt", "csv", "tsv", "yaml", "yml", "toml", "ini", "xml", "html",
+             "patch", "diff", "sh", "py", "swift", "js", "ts", "tsx", "jsx", "css", "plist", "strings", "rtf"}
+MEDIA_EXTS = {"wav", "aif", "aiff", "caf", "m4a", "mp3", "flac", "mov", "mp4", "m4v", "webm", "avi", "png", "jpg",
+              "jpeg", "gif", "heic", "tif", "tiff", "webp", "bmp", "pdf", "trace", "zip", "gz", "tar"}
+SESSION_KINDS = {"claude_job": "cj", "claude_worktree": "cw", "codex_worktree": "xw",
+                 "codex_artifacts": "xa", "tmp": "tm"}
+WORKTREE_KINDS = ("claude_worktree", "codex_worktree")
+SESSION_PENDING = None         # пункты session_act (только внутри session_action)
+SESSION_THREADS = 6
+
+
+def _cfg_number(key, default, minimum=0):
+    v = CFG.get(key)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < minimum:
+        return default
+    return v
+
+
+def session_idle_hours():
+    return _cfg_number("session_idle_hours", SESSION_IDLE_HOURS, 1)
+
+
+def session_scan_hours():
+    return _cfg_number("session_scan_hours", SESSION_SCAN_HOURS, 1)
+
+
+def backup_days():
+    return _cfg_number("backup_days", BACKUP_DAYS, 1)
+
+
+def clean_title(text, limit=72):
+    """Первая содержательная строка заголовка/запроса (у Codex title — весь запрос)."""
+    if not isinstance(text, str):
+        return ""
+    if "## My request:" in text:
+        text = text.split("## My request:", 1)[1]
+    for line in text.splitlines():
+        line = re.sub(r"&#x20;|\\+$", "", line)
+        line = re.sub(r"^[#>*\-\s]+", "", line).strip(" *`")
+        if not line or line.lower().startswith(("files mentioned", "image attachment", "distinguish instructions")):
+            continue
+        return line if len(line) <= limit else line[:limit - 1].rstrip() + "…"
+    return ""
+
+
+def _sqlite_uri(path, mode):
+    return "file:" + path.replace("%", "%25").replace("?", "%3f").replace("#", "%23") + "?" + mode
+
+
+def codex_threads():
+    """{тред: {"title", "cwd", "updated"}} — из ~/.codex/state_*.sqlite, ТОЛЬКО
+    чтение (mode=ro, при неудаче immutable=1), запасной путь — session_index.jsonl.
+    Ошибка — {} (тогда показываем thread-id). Сами файлы Codex движок не меняет."""
+    out = {}
+
+    def num(p):
+        m = re.search(r"_(\d+)\.sqlite$", p)
+        return int(m.group(1)) if m else -1
+    dbs = sorted(glob.glob(os.path.join(glob.escape(CODEX_HOME), "state_*.sqlite")), key=num)
+    if dbs:
+        try:
+            import sqlite3
+        except ImportError:
+            sqlite3 = None
+        for mode in ("mode=ro", "immutable=1"):
+            if sqlite3 is None:
+                break
+            try:
+                con = sqlite3.connect(_sqlite_uri(dbs[-1], mode), uri=True, timeout=1)
+                try:
+                    cols = {r[1] for r in con.execute("pragma table_info(threads)")}
+                    name = "name" if "name" in cols else "''"
+                    rows = con.execute(f"select id, {name}, title, cwd, updated_at from threads").fetchall()
+                finally:
+                    con.close()
+            except Exception:
+                continue
+            for tid, nm, title, cwd, upd in rows:
+                if isinstance(tid, str):
+                    out[tid] = {"title": clean_title(nm) or clean_title(title),
+                                "cwd": cwd if isinstance(cwd, str) else None,
+                                "updated": upd if isinstance(upd, (int, float)) else None}
+            return out
+    try:
+        with open(os.path.join(CODEX_HOME, "session_index.jsonl"), encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(d, dict) and isinstance(d.get("id"), str):
+                    out[d["id"]] = {"title": clean_title(d.get("thread_name")), "cwd": None, "updated": None}
+    except OSError:
+        pass
+    return out
+
+
+def tree_activity(path, now=None, limit=ACTIVITY_LIMIT, seconds=ACTIVITY_SECONDS, files=None):
+    """Последняя активность под path: max(mtime, ctime, birthtime) по всем записям,
+    время из будущего не в счёт (activity_time). В пересобираемых кэшах и .git —
+    только каталоги (в них сборка создаёт и переименовывает файлы). None — не
+    уложились в бюджет, нет прав или другой том: такая сессия не предлагается.
+    files — список, куда сложить (путь, размер, mtime) обычных файлов вне кэшей."""
+    now = time.time() if now is None else now
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    newest = activity_time(st, now)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        if files is not None and stat.S_ISREG(st.st_mode):
+            files.append((path, st.st_size))
+        return newest
+    deadline = time.monotonic() + seconds
+    stack, seen = [(path, False)], 0
+    while stack:
+        cur, in_cache = stack.pop()
+        try:
+            it = os.scandir(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            if cur == path:
+                return None
+            continue
+        except OSError:
+            return None
+        with it:
+            for e in it:
+                seen += 1
+                if seen > limit or time.monotonic() > deadline:
+                    return None
+                try:
+                    is_dir = e.is_dir(follow_symlinks=False)
+                    if in_cache and not is_dir:
+                        continue
+                    est = e.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return None
+                if est.st_dev != st.st_dev:
+                    return None
+                newest = max(newest, activity_time(est, now))
+                if is_dir:
+                    stack.append((e.path, in_cache or e.name in REBUILD_DIRS or e.name == ".git"))
+                elif files is not None and not in_cache and stat.S_ISREG(est.st_mode):
+                    files.append((e.path, est.st_size))
+    return newest
+
+
+def _ext(path):
+    return os.path.splitext(path)[1].lower().lstrip(".")
+
+
+def copy_coverage(files, budget):
+    """Что из файлов уйдёт в бэкап: (байт в копии, байт без копии)."""
+    copied = left = 0
+    for _p, size in files:
+        if _ext(_p) in TEXT_EXTS and copied + size <= budget:
+            copied += size
+        else:
+            left += size
+    return copied, left
+
+
+def _git_lines(args, cwd, timeout=60):
+    out = run(["git", "-C", cwd, "-c", "core.fsmonitor=false", "--no-optional-locks"] + args, timeout=timeout)
+    return None if out is None else [l for l in out.splitlines() if l.strip()]
+
+
+def worktree_repo(wt):
+    g = git_dir(wt)
+    if g and "/.git/worktrees/" in g:
+        return os.path.realpath(g.split("/.git/worktrees/")[0])
+    return None
+
+
+def worktree_git_facts(wt):
+    """git-ответы о воркtree: dirty (число строк status), head, branch, pushed
+    (HEAD есть в удалённой ветке или влит в main/master), remote_github.
+    Любой None — git не ответил (= неизвестно = целиком нельзя)."""
+    status = _git_lines(["status", "--porcelain", "--untracked-files=normal"], wt)
+    head = _git_lines(["rev-parse", "HEAD"], wt)
+    branch = run(["git", "-C", wt, "symbolic-ref", "--short", "-q", "HEAD"], timeout=30)
+    remote = _git_lines(["branch", "-r", "--contains", "HEAD"], wt)
+    pushed = None
+    if remote is not None:
+        pushed = bool([r for r in remote if "->" not in r] or remote)
+        if not pushed:
+            for ref in ("main", "master", "origin/main", "origin/master"):
+                ok = run(["git", "-C", wt, "rev-parse", "--verify", "-q", ref], timeout=30)
+                if ok and run(["git", "-C", wt, "merge-base", "--is-ancestor", "HEAD", ref], timeout=30) is not None:
+                    pushed = True
+                    break
+    urls = _git_lines(["remote", "-v"], wt) or []
+    return {"dirty": None if status is None else len(status),
+            "head": head[0] if head else None,
+            "branch": (branch or "").strip() or None,
+            "pushed": pushed,
+            "github": any("github.com" in u for u in urls)}
+
+
+def ignored_keepers(wt, limit_bytes):
+    """Игнорируемые git файлы, которые не кэш (.env, локальные настройки):
+    `git worktree remove` удалит их молча, поэтому они идут в бэкап.
+    (список путей, байт) или None — git не ответил / не уложились."""
+    out = run(["git", "-C", wt, "-c", "core.fsmonitor=false", "--no-optional-locks", "ls-files", "-z",
+               "--others", "--ignored", "--exclude-standard", "--directory"], timeout=60)
+    if out is None:
+        return None
+    paths, total = [], 0
+    for rel in [r for r in out.split("\0") if r]:
+        if any(part in REBUILD_DIRS for part in rel.rstrip("/").split("/")):
+            continue
+        full = os.path.join(wt, rel.rstrip("/"))
+        if os.path.islink(full):
+            continue
+        if os.path.isdir(full):
+            for cur, dirs, files in os.walk(full):
+                dirs[:] = [d for d in dirs if d not in REBUILD_DIRS and d != ".git"
+                           and not os.path.islink(os.path.join(cur, d))]
+                for f in files:
+                    fp = os.path.join(cur, f)
+                    try:
+                        st = os.lstat(fp)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        paths.append(fp)
+                        total += st.st_size
+                if len(paths) > BACKUP_MAX_FILES or total > limit_bytes * 4:
+                    return paths, total
+        else:
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                paths.append(full)
+                total += st.st_size
+    return paths, total
+
+
+def untracked_files(wt):
+    out = run(["git", "-C", wt, "-c", "core.fsmonitor=false", "--no-optional-locks", "ls-files", "-z",
+               "--others", "--exclude-standard"], timeout=60)
+    if out is None:
+        return None
+    return [os.path.join(wt, r) for r in out.split("\0") if r]
+
+
+WORKTREE_CACHE_GLOBS = (".build", "Packages/*/.build", "node_modules", "*/node_modules", "*/*/node_modules")
+
+
+def worktree_cache_parts(wt):
+    found = []
+    for g in WORKTREE_CACHE_GLOBS:
+        for c in glob.glob(os.path.join(glob.escape(wt), g)):
+            if os.path.isdir(c) and not os.path.islink(c) and permitted(c):
+                found.append(os.path.realpath(c))
+    # вложенные (node_modules внутри node_modules) не дублировать
+    found = sorted(set(found))
+    return [c for c in found if not any(c.startswith(o + "/") for o in found if o != c)]
+
+
+class SessionScan:
+    """Общие факты одного прохода: процессы, транскрипты, треды Codex, задачи."""
+
+    def __init__(self, now=None, live=None, budget=SESSION_SCAN_BUDGET):
+        self.now = now or time.time()
+        self.live = live or Live()
+        self.idle_need = session_idle_hours() * HOUR
+        self.index = session_index(now=self.now, window=self.idle_need)
+        self.threads = codex_threads()
+        self.jobs = load_jobs()
+        self.deadline = time.monotonic() + budget
+        self.backup_limit = _cfg_number("backup_untracked_mb", BACKUP_UNTRACKED_MB) * MB
+        self.artifact_limit = _cfg_number("backup_artifacts_mb", BACKUP_ARTIFACTS_MB) * MB
+        self.state = _read_json(SESSIONS_STATE, {})
+
+    def late(self):
+        return time.monotonic() > self.deadline
+
+    def procs_state(self, paths):
+        if not self.live.ps_ok or not self.live.lsof_ok:
+            return "unknown"
+        for p in paths:
+            if self.live.busy(p) or self.live.cmd_mentions(os.path.realpath(p)):
+                return "bad"
+        return "ok"
+
+    def transcript_ts(self, folder=None, ids=()):
+        """Время последнего касания транскрипта сессии за порог; None — не трогали;
+        неполный индекс — «сейчас» (держать)."""
+        if not self.index.get("complete", False):
+            return self.now
+        best = None
+        if folder:
+            best = session_warm_in(self.index, folder)
+        for i in ids:
+            ts = self.index.get("ids", {}).get(i)
+            if ts:
+                best = max(best or 0, ts)
+        return best
+
+    def thread_for_cwd(self, root):
+        best = None
+        for tid, t in self.threads.items():
+            cwd = t.get("cwd")
+            if cwd and (cwd == root or cwd.startswith(root + "/")):
+                if best is None or (t.get("updated") or 0) > (best[1].get("updated") or 0):
+                    best = (tid, t)
+        return best
+
+
+def _part(path, cat, size, copy):
+    return {"path": path, "cat": cat, "bytes": int(size), "copy": copy}
+
+
+def _ident(path):
+    try:
+        return list(identity(os.lstat(path)))
+    except OSError:
+        return None
+
+
+def _finish(sc, s, activity_paths, extra_ts=()):
+    """Общая часть: активность, процессы, итоговые флаги и отпечаток."""
+    now = sc.now
+    last = None
+    unknown = False
+    for p in activity_paths:
+        ts = tree_activity(p, now)
+        if ts is None:
+            unknown = True
+        else:
+            last = max(last or 0, ts)
+    for ts in extra_ts:
+        if ts is not None and ts <= now + FUTURE_SLACK:
+            last = max(last or 0, ts)
+    s["last_activity"] = None if unknown else last
+    s["idle_s"] = None if s["last_activity"] is None else max(0, int(now - s["last_activity"]))
+    s["checks"]["procs"] = sc.procs_state(s["paths"])
+    if CURRENT_JOB and any(p == CURRENT_JOB or p.startswith(CURRENT_JOB + "/") for p in s["paths"]):
+        s["checks"]["procs"] = "bad"   # задача, в которой запущен сам движок
+    blockers = s["blockers"]
+    if unknown:
+        blockers.insert(0, {"code": "unchecked", "text": "не удалось проверить активность (обход не уложился)"})
+    if s["checks"]["procs"] == "bad":
+        blockers.insert(0, {"code": "busy", "text": "её держит или упоминает живой процесс"})
+    elif s["checks"]["procs"] == "unknown":
+        blockers.insert(0, {"code": "unchecked", "text": "не удалось проверить процессы"})
+    pinned = any(p == q or p.startswith(q + "/") for p in s["paths"] for q in PIN_PATHS) or \
+        (s["kind"] == "claude_job" and s.get("job") in PIN_JOBS)
+    s["pinned"] = pinned
+    s["inactive"] = bool(s["idle_s"] is not None and s["idle_s"] >= sc.idle_need
+                         and s["checks"]["procs"] == "ok")
+    cache = [p for p in s["parts"] if p["cat"] == "cache"]
+    s["cache_bytes"] = sum(p["bytes"] for p in cache)
+    whole_blockers = [b for b in blockers if b["code"] not in ("unchecked", "busy")]
+    s["whole_reason"] = "; ".join(b["text"] for b in whole_blockers) or None
+    s["can_cache"] = bool(s["inactive"] and not pinned and cache)
+    s["can_whole"] = bool(s["inactive"] and not pinned and not whole_blockers and s.get("whole_bytes", 0) > 0)
+    s["freeable"] = s["whole_bytes"] if s["can_whole"] else (s["cache_bytes"] if s["can_cache"] else 0)
+    fp = {"kind": s["kind"], "paths": s["paths"],
+          "parts": sorted((p["path"], tuple(_ident(p["path"]) or ())) for p in s["parts"]),
+          "activity": int(s["last_activity"] or 0) // 60, "git": s.get("git_key")}
+    s["fingerprint"] = hashlib.sha1(json.dumps(fp, sort_keys=True, default=list).encode()).hexdigest()[:16]
+    s["fp_detail"] = {"activity": fp["activity"], "parts": hashlib.sha1(repr(fp["parts"]).encode()).hexdigest()[:8],
+                      "git": s.get("git_key")}
+    kept = (sc.state.get("kept") or {}).get(s["id"])
+    s["kept"] = bool(isinstance(kept, dict) and kept.get("fp") == s["fingerprint"]
+                     and now - kept.get("ts", 0) < SESSION_KEEP_FORGET)
+    s["offered"] = bool(s["inactive"] and not pinned and not s["kept"] and s["size"] >= SESSION_SHOW_MIN)
+    return s
+
+
+def _base(kind, key, root, agent, name, project, paths=None, title=""):
+    sid = SESSION_KINDS[kind] + "-" + (key if re.match(r"^[0-9a-f]{8}$", key or "")
+                                       else hashlib.sha1(key.encode()).hexdigest()[:10])
+    return {"id": sid, "kind": kind, "agent": agent, "name": name, "title": title, "project": project,
+            "root": root, "paths": paths or [root], "parts": [], "blockers": [],
+            "checks": {"procs": "unknown", "clean": "na", "pushed": "na"}, "size": 0, "whole_bytes": 0}
+
+
+def inspect_worktree(sc, kind, wt, repo=None):
+    """Воркtree Claude или Codex. Целиком — только чистый (git status пуст) и
+    выгруженный (HEAD в удалённой ветке или влит в main); иначе только кэши."""
+    wt = os.path.realpath(wt)
+    if not os.path.isfile(os.path.join(wt, ".git")):
+        return None   # не связанный воркtree (основной чекаут или мусор) — не наше
+    repo = repo or worktree_repo(wt)
+    if kind == "codex_worktree":
+        name, project, agent = os.path.basename(os.path.dirname(wt)), os.path.basename(wt), "Codex"
+    else:
+        name, project, agent = os.path.basename(wt), os.path.basename(repo or os.path.dirname(wt)), "Claude"
+    th = sc.thread_for_cwd(wt)
+    title = th[1].get("title") if th else ""
+    if not title:
+        for jid, job in sc.jobs.items():
+            if job.get("cwd") and (job["cwd"] == wt or job["cwd"].startswith(wt + "/")):
+                title = job.get("name") or ""
+    s = _base(kind, wt, wt, agent, name, project, title=title)
+    s["repo"] = repo
+    for c in worktree_cache_parts(wt):
+        s["parts"].append(_part(c, "cache", du(c, timeout=60), "rebuild"))
+    s["size"] = du(wt, timeout=120)
+    s["whole_bytes"] = s["size"]
+    s["parts"].append(_part(wt, "worktree", s["size"], "git"))
+    facts = worktree_git_facts(wt) if not sc.late() else {"dirty": None, "pushed": None, "head": None,
+                                                           "branch": None, "github": False}
+    s["git"] = facts
+    s["git_key"] = [facts.get("head"), facts.get("dirty"), facts.get("pushed")]
+    if facts["dirty"] is None:
+        s["checks"]["clean"] = "unknown"
+        s["blockers"].append({"code": "git_unknown", "text": "git не ответил"})
+    elif facts["dirty"]:
+        s["checks"]["clean"] = "bad"
+        s["blockers"].append({"code": "dirty", "n": facts["dirty"],
+                              "text": f"{facts['dirty']} {plural(facts['dirty'], 'незакоммиченный файл', 'незакоммиченных файла', 'незакоммиченных файлов')}"})
+    else:
+        s["checks"]["clean"] = "ok"
+    if facts["pushed"] is None:
+        s["checks"]["pushed"] = "unknown"
+        if facts["dirty"] is not None:
+            s["blockers"].append({"code": "git_unknown", "text": "git не ответил"})
+    elif not facts["pushed"]:
+        s["checks"]["pushed"] = "bad"
+        s["blockers"].append({"code": "unpushed", "github": facts["github"],
+                              "text": "коммит не на GitHub" if facts["github"] else "коммит не выгружен на remote"})
+    else:
+        s["checks"]["pushed"] = "ok"
+    if not s["blockers"]:
+        keep = ignored_keepers(wt, sc.backup_limit)
+        if keep is None or keep[1] > sc.backup_limit:
+            s["blockers"].append({"code": "ignored_big",
+                                  "text": f"игнорируемых файлов (не кэш) больше {fmt(sc.backup_limit)} — без копии не удаляю"})
+    # Активность git — коммиты и переключения (HEAD, logs/HEAD). index не в счёт:
+    # его mtime обновляет любой `git status` без --no-optional-locks (IDE,
+    # другие агенты) — это не работа. Правки видны по самим файлам (ctime).
+    g = git_dir(wt)
+    stamps = [sc.transcript_ts(folder=wt)]
+    for p in ([os.path.join(g, "HEAD"), os.path.join(g, "logs", "HEAD")] if g else []):
+        try:
+            stamps.append(activity_time(os.lstat(p), sc.now))
+        except OSError:
+            pass
+    if th and th[1].get("updated"):
+        stamps.append(th[1]["updated"])
+    return _finish(sc, s, [wt], stamps)
+
+
+def plural(n, one, few, many):
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
+def inspect_job(sc, jid, job):
+    """Фоновая задача Claude: tmp (кэши сборки — без вопросов о данных, остальное — данные)."""
+    root = job["dir"]
+    tmp = os.path.join(root, "tmp")
+    if not os.path.isdir(tmp) or os.path.islink(tmp):
+        return None
+    name = job.get("name") or jid
+    project = os.path.basename(job.get("cwd") or "") or "—"
+    s = _base("claude_job", jid, root, "Claude", name, project, paths=[tmp])
+    s["job"], s["job_state"] = jid, job.get("state")
+    caches = job_tmp_caches(tmp)
+    for c in caches:
+        s["parts"].append(_part(c, "cache", du(c, timeout=60), "rebuild"))
+    s["size"] = du(tmp, timeout=120)
+    files = []
+    if s["size"]:
+        tree_activity(tmp, sc.now, files=files)
+        cache_set = tuple(c + "/" for c in caches)
+        files = [f for f in files if not f[0].startswith(cache_set)]
+    copied, left = copy_coverage(files, sc.artifact_limit)
+    data_bytes = max(0, s["size"] - sum(p["bytes"] for p in s["parts"]))
+    s["parts"].append(_part(tmp, "data", data_bytes, "full" if not left else ("none" if not copied else "partial")))
+    s["whole_bytes"] = s["size"]
+    if not job.get("terminal"):
+        st = job.get("state") or "без статуса"
+        s["blockers"].append({"code": "job_open", "state": st,
+                              "text": f"задача не завершена ({st})" if job.get("alive") is False
+                              else f"сессия задачи открыта ({st})"})
+    if job.get("alive"):
+        s["checks"]["procs"] = "bad"
+    if unsaved_git_work(tmp, skip=caches):
+        s["blockers"].append({"code": "git_in_tmp", "text": "в tmp есть несохранённая работа в git"})
+    # Только по id сессии задачи: cwd задачи часто — домашняя папка, и «папка»
+    # совпала бы с любой сессией на машине.
+    stamps = [sc.transcript_ts(ids=job.get("sessions") or ())]
+    try:
+        stamps.append(activity_time(os.lstat(os.path.join(root, "state.json")), sc.now))
+    except OSError:
+        pass
+    out = _finish(sc, s, [tmp], stamps)
+    if job.get("alive") and out["checks"]["procs"] == "ok":
+        out["checks"]["procs"] = "bad"
+        out["inactive"] = out["can_cache"] = out["can_whole"] = out["offered"] = False
+        out["freeable"] = 0
+    return out
+
+
+def inspect_artifacts(sc, tid, dirs):
+    """Артефакты треда Codex (visualizations): данные; текст — в архив, медиа — без копии."""
+    th = sc.threads.get(tid) or {}
+    project = os.path.basename(th.get("cwd") or "") or "—"
+    dirs = sorted(os.path.realpath(d) for d in dirs)
+    s = _base("codex_artifacts", tid, dirs[0], "Codex", th.get("title") or tid, project, paths=dirs,
+              title=th.get("title") or "")
+    s["thread"] = tid
+    for d in dirs:
+        files = []
+        tree_activity(d, sc.now, files=files)
+        copied, left = copy_coverage(files, sc.artifact_limit)
+        s["parts"].append(_part(d, "data", du(d, timeout=60),
+                                "full" if not left else ("none" if not copied else "partial")))
+    s["size"] = s["whole_bytes"] = sum(p["bytes"] for p in s["parts"])
+    stamps = [sc.transcript_ts(ids=[tid]), th.get("updated")]
+    return _finish(sc, s, dirs, stamps)
+
+
+def tmp_entries(sc):
+    """Верхние записи /private/tmp, которые вообще можно удалить: [(путь, байт)]."""
+    out = []
+    try:
+        entries = list(os.scandir(SHARED_TMP))
+    except OSError:
+        return out
+    for e in entries:
+        p = os.path.join(SHARED_TMP, e.name)
+        if e.is_symlink() or not permitted(p) or not second_key(p):
+            continue
+        size = du(p, timeout=60)
+        out.append((p, size))
+    return out
+
+
+def _tmp_parts(path, size):
+    """Части записи /private/tmp: пересобираемое — кэш, остальное — данные."""
+    if os.path.isdir(path) and is_tmp_build_root(path):
+        return [_part(c, "cache", du(c, timeout=60), "rebuild") for c in tmp_build_parts(path)] + \
+            [_part(path, "data", 0, "full")]
+    files = []
+    tree_activity(path, files=files)
+    copied, left = copy_coverage(files, _cfg_number("backup_artifacts_mb", BACKUP_ARTIFACTS_MB) * MB)
+    return [_part(path, "data", size, "full" if not left else ("none" if not copied else "partial"))]
+
+
+def tmp_owner(name, tokens):
+    """Сессия-владелец записи /private/tmp по имени: имя воркtree (от 6 знаков) или id задачи."""
+    low = name.lower()
+    for token, sid in tokens:
+        if re.search(r"(^|[^a-z0-9])" + re.escape(token) + r"($|[^a-z0-9])", low):
+            return sid
+    return None
+
+
+def inspect_tmp(sc, path, size):
+    name = os.path.basename(path)
+    s = _base("tmp", path, path, "", name, "—")
+    s["parts"] = _tmp_parts(path, size)
+    if s["parts"] and s["parts"][-1]["cat"] == "data" and s["parts"][-1]["bytes"] == 0:
+        s["parts"][-1]["bytes"] = max(0, size - sum(p["bytes"] for p in s["parts"] if p["cat"] == "cache"))
+    s["size"] = s["whole_bytes"] = size
+    if os.path.isdir(path) and unsaved_git_work(path, skip=tmp_build_parts(path)):
+        s["blockers"].append({"code": "git_in_tmp", "text": "внутри несохранённая работа в git"})
+    return _finish(sc, s, [path])
+
+
+def attach_tmp(sc, s, entries):
+    """Записи /private/tmp этой сессии — её части (та же проверка активности)."""
+    for path, size in entries:
+        parts = _tmp_parts(path, size)
+        for p in parts:
+            if p["cat"] == "data" and p["bytes"] == 0:
+                p["bytes"] = max(0, size - sum(q["bytes"] for q in parts if q["cat"] == "cache"))
+            s["parts"].append(p)
+        s["paths"].append(path)
+        s["size"] += size
+        if s["kind"] not in WORKTREE_KINDS:
+            s["whole_bytes"] += size
+        ts = tree_activity(path, sc.now)
+        if ts is None or (s["last_activity"] is not None and ts > s["last_activity"]):
+            s["last_activity"] = ts if ts is not None else None
+    return s
+
+
+def _refinish_with_tmp(sc, s, entries):
+    """Сессия + её записи /private/tmp: активность, процессы и флаги заново."""
+    known = s["last_activity"] is not None
+    attach_tmp(sc, s, entries)
+    s["blockers"] = [b for b in s["blockers"] if b["code"] not in ("busy", "unchecked")]
+    last = s["last_activity"] if known else None
+    _finish(sc, s, [], [last] if last else [])
+    if last is None:
+        s["blockers"].insert(0, {"code": "unchecked", "text": "не удалось проверить активность (обход не уложился)"})
+        s["last_activity"] = s["idle_s"] = None
+        s["inactive"] = s["can_cache"] = s["can_whole"] = s["offered"] = False
+        s["freeable"] = 0
+    return s
+
+
+def session_candidates(sc):
+    """[(вид, аргументы)] всех сессий на машине — без проверок."""
+    out = []
+    for jid, job in sorted(sc.jobs.items()):
+        if os.path.isdir(os.path.join(job["dir"], "tmp")):
+            out.append(("claude_job", (jid, job)))
+    for repo in repo_roots():
+        for wt in worktrees(repo):
+            out.append(("claude_worktree", (wt, repo)))
+    for wt in sorted(glob.glob(os.path.join(glob.escape(CODEX_WT), "*", "*"))):
+        if os.path.isdir(wt) and not os.path.islink(wt) and os.path.isfile(os.path.join(wt, ".git")):
+            out.append(("codex_worktree", (wt, None)))
+    threads = {}
+    for d in sorted(glob.glob(os.path.join(glob.escape(CODEX_VIS), "*", "*", "*", "*"))):
+        if os.path.isdir(d) and not os.path.islink(d):
+            threads.setdefault(os.path.basename(d), []).append(d)
+    for tid, dirs in sorted(threads.items()):
+        out.append(("codex_artifacts", (tid, dirs)))
+    return out
+
+
+def _inspect(sc, kind, args):
+    if kind == "claude_job":
+        return inspect_job(sc, *args)
+    if kind in WORKTREE_KINDS:
+        wt, repo = args
+        return inspect_worktree(sc, kind, wt, repo)
+    if kind == "codex_artifacts":
+        return inspect_artifacts(sc, *args)
+    return None
+
+
+def _unchecked(kind, args):
+    root = args[0] if kind != "claude_job" else args[1]["dir"]
+    s = _base(kind, args[0] if kind != "claude_job" else args[0], root if isinstance(root, str) else str(root),
+              "Codex" if kind.startswith("codex") else "Claude", os.path.basename(str(args[0])), "—")
+    s.update(last_activity=None, idle_s=None, inactive=False, can_cache=False, can_whole=False, offered=False,
+             pinned=False, kept=False, freeable=0, cache_bytes=0, fingerprint="", whole_reason="не проверена: кончилось время")
+    s["blockers"] = [{"code": "unchecked", "text": "не проверена: кончилось время прохода"}]
+    return s
+
+
+def scan_sessions(now=None, live=None, budget=SESSION_SCAN_BUDGET, only_ids=None):
+    """Полный инвентарь сессий. Только читает (du, git, lsof, транскрипты, sqlite ro)."""
+    sc = SessionScan(now=now, live=live, budget=budget)
+    cands = session_candidates(sc)
+    sessions, tokens = [], []
+    if only_ids is not None:
+        cands = [(k, a) for k, a in cands if _base(k, a[0], str(a[0]), "", "", "")["id"] in only_ids]
+
+    def one(kind, args):
+        if sc.late():
+            return _unchecked(kind, args)
+        try:
+            return _inspect(sc, kind, args)
+        except Exception as exc:   # одна сломанная сессия не срывает остальные
+            s = _unchecked(kind, args)
+            s["blockers"] = [{"code": "unchecked", "text": f"ошибка проверки: {type(exc).__name__}"}]
+            return s
+    # du, git и обход ждут диск — несколько сессий одновременно (порядок сохраняется).
+    with ThreadPoolExecutor(max_workers=SESSION_THREADS) as pool:
+        for s in pool.map(lambda ka: one(*ka), cands):
+            if s:
+                sessions.append(s)
+    # Привязка /private/tmp: по имени воркtree (от 6 знаков) или id задачи.
+    for s in sessions:
+        if s["kind"] in WORKTREE_KINDS and len(s["name"]) >= 6:
+            tokens.append((s["name"].lower(), s["id"]))
+        if s["kind"] == "claude_job":
+            tokens.append((s["job"], s["id"]))
+    tokens.sort(key=lambda t: -len(t[0]))
+    by_id = {s["id"]: s for s in sessions}
+    if not sc.late():
+        owned = {}
+        orphans = []
+        for path, size in tmp_entries(sc):
+            owner = tmp_owner(os.path.basename(path), tokens)
+            if owner and owner in by_id:
+                owned.setdefault(owner, []).append((path, size))
+            elif size >= TMP_SESSION_MIN:
+                orphans.append((path, size))
+        for sid, entries in owned.items():
+            _refinish_with_tmp(sc, by_id[sid], entries)
+        for path, size in orphans:
+            if only_ids is not None and _base("tmp", path, path, "", "", "")["id"] not in only_ids:
+                continue
+            if sc.late():
+                break
+            sessions.append(inspect_tmp(sc, path, size))
+    sessions.sort(key=lambda s: (not s.get("offered"), -s.get("freeable", 0), -s.get("size", 0), s["name"]))
+    return sessions, sc
+
+
+def backups_summary():
+    total = count = 0
+    oldest = None
+    for d in glob.glob(os.path.join(glob.escape(BACKUP_ROOT), "*", "*")):
+        if os.path.isdir(d) and not os.path.islink(d):
+            count += 1
+            total += du(d, timeout=30)
+            day = os.path.basename(os.path.dirname(d))
+            oldest = day if oldest is None or day < oldest else oldest
+    return {"bytes": total, "count": count, "oldest": oldest, "path": short(BACKUP_ROOT), "days": backup_days()}
+
+
+def prune_backups(now=None):
+    """Бэкапы старше backup_days — удалить (только свои папки <гггг-мм-дд> в BACKUP_ROOT)."""
+    now = now or time.time()
+    cutoff = dt.date.fromtimestamp(now - backup_days() * DAY).isoformat()
+    removed = []
+    root = os.path.realpath(BACKUP_ROOT)
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return removed
+    for n in names:
+        p = os.path.join(root, n)
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", n) or n >= cutoff:
+            continue
+        if os.path.islink(p) or not os.path.isdir(p) or os.path.realpath(p) != p:
+            continue
+        try:
+            shutil.rmtree(p)
+            removed.append(n)
+        except OSError:
+            pass
+    return removed
+
+
+def _public(s):
+    return {k: v for k, v in s.items() if k not in ("fp_detail",)}
+
+
+def write_sessions(sessions, sc, events=None):
+    data = {"scan_id": uuid.uuid4().hex[:12], "updated_epoch": int(time.time()),
+            "idle_hours": session_idle_hours(), "scan_hours": session_scan_hours(),
+            "sessions": [_public(s) for s in sessions],
+            "offered_bytes": sum(s.get("freeable", 0) for s in sessions if s.get("offered")),
+            "backups": backups_summary(), "events": events or []}
+    _write_atomic(SESSIONS_FILE, json.dumps(data, ensure_ascii=False))
+    return data
+
+
+def session_event(s):
+    hours = int((s.get("idle_s") or 0) // HOUR)
+    return f"EVENT SESSION: {s['name']} {fmt(s.get('freeable') or s.get('size', 0))}, неактивна {hours} ч (id {s['id']})"
+
+
+def announce_sessions(sessions, quiet=False):
+    """Новые неактивные сессии → строки EVENT SESSION (один раз на отпечаток)."""
+    st = _read_json(SESSIONS_STATE, {})
+    seen = st.get("announced") if isinstance(st.get("announced"), dict) else {}
+    events, fresh = [], {}
+    for s in sessions:
+        if not s.get("offered") or not s.get("freeable"):
+            continue
+        fresh[s["id"]] = s["fingerprint"]
+        if seen.get(s["id"]) != s["fingerprint"]:
+            line = session_event(s)
+            events.append(line)
+            if not quiet:
+                print(line, flush=True)
+    st["announced"] = fresh
+
+    def keep(fresh_state):
+        fresh_state["announced"] = fresh
+    _update_sessions_state(keep)
+    return events
+
+
+def _update_sessions_state(fn):
+    lock = os.path.join(STATE_DIR, "sessions-state.lock")
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(lock, "a+") as fh:
+        try:
+            import fcntl
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            pass
+        st = _read_json(SESSIONS_STATE, {})
+        if not isinstance(st, dict):
+            st = {}
+        fn(st)
+        _write_atomic(SESSIONS_STATE, json.dumps(st, ensure_ascii=False))
+
+
+def sessions_lines(data, show_all=False):
+    ss = data["sessions"]
+    offered = [s for s in ss if s.get("offered")]
+    out = [f"Неактивные сессии (порог {data['idle_hours']:g} ч) · освободится {fmt(data['offered_bytes'])}"
+           f" · бэкапы {fmt(data['backups']['bytes'])} ({data['backups']['count']}, хранятся {data['backups']['days']:g} дн.)"]
+    mark = {"ok": "✓", "bad": "✗", "unknown": "?", "na": "—"}
+    for s in (ss if show_all else offered):
+        idle = "активность неизвестна" if s.get("idle_s") is None else f"нет активности {age(s['idle_s'])}"
+        agent = s.get("agent") or "ничья"
+        out.append(f"• {s['name']} — {agent} · {s.get('project') or '—'} · {idle} · {fmt(s['size'])}"
+                   + (f" · «{s['title']}»" if s.get("title") and s["title"] != s["name"] else ""))
+        c = s["checks"]
+        checks = [f"процессов нет {mark[c['procs']]}" if c["procs"] != "bad" else "процесс держит ✗"]
+        if c["clean"] != "na":
+            checks.append(f"чисто {mark[c['clean']]}")
+        if c["pushed"] != "na":
+            checks.append(f"на GitHub {mark[c['pushed']]}" if (s.get("git") or {}).get("github", True)
+                          else f"на remote {mark[c['pushed']]}")
+        out.append("    проверки: " + " · ".join(checks))
+        for p in s["parts"]:
+            label = {"cache": "кэш сборки — пересоберётся", "worktree": "воркtree целиком",
+                     "data": {"full": "данные — копия в бэкап", "partial": "данные — часть без копии",
+                              "none": "данные — без копии"}.get(p["copy"], "данные")}[p["cat"]]
+            out.append(f"      {fmt(p['bytes']):>9}  {label}: {short(p['path'])}")
+        if s.get("pinned"):
+            verdict = "закреплена — не спрашивать"
+        elif not s.get("inactive"):
+            verdict = "активна — не предлагается" + (f" ({s['whole_reason']})" if s.get("whole_reason") and s.get("idle_s") is None else "")
+        elif s["can_whole"]:
+            verdict = f"можно целиком ({fmt(s['whole_bytes'])})" + (f" или только кэш ({fmt(s['cache_bytes'])})" if s["can_cache"] else "")
+        else:
+            verdict = ("только кэш" + (f" ({fmt(s['cache_bytes'])})" if s["cache_bytes"] else " (кэша нет)")
+                       + ", целиком нельзя: " + (s.get("whole_reason") or "?"))
+        out.append(f"    {verdict}   [id {s['id']}]")
+    rest = len(ss) - len(offered)
+    if not show_all and rest:
+        out.append(f"Ещё {rest}: активны, закреплены, оставлены или мельче {fmt(SESSION_SHOW_MIN)} (--all — показать)")
+    return out
+
+
+def sessions_command(scan=False, dry_run=False, as_json=False, show_all=False, max_age=None):
+    """sessions: по умолчанию свежий файл (моложе max_age), иначе проход. --dry-run —
+    проход без записи (ни sessions.json, ни событий, ни чистки старых бэкапов)."""
+    data = _read_json(SESSIONS_FILE, {})
+    max_age = 10 * 60 if max_age is None else max_age
+    fresh = isinstance(data, dict) and isinstance(data.get("sessions"), list) and \
+        time.time() - data.get("updated_epoch", 0) < max_age and data.get("idle_hours") == session_idle_hours()
+    if scan or dry_run or not fresh:
+        sessions, sc = scan_sessions()
+        if dry_run:
+            data = {"scan_id": None, "updated_epoch": int(time.time()), "idle_hours": session_idle_hours(),
+                    "scan_hours": session_scan_hours(), "sessions": [_public(s) for s in sessions],
+                    "offered_bytes": sum(s.get("freeable", 0) for s in sessions if s.get("offered")),
+                    "backups": backups_summary(), "events": [session_event(s) for s in sessions
+                                                             if s.get("offered") and s.get("freeable")],
+                    "dry_run": True}
+        else:
+            prune_backups()
+            events = announce_sessions(sessions, quiet=as_json)
+            data = write_sessions(sessions, sc, events)
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=1))
+    else:
+        print("\n".join(sessions_lines(data, show_all=show_all)))
+        if data.get("dry_run"):
+            for line in data["events"]:
+                print(line)
+    return data
+
+
+SESSION_SCAN_KEY = "sessions_scan_epoch"
+
+
+def maybe_scan_sessions(state, now):
+    """Из watch: раз в session_scan_hours — инвентарь сессий и события (заранее,
+    независимо от свободного места). Новое крупное — уведомление."""
+    if os.environ.get("DISKCARE_NO_SESSION_SCAN"):
+        return None   # тесты watch: не обходить настоящие сессии машины
+    if now - state.get(SESSION_SCAN_KEY, 0) < session_scan_hours() * HOUR:
+        return None
+    state[SESSION_SCAN_KEY] = now
+    background_priority()
+    sessions, sc = scan_sessions(now=now)
+    prune_backups(now)
+    events = announce_sessions(sessions)
+    data = write_sessions(sessions, sc, events)
+    if events and data["offered_bytes"] >= GB and config().get("notify", True):
+        n = sum(1 for s in sessions if s.get("offered") and s.get("freeable"))
+        notify("Неактивные сессии агентов", f"{n} шт., освободится {fmt(data['offered_bytes'])} — откройте DiskPulse")
+    return data
+
+
+# --- Бэкап и восстановление -------------------------------------------------
+
+class BackupFailed(Exception):
+    pass
+
+
+def _tar_add(tar, path, arcname):
+    """Обычный файл без перехода по ссылкам (O_NOFOLLOW): содержимое — то, что лежит."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        info = tar.gettarinfo(arcname=arcname, fileobj=fh)
+        tar.addfile(info, fh)
+    return True
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _backup_dir(s, now):
+    day = dt.date.fromtimestamp(now).isoformat()
+    d = os.path.join(BACKUP_ROOT, day, s["id"])
+    if os.path.exists(d):
+        d += time.strftime("-%H%M%S", time.localtime(now))
+    os.makedirs(d, mode=0o700)
+    return d
+
+
+def _manifest_files(root, budget, tar, index, skip=()):
+    """Файлы данных: манифест (путь, размер, sha256 для ≤ 1 МБ); текст — в архив до
+    budget. Пересобираемые каталоги (skip, REBUILD_DIRS) — одной строкой, без копии."""
+    entries, used = [], 0
+    for cur, dirs, files in os.walk(root):
+        keep = []
+        for d in sorted(dirs):
+            full = os.path.join(cur, d)
+            if os.path.islink(full):
+                continue
+            if full in skip or d in REBUILD_DIRS or d == ".git":
+                entries.append({"rel": os.path.relpath(full, root), "dir": True, "rebuild": d != ".git"})
+                continue
+            keep.append(d)
+        dirs[:] = keep
+        for f in sorted(files) + [d for d in os.listdir(cur) if os.path.islink(os.path.join(cur, d))
+                                  and os.path.isdir(os.path.join(cur, d))]:
+            p = os.path.join(cur, f)
+            rel = os.path.relpath(p, root)
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                entries.append({"rel": rel, "link": os.readlink(p)})
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            e = {"rel": rel, "bytes": st.st_size}
+            if st.st_size <= BACKUP_HASH_MAX:
+                e["sha256"] = _sha256(p)
+            if _ext(p) in TEXT_EXTS and used + st.st_size <= budget:
+                if _tar_add(tar, p, f"{index}/{rel}"):
+                    e["archived"] = True
+                    used += st.st_size
+            entries.append(e)
+            if len(entries) > BACKUP_MAX_FILES:
+                raise BackupFailed("слишком много файлов для манифеста")
+    return entries, used
+
+
+def make_backup(s, action, now=None):
+    """Бэкап перед удалением. Кэши — только манифест; данные — манифест + текст в
+    архив; воркtree — манифест + git bundle неотправленных коммитов + git diff +
+    tar.gz неотслеживаемых (и игнорируемых не-кэш) файлов. Неудача — BackupFailed:
+    тогда ничего не удаляется."""
+    import tarfile
+    now = now or time.time()
+    try:
+        d = _backup_dir(s, now)
+    except OSError as exc:
+        raise BackupFailed(f"нет папки бэкапа: {exc.strerror or exc}") from exc
+    manifest = {"version": 1, "created": int(now), "action": action,
+                "session": {k: s.get(k) for k in ("id", "kind", "agent", "name", "title", "project", "root",
+                                                  "paths", "fingerprint")},
+                "parts": []}
+    try:
+        limit = _cfg_number("backup_artifacts_mb", BACKUP_ARTIFACTS_MB) * MB
+        ulimit = _cfg_number("backup_untracked_mb", BACKUP_UNTRACKED_MB) * MB
+        whole_wt = action == "whole" and s["kind"] in WORKTREE_KINDS
+        with tarfile.open(os.path.join(d, "data.tar.gz"), "w:gz") as tar:
+            for i, p in enumerate(s["parts"]):
+                entry = {"path": p["path"], "cat": p["cat"], "bytes": p["bytes"]}
+                if p["cat"] == "cache":
+                    entry["copy"] = "none"
+                    entry["why"] = "пересобираемый кэш — без копии"
+                elif p["cat"] == "worktree":
+                    if not whole_wt:
+                        continue
+                    entry["copy"] = "git"
+                elif action == "whole":
+                    if os.path.isdir(p["path"]) and not os.path.islink(p["path"]):
+                        skip = {q["path"] for q in s["parts"] if q["cat"] == "cache"}
+                        files, used = _manifest_files(p["path"], limit, tar, i, skip=skip)
+                        limit -= used
+                    else:
+                        st = os.lstat(p["path"])
+                        files = [{"rel": ".", "bytes": st.st_size}]
+                        if stat.S_ISREG(st.st_mode) and st.st_size <= BACKUP_HASH_MAX:
+                            files[0]["sha256"] = _sha256(p["path"])
+                        if _ext(p["path"]) in TEXT_EXTS and st.st_size <= limit and _tar_add(tar, p["path"], f"{i}/."):
+                            files[0]["archived"] = True
+                            limit -= st.st_size
+                    entry["files"] = files
+                    n_arch = sum(1 for f in files if f.get("archived"))
+                    entry["copy"] = "full" if n_arch == len([f for f in files if "bytes" in f]) else (
+                        "none" if not n_arch else "partial")
+                else:
+                    continue
+                manifest["parts"].append(entry)
+        if whole_wt:
+            manifest["git"] = _backup_worktree(s, d, ulimit)
+        _write_atomic(os.path.join(d, "manifest.json"), json.dumps(manifest, ensure_ascii=False, indent=1))
+        if not _read_json(os.path.join(d, "manifest.json"), {}):
+            raise BackupFailed("манифест не записался")
+    except BackupFailed:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+    except (OSError, ValueError, EOFError) as exc:
+        shutil.rmtree(d, ignore_errors=True)
+        raise BackupFailed(getattr(exc, "strerror", None) or str(exc) or type(exc).__name__) from exc
+    return d
+
+
+def _backup_worktree(s, d, ulimit):
+    import tarfile
+    wt, repo = s["root"], s.get("repo") or worktree_repo(s["root"])
+    if not repo:
+        raise BackupFailed("не найден основной репозиторий воркtree")
+    head = run(["git", "-C", wt, "rev-parse", "HEAD"], timeout=30)
+    if not head:
+        raise BackupFailed("git не ответил (HEAD)")
+    head = head.strip()
+    branch = (run(["git", "-C", wt, "symbolic-ref", "--short", "-q", "HEAD"], timeout=30) or "").strip() or None
+    info = {"repo": repo, "worktree": wt, "head": head, "branch": branch, "bundle": False, "patch": False,
+            "untracked": 0}
+    ahead = run(["git", "-C", wt, "rev-list", "HEAD", "--not", "--remotes"], timeout=60)
+    if ahead is None:
+        raise BackupFailed("git не ответил (rev-list)")
+    if ahead.strip():
+        rc = subprocess.run(["git", "-C", wt, "bundle", "create", os.path.join(d, "bundle.git"), "HEAD",
+                             "--not", "--remotes"], capture_output=True, text=True, timeout=300)
+        if rc.returncode != 0 or not os.path.getsize(os.path.join(d, "bundle.git")):
+            raise BackupFailed("git bundle не создался")
+        info["bundle"] = True
+    diff = subprocess.run(["git", "-C", wt, "-c", "core.fsmonitor=false", "--no-optional-locks", "diff", "HEAD",
+                           "--binary"], capture_output=True, timeout=120)
+    if diff.returncode != 0:
+        raise BackupFailed("git diff не ответил")
+    if diff.stdout:
+        with open(os.path.join(d, "diff.patch"), "wb") as fh:
+            fh.write(diff.stdout)
+        info["patch"] = True
+    untracked = untracked_files(wt)
+    keep = ignored_keepers(wt, ulimit)
+    if untracked is None or keep is None:
+        raise BackupFailed("git не ответил (неотслеживаемые файлы)")
+    files = sorted(set(untracked) | set(keep[0]))
+    total = 0
+    for f in files:
+        try:
+            total += os.lstat(f).st_size
+        except OSError:
+            pass
+    if total > ulimit:
+        raise BackupFailed(f"неотслеживаемых файлов {fmt(total)} — больше {fmt(ulimit)}")
+    if files:
+        with tarfile.open(os.path.join(d, "untracked.tar.gz"), "w:gz") as tar:
+            for f in files:
+                if os.path.islink(f) or not os.path.isfile(f):
+                    continue
+                _tar_add(tar, f, os.path.relpath(f, wt))
+                info["untracked"] += 1
+    return info
+
+
+def find_backup(sid):
+    best = None
+    for m in glob.glob(os.path.join(glob.escape(BACKUP_ROOT), "*", glob.escape(sid) + "*", "manifest.json")):
+        data = _read_json(m, {})
+        if (data.get("session") or {}).get("id") != sid:
+            continue
+        if best is None or data.get("created", 0) > best[1].get("created", 0):
+            best = (os.path.dirname(m), data)
+    return best
+
+
+def _safe_extract(tar, member, target_root, rel):
+    """Один файл из архива в target_root/rel: только обычный файл, только внутри,
+    существующее не перезаписывается, родители без ссылок."""
+    if not member.isfile() or rel.startswith("/") or ".." in rel.split("/"):
+        return "skip"
+    target = os.path.normpath(os.path.join(target_root, rel)) if rel != "." else target_root
+    if target != target_root and not target.startswith(target_root.rstrip("/") + "/"):
+        return "skip"
+    if os.path.lexists(target):
+        return "exists"
+    parent = os.path.dirname(target)
+    os.makedirs(parent, exist_ok=True)
+    if os.path.realpath(parent) != parent:
+        return "skip"
+    src = tar.extractfile(member)
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "wb") as out:
+        shutil.copyfileobj(src, out)
+    os.utime(target, (member.mtime, member.mtime))
+    return "ok"
+
+
+def restore_session(sid, dry_run=False):
+    """Вернуть то, что есть в бэкапе: воркtree (git worktree add + diff +
+    неотслеживаемые), текстовые данные (из архива, без перезаписи). Медиа без
+    копии и кэши — только в отчёте."""
+    import tarfile
+    found = find_backup(sid)
+    if not found:
+        raise Refused(f"Бэкапа сессии {sid} нет (хранятся {backup_days():g} дн.)")
+    d, m = found
+    out = {"ok": True, "backup": short(d), "session": (m.get("session") or {}).get("name"), "dry_run": dry_run,
+           "restored": [], "skipped": [], "no_copy": [], "rebuild": []}
+    parts = m.get("parts") or []
+    git = m.get("git")
+    for p in parts:
+        if p.get("cat") == "cache":
+            out["rebuild"].append(short(p["path"]))
+        for f in p.get("files") or []:
+            if "bytes" in f and not f.get("archived"):
+                out["no_copy"].append(short(os.path.join(p["path"], f["rel"])) if f["rel"] != "." else short(p["path"]))
+    if git:
+        wt, repo = git["worktree"], git["repo"]
+        if os.path.exists(wt):
+            out["skipped"].append(f"{short(wt)}: воркtree уже на месте")
+        elif dry_run:
+            out["restored"].append(f"{short(wt)}: git worktree add ({git.get('branch') or git['head'][:10]})")
+        else:
+            if git.get("bundle"):
+                if run(["git", "-C", repo, "fetch", "-q", os.path.join(d, "bundle.git"), "HEAD"], timeout=300) is None:
+                    raise Refused("git fetch из бэкапа не удался")
+            branch = git.get("branch")
+            args = ["git", "-C", repo, "worktree", "add"]
+            have_branch = branch and run(["git", "-C", repo, "show-ref", "--verify", "-q", "refs/heads/" + branch],
+                                         timeout=30) is not None
+            if branch and not have_branch:
+                run(["git", "-C", repo, "branch", branch, git["head"]], timeout=30)
+                have_branch = True
+            rc = subprocess.run(args + [wt, branch] if have_branch else args + ["--detach", wt, git["head"]],
+                                capture_output=True, text=True, timeout=600)
+            if rc.returncode != 0:
+                rc = subprocess.run(args + ["--detach", wt, git["head"]], capture_output=True, text=True, timeout=600)
+            if rc.returncode != 0:
+                raise Refused("git worktree add не удался: " + rc.stderr.strip()[:200])
+            out["restored"].append(f"{short(wt)}: воркtree ({branch or git['head'][:10]})")
+            if git.get("patch"):
+                ok = subprocess.run(["git", "-C", wt, "apply", "--binary", os.path.join(d, "diff.patch")],
+                                    capture_output=True, timeout=120).returncode == 0
+                (out["restored"] if ok else out["skipped"]).append(
+                    f"{short(wt)}: незакоммиченные правки" + ("" if ok else " — git apply не прошёл"))
+        ut = os.path.join(d, "untracked.tar.gz")
+        if os.path.exists(ut) and (os.path.isdir(wt) or dry_run):
+            with tarfile.open(ut, "r:gz") as tar:
+                for mem in tar.getmembers():
+                    if dry_run:
+                        out["restored"].append(short(os.path.join(wt, mem.name)))
+                        continue
+                    res = _safe_extract(tar, mem, os.path.realpath(wt), mem.name)
+                    (out["restored"] if res == "ok" else out["skipped"]).append(
+                        short(os.path.join(wt, mem.name)) + ("" if res == "ok" else f": {res}"))
+    arch = os.path.join(d, "data.tar.gz")
+    if os.path.exists(arch):
+        with tarfile.open(arch, "r:gz") as tar:
+            for mem in tar.getmembers():
+                idx, _, rel = mem.name.partition("/")
+                if not idx.isdigit() or int(idx) >= len(parts):
+                    continue
+                root = parts[int(idx)]["path"]
+                target = root if rel == "." else os.path.join(root, rel)
+                if dry_run:
+                    (out["skipped"] if os.path.lexists(target) else out["restored"]).append(
+                        short(target) + (": уже есть" if os.path.lexists(target) else ""))
+                    continue
+                if rel == ".":
+                    res = _safe_extract(tar, mem, os.path.dirname(root), os.path.basename(root))
+                else:
+                    os.makedirs(root, exist_ok=True)
+                    res = _safe_extract(tar, mem, os.path.realpath(root), rel)
+                (out["restored"] if res == "ok" else out["skipped"]).append(
+                    short(target) + ("" if res == "ok" else f": {res}"))
+    return out
+
+
+# --- Удаление по согласию -----------------------------------------------------
+
+def _fresh_session(s, live):
+    """Та же сессия, проверенная заново прямо сейчас (TOCTOU)."""
+    sc = SessionScan(live=live, budget=SESSION_SCAN_BUDGET)
+    kind = s["kind"]
+    if kind == "claude_job":
+        job = sc.jobs.get(s.get("job"))
+        fresh = inspect_job(sc, s["job"], job) if job else None
+    elif kind in WORKTREE_KINDS:
+        fresh = inspect_worktree(sc, kind, s["root"], s.get("repo")) if os.path.isdir(s["root"]) else None
+    elif kind == "codex_artifacts":
+        dirs = [d for d in glob.glob(os.path.join(glob.escape(CODEX_VIS), "*", "*", "*", glob.escape(s["thread"])))
+                if os.path.isdir(d) and not os.path.islink(d)]
+        fresh = inspect_artifacts(sc, s["thread"], dirs) if dirs else None
+    else:
+        fresh = inspect_tmp(sc, s["root"], du(s["root"], timeout=60)) if os.path.lexists(s["root"]) else None
+    if fresh is not None and kind != "tmp":
+        extra = [p for p in s["paths"] if p.startswith(SHARED_TMP + "/") and os.path.lexists(p)]
+        if extra:
+            _refinish_with_tmp(sc, fresh, [(p, du(p, timeout=60)) for p in extra])
+    return fresh
+
+
+def _changed(old, new):
+    a, b = old.get("fp_detail") or {}, new.get("fp_detail") or {}
+    if a.get("activity") != b.get("activity"):
+        return "в сессии была активность после показа"
+    if a.get("git") != b.get("git"):
+        return "в воркtree изменилось состояние git"
+    if a.get("parts") != b.get("parts"):
+        return "состав файлов сессии изменился"
+    return "сессия изменилась после показа"
+
+
+def session_drop(s, path):
+    """Часть сессии (кэш или данные): сессия снова никем не занята — и remove()."""
+    if not DRY_RUN:
+        live = guard_live()
+        for p in s["paths"]:
+            if live.busy(p) or live.cmd_mentions(os.path.realpath(p)):
+                raise Skipped("сессию снова держит живой процесс")
+        if s.get("_backup_failed"):
+            raise Skipped("бэкап не удался — не удаляю")
+    remove(path)
+
+
+def session_remove_worktree(s):
+    """Воркtree целиком: `git worktree remove` без --force — только по согласию на
+    этот самый каталог (тот же inode), после бэкапа и всех проверок заново."""
+    wt = canonical(s["root"])
+    repo = s.get("repo") or worktree_repo(wt)
+    if DRY_RUN:
+        return
+    assert_config()
+    if APPROVED_IDENTITIES is None or wt not in APPROVED_IDENTITIES:
+        raise Skipped("воркtree удаляется только по согласию человека")
+    try:
+        ident = identity(os.lstat(wt))
+    except OSError as exc:
+        raise Skipped("ворктree уже нет") from exc
+    if tuple(APPROVED_IDENTITIES[wt]) != ident:
+        raise Skipped("Объект заменён после согласия")
+    if worktree_of(wt) != wt or not os.path.isfile(os.path.join(wt, ".git")) or not repo:
+        raise Refused(wt)   # только связанный воркtree (.git — файл), не основной чекаут
+    if any(wt == p or wt.startswith(p + "/") for p in PIN_PATHS + EXTRA_PROTECTED) or \
+            (CURRENT_JOB and (wt == CURRENT_JOB or wt.startswith(CURRENT_JOB + "/"))):
+        raise Refused(wt)
+    if not s.get("_backup"):
+        raise Skipped("нет бэкапа — не удаляю")
+    live = guard_live(fresh=True)
+    if live.busy(wt) or live.cmd_mentions(wt):
+        raise Skipped("воркtree занят живым процессом")
+    facts = worktree_git_facts(wt)
+    if facts["dirty"] != 0:
+        raise Skipped("в воркtree появились правки" if facts["dirty"] else "git не ответил")
+    if facts["pushed"] is not True:
+        raise Skipped("коммит не выгружен" if facts["pushed"] is False else "git не ответил")
+    if facts["head"] != (s.get("git") or {}).get("head"):
+        raise Skipped("HEAD воркtree сменился после показа")
+    checked_run(["git", "-C", repo, "worktree", "remove", wt], timeout=300)
+    REMOVED_NOW.append(wt)
+
+
+def sweep_session_act(ctx):
+    """Пункты, подтверждённые в окне сессий (session_action ставит SESSION_PENDING)."""
+    for item in SESSION_PENDING or []:
+        yield item
+
+
+def session_items(s, action):
+    label = f"сессия «{s['name']}»"
+    items = []
+    if action == "cache":
+        for p in s["parts"]:
+            if p["cat"] == "cache":
+                items.append(Item("session_act", "ask", f"{label}: кэш сборки {short(p['path'])}", p["bytes"],
+                                  lambda ss=s, pp=p["path"]: session_drop(ss, pp), target=p["path"], key=p["path"]))
+        return items
+    if s["kind"] in WORKTREE_KINDS:
+        items.append(Item("session_act", "ask", f"{label}: воркtree целиком", s["whole_bytes"] - sum(
+            p["bytes"] for p in s["parts"] if p["path"].startswith(SHARED_TMP + "/")),
+            lambda ss=s: session_remove_worktree(ss), target=s["root"], key=s["root"]))
+        for p in s["parts"]:
+            if p["path"].startswith(SHARED_TMP + "/") and p["bytes"]:
+                items.append(Item("session_act", "ask", f"{label}: {short(p['path'])}", p["bytes"],
+                                  lambda ss=s, pp=p["path"]: session_drop(ss, pp), target=p["path"], key=p["path"]))
+        return items
+    roots = [p for p in s["parts"] if p["cat"] == "data"]
+    for p in roots:
+        size = p["bytes"] + sum(q["bytes"] for q in s["parts"] if q["cat"] == "cache"
+                                and q["path"].startswith(p["path"] + "/"))
+        items.append(Item("session_act", "ask", f"{label}: {short(p['path'])}", size,
+                          lambda ss=s, pp=p["path"]: session_drop(ss, pp), target=p["path"], key=p["path"]))
+    return items
+
+
+def _rewrite_after(ids_done, refreshed):
+    data = _read_json(SESSIONS_FILE, {})
+    if not isinstance(data.get("sessions"), list):
+        return
+    out = []
+    for s in data["sessions"]:
+        if s.get("id") in refreshed:
+            if refreshed[s["id"]] is not None:
+                out.append(_public(refreshed[s["id"]]))
+        else:
+            out.append(s)
+    data["sessions"] = out
+    data["offered_bytes"] = sum(s.get("freeable", 0) for s in out if s.get("offered"))
+    data["backups"] = backups_summary()
+    _write_atomic(SESSIONS_FILE, json.dumps(data, ensure_ascii=False))
+
+
+def session_action(sid, action, token, approve=False, dry_run=False, wait=90):
+    """cache | whole | keep | pin для сессии из sessions.json (или sid=all: кэш у
+    всех предложенных). token — отпечаток показанной сессии (для all — scan_id).
+    Без --approve — только что было бы (dry-run)."""
+    if action not in ("cache", "whole", "keep", "pin"):
+        raise Refused("действие: cache, whole, keep или pin")
+    data = _read_json(SESSIONS_FILE, {})
+    shown = {s.get("id"): s for s in data.get("sessions") or [] if isinstance(s, dict)}
+    if sid == "all":
+        if action != "cache":
+            raise Refused("для всех сразу — только кэш")
+        if not token or token != data.get("scan_id"):
+            raise Refused("Список сессий обновился — посмотрите его ещё раз")
+        targets = [s for s in shown.values() if s.get("offered") and s.get("can_cache")]
+    else:
+        s = shown.get(sid)
+        if s is None:
+            raise Refused("Сессия не найдена — обновите список")
+        if not token or token != s.get("fingerprint"):
+            raise Refused("Сессия изменилась — обновите список")
+        targets = [s]
+    if action == "keep":
+        if dry_run or not approve:
+            return {"ok": True, "dry_run": True, "would": f"не предлагать «{targets[0]['name']}», пока не изменится"}
+
+        def keep(st):
+            st.setdefault("kept", {})[sid] = {"fp": targets[0]["fingerprint"], "ts": int(time.time())}
+        _update_sessions_state(keep)
+        targets[0]["kept"], targets[0]["offered"], targets[0]["freeable"] = True, False, 0
+        _rewrite_after([sid], {sid: targets[0]})
+        return {"ok": True, "kept": targets[0]["name"]}
+    if action == "pin":
+        pins = [p for p in targets[0]["paths"] if not p.startswith(SHARED_TMP + "/")] or targets[0]["paths"]
+        if targets[0]["kind"] == "claude_job":
+            pins = [targets[0]["job"]]
+        if dry_run or not approve:
+            return {"ok": True, "dry_run": True, "would": "закрепить: " + ", ".join(short(p) for p in pins)}
+        assert_config()
+        lock = Lock()
+        deadline = time.time() + wait
+        while not lock.acquire():
+            if lock.error or time.time() > deadline:
+                raise Refused(lock.error or "Идёт уборка — попробуйте через минуту")
+            time.sleep(2)
+        try:
+            cfg = dict(CFG)
+            cur = list(cfg.get("pin") or [])
+            for p in pins:
+                if p not in cur:
+                    cur.append(p)
+            cfg["pin"] = cur
+            if not _write_atomic(CONFIG, json.dumps(cfg, ensure_ascii=False)):
+                raise Refused("Не удалось сохранить настройки")
+        finally:
+            lock.release()
+        targets[0]["pinned"], targets[0]["offered"], targets[0]["freeable"] = True, False, 0
+        targets[0]["can_cache"] = targets[0]["can_whole"] = False
+        _rewrite_after([sid], {sid: targets[0]})
+        return {"ok": True, "pinned": targets[0]["name"]}
+
+    if not targets:
+        return {"ok": False, "reason": "нечего чистить"}
+    if dry_run or not approve:
+        would = []
+        for s in targets:
+            for it in session_items(s, action):
+                would.append({"path": short(it.target), "bytes": it.size})
+        return {"ok": True, "dry_run": True, "would": would, "bytes": sum(w["bytes"] for w in would),
+                "backup": short(BACKUP_ROOT) if action == "whole" else None}
+
+    assert_config()
+    lock = Lock()
+    deadline = time.time() + wait
+    while not lock.acquire():
+        if lock.error or time.time() > deadline:
+            raise Refused(lock.error or "Идёт другая уборка — попробуйте через минуту")
+        time.sleep(3)
+    global SESSION_PENDING
+    refused, items, identities, backups, refreshed = [], [], {}, [], {}
+    try:
+        live = guard_live(fresh=True)
+        for s in targets:
+            fresh = _fresh_session(s, live)
+            refreshed[s["id"]] = fresh
+            if fresh is None:
+                refused.append(f"«{s['name']}»: сессии уже нет")
+                continue
+            if fresh["fingerprint"] != s.get("fingerprint"):
+                refused.append(f"«{s['name']}»: {_changed(s, fresh)} — ничего не удалено")
+                continue
+            if not fresh["inactive"]:
+                why = "; ".join(b["text"] for b in fresh["blockers"] if b["code"] in ("busy", "unchecked")) \
+                    or "сессия снова активна"
+                refused.append(f"«{s['name']}»: {why}")
+                continue
+            if action == "whole" and not fresh["can_whole"]:
+                refused.append(f"«{s['name']}»: целиком нельзя — {fresh.get('whole_reason') or 'проверки не прошли'}")
+                continue
+            if action == "cache" and not fresh["can_cache"]:
+                refused.append(f"«{s['name']}»: кэша нет")
+                continue
+            try:
+                fresh["_backup"] = make_backup(fresh, action)
+                backups.append(short(fresh["_backup"]))
+            except BackupFailed as exc:
+                refused.append(f"«{s['name']}»: бэкап не удался ({exc}) — ничего не удалено")
+                continue
+            for it in session_items(fresh, action):
+                ident = _ident(it.target)
+                if ident is None:
+                    continue
+                identities[canonical(it.target)] = ident
+                items.append(it)
+        results, ctx = {}, None
+        if items:
+            SESSION_PENDING = items
+            try:
+                ctx, results, free_after, _status = run_clean(
+                    load_state(), "session", "session", ask=True, only={"session_act"}, budget=900,
+                    approved_identities=identities)
+            finally:
+                SESSION_PENDING = None
+    finally:
+        lock.release()
+    # Обновить карточки: удалённое исчезает, остальное — свежие факты.
+    after = {}
+    for s in targets:
+        f = refreshed.get(s["id"])
+        if f is None:
+            after[s["id"]] = None
+            continue
+        still = _fresh_session(f, guard_live(fresh=True)) if items else f
+        after[s["id"]] = still
+    _rewrite_after(list(after), after)
+    freed = results.get("session_act", 0)
+    notes = refused + ([x.split(": ", 1)[-1] for x in (ctx.skipped + ctx.failed)] if ctx else [])
+    out = {"ok": bool(freed) or (bool(items) and not notes), "freed": freed, "backups": backups}
+    if notes:
+        out["reason"] = notes[0]
+        out["notes"] = notes[:20]
+    return out
 
 
 DISCOVER_EVERY = 3 * HOUR         # при нехватке места; в аварии — раз в 30 мин
@@ -7881,6 +9484,10 @@ def watch():
             maybe_warm_plan(state, level, now)
         except Exception:
             pass   # прогрев — только ускорение кнопки
+        try:
+            maybe_scan_sessions(state, now)   # неактивные сессии агентов — заранее, не только в аварии
+        except Exception:
+            pass   # инвентарь сессий не должен ронять тик
         refresh_status(state, note=why)
         return
     trigger = {"emergency": "watch:emergency", "clean": "watch", "forecast": "watch:forecast",
@@ -7895,6 +9502,12 @@ def watch():
     print(f"  {fmt(status['last_clean']['free_before'])} → {fmt(free_after)}, "
           f"найдено {fmt(sum(results.values()))}; уровень {status['level']}", flush=True)
     disc = maybe_discover(state, status["level"], time.time(), force=(mode == "routine"))
+    if mode in ("routine", "clean"):
+        try:
+            if maybe_scan_sessions(state, time.time()):
+                refresh_status(state)
+        except Exception:
+            pass
     if disc:
         refresh_status(state)
         for line in discovery_lines(disc, limit=3):
@@ -8268,7 +9881,8 @@ def main():
     ap = argparse.ArgumentParser(description="Аудит и безопасная чистка диска.")
     ap.add_argument("cmd", choices=["audit", "plan", "clean", "hook", "scheduled", "watch", "status",
                                     "configure", "terminate", "guard", "discover", "history",
-                                    "decisions", "decide", "memory", "throttle"])
+                                    "decisions", "decide", "memory", "throttle", "sessions", "session",
+                                    "restore"])
     ap.add_argument("--deep", action="store_true", help="включить deep независимо от свободного места")
     ap.add_argument("--ask", action="store_true",
                     help="plan/clean: включить пункты «с согласия» (человек уже подтвердил их)")
@@ -8297,6 +9911,13 @@ def main():
     ap.add_argument("--pid", type=int)
     ap.add_argument("--identity")
     ap.add_argument("--plan-id")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="sessions/session/restore: только показать, ничего не менять")
+    ap.add_argument("--all", action="store_true", help="sessions: показать и активные")
+    ap.add_argument("--session", help="restore: id сессии; session: то же, что --id")
+    ap.add_argument("--action", choices=["cache", "whole", "keep", "pin"],
+                    help="session: cache — кэш сборки, whole — сессию целиком, keep — оставить, pin — не спрашивать")
+    ap.add_argument("--token", help="session: отпечаток показанной сессии (для --id all — scan_id)")
     args = ap.parse_args()
     only = {s for s in args.only.split(",") if s}
     skip = {s for s in args.skip.split(",") if s}
@@ -8306,6 +9927,32 @@ def main():
 
     if args.cmd == "guard":
         guard()
+        return
+    if args.cmd == "sessions":
+        if not args.dry_run:
+            assert_config()
+        sessions_command(scan=args.scan, dry_run=args.dry_run, as_json=args.json, show_all=args.all)
+        return
+    if args.cmd == "session":
+        sid = args.id or args.session
+        if not sid or not args.action:
+            ap.error("session needs --id (или all) и --action cache|whole|keep|pin")
+        try:
+            result = session_action(sid, args.action, args.token, approve=args.approve and not args.dry_run,
+                                    dry_run=args.dry_run)
+        except Refused as exc:
+            result = {"ok": False, "reason": str(exc)}
+        print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 1))
+        return
+    if args.cmd == "restore":
+        sid = args.session or args.id
+        if not sid:
+            ap.error("restore needs --session ID")
+        try:
+            result = restore_session(sid, dry_run=args.dry_run)
+        except Refused as exc:
+            result = {"ok": False, "reason": str(exc)}
+        print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 1))
         return
     if args.cmd == "throttle":
         rep = throttle_tick(act=args.act)
