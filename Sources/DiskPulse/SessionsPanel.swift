@@ -1,10 +1,11 @@
 import SwiftUI
 import AppKit
 
-// «Неактивные сессии» — окно со всеми завершёнными сессиями агентов, которые
-// движок нашёл заранее (watch раз в несколько часов, `diskcare.py sessions`).
-// Карточка на сессию: имя, агент, проект, сколько молчит, проверки и что именно
-// удалится. Само окно ничего не удаляет: кнопка отправляет согласие движку
+// «Неактивные сессии» — шторка внутри панели меню-бара: съезжает сверху поверх
+// панели и показывает завершённые сессии агентов, которые движок нашёл заранее
+// (watch раз в несколько часов, `diskcare.py sessions`). Строка на сессию: имя,
+// агент, проект, сколько молчит; по клику раскрываются проверки, что именно
+// удалится, и кнопки. Сама шторка ничего не удаляет: кнопка отправляет согласие движку
 // (`session --approve` с отпечатком показанной сессии), тот всё перепроверяет,
 // делает бэкап и удаляет только то, что было показано.
 
@@ -112,9 +113,12 @@ enum SessionCardState: Equatable {
     case failed(String)
 }
 
-struct SessionCard: View {
+/// Строка сессии: свёрнута — имя, подпись, размер; по клику раскрывается.
+struct SessionRow: View {
     let session: AgentSession
     var state: SessionCardState = .idle
+    var expanded: Bool = false
+    var onToggle: () -> Void = {}
     var onCache: () -> Void = {}
     var onWhole: () -> Void = {}
     var onConfirmWhole: () -> Void = {}
@@ -126,90 +130,108 @@ struct SessionCard: View {
 
     var body: some View {
         let m = model
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.dpRaised).frame(width: 30, height: 30)
+        VStack(alignment: .leading, spacing: 9) {
+            Button(action: onToggle) {
+                HStack(spacing: 10) {
                     Image(systemName: Self.icon(session.kind))
-                        .font(.system(size: 13, weight: .semibold))
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(m.title)
-                        .font(.system(size: 14, weight: .semibold))
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .help(session.title ?? "")
-                    Text(m.subtitle)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .frame(width: 16)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(m.title)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Group {
+                            if case .done(let text) = state {
+                                Label(text, systemImage: "checkmark").labelStyle(.titleAndIcon)
+                            } else {
+                                Text(m.subtitle)
+                            }
+                        }
                         .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    Text(DecisionCard.size(session.freeable ?? session.size))
+                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                        .foregroundColor(.secondary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundColor(.secondary.opacity(0.7))
+                        .rotationEffect(.degrees(expanded ? 180 : 0))
                 }
-                Spacer(minLength: 6)
-                Text(DecisionCard.size(session.size))
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .contentShape(Rectangle())
+                .help(session.title ?? "")
             }
+            .buttonStyle(.plain)
+            .disabled(isDone)
 
+            if expanded && !isDone {
+                details(m)
+                    .padding(.leading, 26)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .opacity(isDone ? 0.55 : 1)
+    }
+
+    private var isDone: Bool { if case .done = state { return true } else { return false } }
+
+    @ViewBuilder private func details(_ m: SessionCardModel) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 ForEach(Array(m.checks.enumerated()), id: \.offset) { _, c in
                     HStack(spacing: 3) {
-                        Image(systemName: c.state == .ok ? "checkmark.circle.fill"
-                              : c.state == .bad ? "xmark.circle.fill" : "questionmark.circle")
-                            .font(.system(size: 10))
-                            .foregroundColor(c.state == .bad ? .dpSignal : c.state == .ok ? .primary : .secondary)
+                        Image(systemName: c.state == .ok ? "checkmark" : c.state == .bad ? "xmark" : "questionmark")
+                            .font(.system(size: 8.5, weight: .bold))
                         Text(c.label).font(.system(size: 10.5))
-                            .foregroundColor(c.state == .bad ? .dpSignal : .secondary)
                     }
+                    .foregroundColor(c.state == .bad ? Color.dpSignal.opacity(0.85) : .secondary)
                 }
             }
             if let why = m.wholeReason {
                 Text(L("Целиком нельзя: \(why)"))
                     .font(.system(size: 10.5))
-                    .foregroundColor(.dpSignal)
+                    .foregroundColor(Color.dpSignal.opacity(0.85))
                     .fixedSize(horizontal: false, vertical: true)
             }
-
-            VStack(spacing: 4) {
+            VStack(spacing: 3) {
                 ForEach(Array(m.lines.enumerated()), id: \.offset) { _, line in
                     HStack(spacing: 6) {
-                        Text(line.label).font(.system(size: 10.5))
-                            .foregroundColor(.primary.opacity(line.isCache || m.canWhole ? 0.88 : 0.5))
+                        Text(line.label)
                         Spacer(minLength: 4)
-                        Text(DecisionCard.size(line.bytes))
-                            .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                            .foregroundColor(.secondary)
+                        Text(DecisionCard.size(line.bytes)).monospacedDigit()
                     }
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary.opacity(line.isCache || m.canWhole ? 1 : 0.6))
                     .help(line.path)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(Color.dpRaised.opacity(0.55))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
             footer(m)
         }
-        .padding(14)
-        .pulseSurface(radius: 14)
     }
 
     @ViewBuilder private func footer(_ m: SessionCardModel) -> some View {
         switch state {
-        case .idle:
+        case .idle, .done:
             HStack(spacing: 6) {
                 if m.canCache {
                     Button(L("Почистить кэш") + " · " + DecisionCard.size(m.cacheBytes), action: onCache)
-                        .buttonStyle(PulseButtonStyle(prominent: true, height: 28, expand: false))
+                        .buttonStyle(PulseButtonStyle(prominent: true, height: 24, expand: false))
                 }
                 if m.canWhole {
                     Button(L("Удалить сессию целиком"), action: onWhole)
-                        .buttonStyle(PulseButtonStyle(prominent: !m.canCache, height: 28, expand: false))
+                        .buttonStyle(PulseButtonStyle(prominent: !m.canCache, height: 24, expand: false))
                 }
                 Button(L("Оставить"), action: onKeep)
-                    .buttonStyle(PulseButtonStyle(prominent: false, height: 28, expand: false))
+                    .buttonStyle(PulseButtonStyle(prominent: false, height: 24, expand: false))
                 Spacer(minLength: 0)
                 Button(action: onPin) { Image(systemName: "pin") }
-                    .buttonStyle(PulseIconButtonStyle(size: 28))
+                    .buttonStyle(PulseIconButtonStyle(size: 22))
                     .help(L("Не спрашивать про эту"))
             }
         case .confirmWhole:
@@ -219,28 +241,24 @@ struct SessionCard: View {
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 6) {
                     Button(L("Отмена"), action: onCancel)
-                        .buttonStyle(PulseButtonStyle(prominent: false, height: 28, expand: false))
+                        .buttonStyle(PulseButtonStyle(prominent: false, height: 24, expand: false))
                     Button(L("Удалить целиком"), action: onConfirmWhole)
-                        .buttonStyle(PulseButtonStyle(prominent: true, height: 28, expand: false))
+                        .buttonStyle(PulseButtonStyle(prominent: true, height: 24, expand: false))
                 }
             }
         case .working:
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text(L("Проверяю ещё раз и удаляю…")).font(.system(size: 11)).foregroundColor(.secondary)
+            HStack(spacing: 7) {
+                ProgressView().controlSize(.mini)
+                Text(L("Проверяю ещё раз и удаляю…")).font(.system(size: 10.5)).foregroundColor(.secondary)
             }
-            .frame(height: 28)
-        case .done(let text):
-            Label(text, systemImage: "checkmark.circle.fill")
-                .font(.system(size: 11, weight: .medium))
-                .frame(height: 28)
+            .frame(height: 24)
         case .failed(let text):
             HStack(alignment: .top, spacing: 6) {
-                Text(text).font(.system(size: 10.5)).foregroundColor(.dpSignal)
+                Text(text).font(.system(size: 10.5)).foregroundColor(Color.dpSignal.opacity(0.85))
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 Button(L("Закрыть"), action: onCancel)
-                    .buttonStyle(PulseButtonStyle(prominent: false, height: 26, expand: false))
+                    .buttonStyle(PulseButtonStyle(prominent: false, height: 22, expand: false))
             }
         }
     }
@@ -255,160 +273,167 @@ struct SessionCard: View {
     }
 }
 
-/// Содержимое окна «Неактивные сессии».
-struct SessionsWindowView: View {
+/// Шторка «Неактивные сессии» внутри панели меню-бара.
+struct SessionsSheet: View {
     @ObservedObject var care: DiskCareBridge
-    var onClose: () -> Void = {}
+    var onBack: () -> Void = {}
+    /// Для снимков вида: образец вместо `care.sessions`, без прокрутки, раскрытые строки.
+    var sample: SessionsReport? = nil
+    var scrolls = true
+    @State var expanded: Set<String> = []
     @State private var states: [String: SessionCardState] = [:]
     @State private var confirmAll = false
     @State private var allWorking = false
     @State private var message: String?
 
-    private var report: SessionsReport? { care.sessions }
+    private var report: SessionsReport? { sample ?? care.sessions }
     private var shown: [AgentSession] { report?.offered ?? [] }
+    private let spring = Animation.spring(response: 0.32, dampingFraction: 0.86)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
-            if let message {
-                Text(message).font(.system(size: 10.5)).foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            summary
+            if scrolls {
+                ScrollView(.vertical, showsIndicators: false) { list }
+            } else {
+                list
             }
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(spacing: 10) {
-                    if shown.isEmpty {
-                        Text(care.isScanningSessions ? L("Проверяю сессии…") : L("Неактивных сессий нет"))
-                            .font(.system(size: 12)).foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, minHeight: 120)
-                    }
-                    ForEach(shown) { s in
-                        SessionCard(session: s, state: states[s.id] ?? .idle,
-                                    onCache: { run(s, "cache") },
-                                    onWhole: { states[s.id] = .confirmWhole },
-                                    onConfirmWhole: { run(s, "whole") },
-                                    onCancel: { states[s.id] = .idle },
-                                    onKeep: { run(s, "keep") },
-                                    onPin: { run(s, "pin") })
-                    }
-                }
-                .padding(.bottom, 4)
-            }
+            Spacer(minLength: 0)
         }
-        .padding(18)
-        .frame(width: 520, height: 640)
-        .background(Color.dpWindow)
-        .onAppear { if report == nil || (Date().timeIntervalSince1970 - (report?.updated_epoch ?? 0)) > 600 { care.scanSessions() } }
+        .padding(.horizontal, 16)
+        .padding(.top, 14)
+        .padding(.bottom, 12)
+        .onAppear {
+            guard sample == nil else { return }
+            care.loadSessions()
+            if report == nil || (Date().timeIntervalSince1970 - (report?.updated_epoch ?? 0)) > 600 { care.scanSessions() }
+        }
     }
 
     private var header: some View {
-        let offered = report?.offered ?? []
-        let freeable = offered.filter { $0.canCache || $0.canWhole }.reduce(Int64(0)) { $0 + ($1.freeable ?? 0) }
-        let cacheAll = offered.filter(\.canCache).reduce(Int64(0)) { $0 + ($1.cache_bytes ?? 0) }
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(L("Неактивные сессии · освободится \(DecisionCard.size(freeable))"))
-                    .font(.system(size: 15, weight: .semibold))
-                Spacer()
-                Button { care.scanSessions() } label: {
-                    if care.isScanningSessions { ProgressView().controlSize(.mini) } else { Image(systemName: "arrow.clockwise") }
-                }
-                .buttonStyle(PulseIconButtonStyle(size: 26))
-                .disabled(care.isScanningSessions)
-                .help(L("Проверить заново"))
-                Button(action: onClose) { Image(systemName: "xmark") }
-                    .buttonStyle(PulseIconButtonStyle(size: 26))
+        HStack(spacing: 8) {
+            Button(action: onBack) { Image(systemName: "chevron.left") }
+                .buttonStyle(PulseIconButtonStyle(size: 22))
+                .help(L("Назад"))
+            Text(L("Неактивные сессии"))
+                .font(.system(size: 13, weight: .semibold))
+            Spacer()
+            Button { care.scanSessions() } label: {
+                if care.isScanningSessions { ProgressView().controlSize(.mini) } else { Image(systemName: "arrow.clockwise") }
+            }
+            .buttonStyle(PulseIconButtonStyle(size: 22))
+            .disabled(care.isScanningSessions)
+            .help(L("Проверить заново"))
+        }
+    }
+
+    private var summary: some View {
+        let freeable = shown.filter { $0.canCache || $0.canWhole }.reduce(Int64(0)) { $0 + ($1.freeable ?? 0) }
+        let cacheAll = shown.filter(\.canCache).reduce(Int64(0)) { $0 + ($1.cache_bytes ?? 0) }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(DecisionCard.size(freeable))
+                    .font(.system(size: 24, weight: .semibold, design: .rounded))
+                Text(L("можно освободить"))
+                    .font(.system(size: 11)).foregroundColor(.secondary)
             }
             if let b = report?.backups {
                 Text(L("Без активности \(Int(report?.idle_hours ?? 24)) ч и никем не заняты. Бэкапы: \(DecisionCard.size(b.bytes)), хранятся \(Int(b.days)) дн."))
                     .font(.system(size: 10.5)).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let message {
+                Text(message).font(.system(size: 10.5)).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if cacheAll > 0 {
                 if confirmAll {
                     HStack(spacing: 6) {
                         Text(L("Удалить кэши сборки у всех (\(DecisionCard.size(cacheAll)))? Они пересоберутся."))
                             .font(.system(size: 10.5))
+                            .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
-                        Button(L("Отмена")) { confirmAll = false }
+                        Button(L("Отмена")) { withAnimation(spring) { confirmAll = false } }
                             .buttonStyle(PulseButtonStyle(prominent: false, height: 26, expand: false))
                         Button(L("Почистить")) { runAll() }
                             .buttonStyle(PulseButtonStyle(prominent: true, height: 26, expand: false))
                     }
                 } else {
-                    Button {
-                        confirmAll = true
-                    } label: {
+                    Button { withAnimation(spring) { confirmAll = true } } label: {
                         HStack(spacing: 6) {
                             if allWorking { ProgressView().controlSize(.mini) }
                             Text(L("Почистить кэш у всех") + " · " + DecisionCard.size(cacheAll))
                         }
                     }
-                    .buttonStyle(PulseButtonStyle(prominent: true, height: 30, expand: true))
+                    .buttonStyle(PulseButtonStyle(prominent: false, height: 28, expand: true))
                     .disabled(allWorking || report?.scan_id == nil)
                 }
             }
         }
+        .padding(14)
+        .pulseSurface(radius: 14)
+    }
+
+    private var list: some View {
+        VStack(spacing: 0) {
+            if shown.isEmpty {
+                Text(care.isScanningSessions ? L("Проверяю сессии…") : L("Неактивных сессий нет"))
+                    .font(.system(size: 11.5)).foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 90)
+            }
+            ForEach(Array(shown.enumerated()), id: \.element.id) { i, s in
+                if i > 0 { Divider().opacity(0.5).padding(.leading, 38) }
+                SessionRow(session: s, state: states[s.id] ?? .idle, expanded: expanded.contains(s.id),
+                           onToggle: { withAnimation(spring) { toggle(s.id) } },
+                           onCache: { run(s, "cache") },
+                           onWhole: { withAnimation(spring) { states[s.id] = .confirmWhole } },
+                           onConfirmWhole: { run(s, "whole") },
+                           onCancel: { withAnimation(spring) { states[s.id] = .idle } },
+                           onKeep: { run(s, "keep") },
+                           onPin: { run(s, "pin") })
+            }
+        }
+        .padding(.vertical, 2)
+        .pulseSurface(radius: 14)
+    }
+
+    private func toggle(_ id: String) {
+        if expanded.contains(id) { expanded.remove(id) } else { expanded = [id] }
     }
 
     private func run(_ s: AgentSession, _ action: String) {
         guard let token = s.fingerprint else { return }
-        states[s.id] = .working
+        withAnimation(spring) { states[s.id] = .working }
         care.sessionAction(s.id, action: action, token: token) { reply in
-            if reply.ok {
-                let text: String
-                switch action {
-                case "keep": text = L("Оставлено — не спрошу, пока не изменится")
-                case "pin": text = L("Закреплено — больше не спрошу")
-                default: text = L("Удалено — освобождено ≈\(DecisionCard.size(reply.freed ?? 0))")
+            withAnimation(spring) {
+                if reply.ok {
+                    let text: String
+                    switch action {
+                    case "keep": text = L("Оставлено — не спрошу, пока не изменится")
+                    case "pin": text = L("Закреплено — больше не спрошу")
+                    default: text = L("Удалено — освобождено ≈\(DecisionCard.size(reply.freed ?? 0))")
+                    }
+                    states[s.id] = .done(text)
+                    expanded.remove(s.id)
+                } else {
+                    let why = reply.reason.map(localizedDiagnostic) ?? L("движок отказал")
+                    states[s.id] = .failed(L("Не удалено: \(why). Ничего не тронуто."))
                 }
-                states[s.id] = .done(text)
-                message = "«\(s.name)»: " + text   // карточка исчезнет после обновления списка
-            } else {
-                let why = reply.reason.map(localizedDiagnostic) ?? L("движок отказал")
-                states[s.id] = .failed(L("Не удалено: \(why). Ничего не тронуто."))
             }
         }
     }
 
     private func runAll() {
         guard let scan = report?.scan_id else { return }
-        confirmAll = false
+        withAnimation(spring) { confirmAll = false }
         allWorking = true
         care.sessionAction("all", action: "cache", token: scan) { reply in
             allWorking = false
-            message = reply.ok ? L("Удалено — освобождено ≈\(DecisionCard.size(reply.freed ?? 0))")
-                               : L("Не удалено: \(reply.reason.map(localizedDiagnostic) ?? L("движок отказал")). Ничего не тронуто.")
+            withAnimation(spring) {
+                message = reply.ok ? L("Удалено — освобождено ≈\(DecisionCard.size(reply.freed ?? 0))")
+                                   : L("Не удалено: \(reply.reason.map(localizedDiagnostic) ?? L("движок отказал")). Ничего не тронуто.")
+            }
         }
-    }
-}
-
-/// Окно сессий: обычное окно поверх остальных, по центру экрана.
-@MainActor
-final class SessionsPresenter {
-    private let care: DiskCareBridge
-    private var window: NSWindow?
-
-    init(care: DiskCareBridge) { self.care = care }
-
-    func show() {
-        if window == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 640),
-                             styleMask: [.titled, .closable, .fullSizeContentView],
-                             backing: .buffered, defer: false)
-            w.titlebarAppearsTransparent = true
-            w.titleVisibility = .hidden
-            w.title = L("Неактивные сессии")
-            w.isReleasedWhenClosed = false
-            w.level = .floating
-            w.standardWindowButton(.miniaturizeButton)?.isHidden = true
-            w.standardWindowButton(.zoomButton)?.isHidden = true
-            w.contentViewController = NSHostingController(rootView: LocalizedRoot { [care] in
-                SessionsWindowView(care: care, onClose: { [weak w] in w?.orderOut(nil) })
-            })
-            w.center()
-            window = w
-        }
-        care.loadSessions()
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
     }
 }

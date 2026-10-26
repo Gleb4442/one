@@ -228,6 +228,22 @@ public struct ContentView: View {
                 }
             )
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+            // MARK: - Шторка «Неактивные сессии»: съезжает сверху поверх панели
+            if care.sessionsOpen {
+                SessionsSheet(care: care, onBack: closeSessions)
+                    .frame(width: 440)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .background(
+                        ZStack {
+                            VisualEffectView(material: .popover, blendingMode: .behindWindow)
+                            Color.dpWindow.opacity(scheme == .dark ? 0.92 : 0.82)
+                        }
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(1)
+            }
             
             // MARK: - Всплывающее окно подтверждения (In-Window Confirmation Modal)
             if let action = pendingAction {
@@ -274,12 +290,18 @@ public struct ContentView: View {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                     pendingAction = nil
                 }
+            } else if care.sessionsOpen {
+                closeSessions()
             } else {
                 onClose()
             }
         }
     }
     
+    private func closeSessions() {
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) { care.sessionsOpen = false }
+    }
+
     // MARK: - Выполнение действий после подтверждения
     private func executeAction(_ action: DestructiveAction) {
         switch action {

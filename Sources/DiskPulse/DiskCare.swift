@@ -308,6 +308,8 @@ public final class DiskCareBridge: ObservableObject {
     /// Сессии агентов (sessions.json): что из завершённого можно убрать.
     @Published public private(set) var sessions: SessionsReport?
     @Published public private(set) var isScanningSessions = false
+    /// Шторка «Неактивные сессии» открыта в панели меню-бара.
+    @Published public var sessionsOpen = false
     /// Подключены ли агенты (Claude Code, Codex) к менеджеру ресурсов ARM (`arm.py agents`).
     @Published public private(set) var agents: AgentsStatus?
     private var planGeneration = UUID()

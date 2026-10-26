@@ -49,7 +49,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: FloatingPanel?
     private var managementWindow: NSWindow?
     private var decisions: DecisionPresenter?
-    private var sessionsWindow: SessionsPresenter?
     private var updateWindow: NSWindow?
     private var welcomeWindow: NSWindow?
     private var moveController: MoveToApplicationsController?
@@ -341,12 +340,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for dark in [false, true] {
                 let scheme: ColorScheme = dark ? .dark : .light
                 let suffix = dark ? "-dark.png" : ".png"
-                save(SessionsWindowView(care: care).environment(\.colorScheme, scheme),
+                save(SessionsSheet(care: care, sample: sampleSessions, scrolls: false, expanded: ["xw-1"])
+                        .frame(width: 440).background(Color.dpWindow).environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-sessions" + suffix))
-                save(VStack(spacing: 10) {
-                        ForEach(sampleSessions.sessions) { SessionCard(session: $0) }
-                     }.frame(width: 484).padding(18).background(Color.dpWindow).environment(\.colorScheme, scheme),
-                     path.replacingOccurrences(of: ".png", with: "-session-cards" + suffix))
             }
             NSApp.terminate(nil)
         }
@@ -498,11 +494,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openManagement() { showManagement() }
 
-    /// «Неактивные сессии» — из строки в панели меню-бара или из меню приложения.
+    /// «Неактивные сессии» — шторка в панели под значком меню-бара (из уведомления и меню приложения).
     @objc func openSessions() {
-        closePanel()
-        if sessionsWindow == nil { sessionsWindow = SessionsPresenter(care: monitor.care) }
-        sessionsWindow?.show()
+        if panel?.isVisible != true {
+            if let button = statusItem?.button { showNearButton(button) } else { showCentered() }
+        }
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) { monitor.care.sessionsOpen = true }
     }
 
     public func showManagement() {

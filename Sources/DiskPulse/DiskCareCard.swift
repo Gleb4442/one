@@ -106,7 +106,7 @@ struct DiskCareCard: View {
         if !offered.isEmpty {
             let bytes = offered.filter { $0.canCache || $0.canWhole }.reduce(Int64(0)) { $0 + ($1.freeable ?? 0) }
             Button {
-                NotificationCenter.default.post(name: Notification.Name("DiskPulse.openSessions"), object: nil)
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) { care.sessionsOpen = true }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "rectangle.stack.badge.person.crop")
