@@ -300,6 +300,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                      path.replacingOccurrences(of: ".png", with: "-management" + suffix))
                 save(ContentView(monitor: monitor).environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-panel" + suffix))
+                // Каждый раздел выбранным: счётчики не должны слипаться с соседями.
+                for tab in 1...3 {
+                    save(ContentView(monitor: monitor, initialTab: tab).environment(\.colorScheme, scheme),
+                         path.replacingOccurrences(of: ".png", with: "-panel-tab\(tab)" + suffix))
+                }
                 // Окно подтверждения поверх затемнённой панели.
                 for (name, action) in [("all", DestructiveAction.cleanAll), ("deep", .cleanDeep)] {
                     let samplePlan = CleanupPlan(id: "snapshot", updated_epoch: Date().timeIntervalSince1970,

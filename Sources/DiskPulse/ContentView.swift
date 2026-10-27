@@ -148,10 +148,11 @@ public struct ContentView: View {
     @State private var pendingAction: DestructiveAction? = nil
     @Environment(\.colorScheme) private var scheme
     
-    public init(monitor: DiskMonitor, onClose: @escaping () -> Void = {}) {
+    public init(monitor: DiskMonitor, onClose: @escaping () -> Void = {}, initialTab: Int = 0) {
         self.monitor = monitor
         self.care = monitor.care
         self.onClose = onClose
+        self._selectedTab = State(initialValue: initialTab)
     }
     
     public var body: some View {
@@ -425,25 +426,16 @@ public struct ContentView: View {
         return Button {
             withAnimation(.easeOut(duration: 0.12)) { selectedTab = tag }
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: on ? .semibold : .regular))
-                Text(title)
-                    .font(.system(size: 11.5, weight: on ? .semibold : .medium))
-                    .lineLimit(1)
-                    .fixedSize()   // четыре раздела: ширина по названию, а не поровну
-                if count > 0 || on {
-                Text("\(count)")
-                    .font(.system(size: 9.5, weight: on ? .bold : .medium, design: .rounded))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(
-                        Capsule()
-                            .fill(on ? Color.dpRaised.opacity(0.9) : Color.clear)
-                    )
-                    .foregroundColor(on ? .primary : .secondary.opacity(0.8))
-                }
+            // Четыре раздела поровну. Если название с иконкой и счётчиком не влезает
+            // (длинные языки, большие числа), иконка уходит первой, затем ужимается текст;
+            // счётчик виден всегда и не прилипает к соседу.
+            ViewThatFits(in: .horizontal) {
+                tabLabel(icon: icon, title: title, count: count, on: on)
+                tabLabel(icon: nil, title: title, count: count, on: on)
+                tabLabel(icon: nil, title: title, count: count, on: on)
+                    .minimumScaleFactor(0.75)
             }
+            .padding(.horizontal, 6)
             .foregroundColor(on ? .primary : .secondary)
             .frame(maxWidth: .infinity)
             .frame(height: 26)
@@ -465,6 +457,27 @@ public struct ContentView: View {
         .buttonStyle(.plain)
     }
     
+    private func tabLabel(icon: String?, title: String, count: Int, on: Bool) -> some View {
+        HStack(spacing: 4) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: on ? .semibold : .regular))
+            }
+            Text(title)
+                .font(.system(size: 11.5, weight: on ? .semibold : .medium))
+                .lineLimit(1)
+            Text("\(count)")
+                .font(.system(size: 9.5, weight: on ? .bold : .medium, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(on ? Color.dpRaised.opacity(0.9) : Color.clear))
+                .foregroundColor(on ? .primary : .secondary.opacity(0.8))
+        }
+    }
+
     // MARK: - 4. Список Вкладок
     private var heavyWebTabsList: some View {
         VStack(spacing: 6) {
