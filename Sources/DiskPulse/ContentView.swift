@@ -144,7 +144,7 @@ public struct ContentView: View {
     
     @AppStorage("showInDock") private var showInDock: Bool = false
     
-    @State private var selectedTab: Int = 0 // 0: Вкладки, 1: Приложения, 2: Кэши сборок
+    @State private var selectedTab: Int = 0 // 0: Вкладки, 1: Приложения, 2: Кэши сборок, 3: Сессии агентов
     @State private var pendingAction: DestructiveAction? = nil
     @Environment(\.colorScheme) private var scheme
     
@@ -190,8 +190,10 @@ public struct ContentView: View {
                             heavyWebTabsList
                         } else if selectedTab == 1 {
                             activeAppsList
-                        } else {
+                        } else if selectedTab == 2 {
                             developerCachesList
+                        } else {
+                            SessionsList(care: care)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -229,22 +231,6 @@ public struct ContentView: View {
             )
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-            // MARK: - Шторка «Неактивные сессии»: съезжает сверху поверх панели
-            if care.sessionsOpen {
-                SessionsSheet(care: care, onBack: closeSessions)
-                    .frame(width: 440)
-                    .frame(maxHeight: .infinity, alignment: .top)
-                    .background(
-                        ZStack {
-                            VisualEffectView(material: .popover, blendingMode: .behindWindow)
-                            Color.dpWindow.opacity(scheme == .dark ? 0.92 : 0.82)
-                        }
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .zIndex(1)
-            }
-            
             // MARK: - Всплывающее окно подтверждения (In-Window Confirmation Modal)
             if let action = pendingAction {
                 ZStack {
@@ -282,6 +268,15 @@ public struct ContentView: View {
                 .transition(.scale(scale: 0.95).combined(with: .opacity))
             }
         }
+        // Меню приложения «Неактивные сессии» открывает панель сразу на этом разделе.
+        .onChange(of: care.sessionsOpen) { _, open in
+            guard open else { return }
+            withAnimation(.easeOut(duration: 0.12)) { selectedTab = 3 }
+            care.sessionsOpen = false
+        }
+        .onAppear {
+            if care.sessionsOpen { selectedTab = 3; care.sessionsOpen = false }
+        }
         .onReceive(Timer.publish(every: 10, on: .main, in: .common).autoconnect()) { _ in
             if pendingAction?.requiresPlan == true { care.refreshPlanIfStale() }
         }
@@ -290,18 +285,12 @@ public struct ContentView: View {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                     pendingAction = nil
                 }
-            } else if care.sessionsOpen {
-                closeSessions()
             } else {
                 onClose()
             }
         }
     }
     
-    private func closeSessions() {
-        withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) { care.sessionsOpen = false }
-    }
-
     // MARK: - Выполнение действий после подтверждения
     private func executeAction(_ action: DestructiveAction) {
         switch action {
@@ -422,6 +411,7 @@ public struct ContentView: View {
             sectionTab(0, "safari", L("Вкладки"), monitor.webTabs.count)
             sectionTab(1, "square.grid.2x2", L("Приложения"), monitor.apps.count)
             sectionTab(2, "hammer", L("Сборки"), monitor.devCaches.count)
+            sectionTab(3, "rectangle.stack", L("Сессии"), care.sessions?.offered.count ?? 0)
         }
         .padding(3)
         .background(
@@ -441,7 +431,8 @@ public struct ContentView: View {
                 Text(title)
                     .font(.system(size: 11.5, weight: on ? .semibold : .medium))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .fixedSize()   // четыре раздела: ширина по названию, а не поровну
+                if count > 0 || on {
                 Text("\(count)")
                     .font(.system(size: 9.5, weight: on ? .bold : .medium, design: .rounded))
                     .padding(.horizontal, 5)
@@ -451,6 +442,7 @@ public struct ContentView: View {
                             .fill(on ? Color.dpRaised.opacity(0.9) : Color.clear)
                     )
                     .foregroundColor(on ? .primary : .secondary.opacity(0.8))
+                }
             }
             .foregroundColor(on ? .primary : .secondary)
             .frame(maxWidth: .infinity)

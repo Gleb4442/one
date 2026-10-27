@@ -340,8 +340,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for dark in [false, true] {
                 let scheme: ColorScheme = dark ? .dark : .light
                 let suffix = dark ? "-dark.png" : ".png"
-                save(SessionsSheet(care: care, sample: sampleSessions, scrolls: false, expanded: ["xw-1"])
-                        .frame(width: 440).background(Color.dpWindow).environment(\.colorScheme, scheme),
+                save(SessionsList(care: care, sample: sampleSessions, expanded: ["xw-1"])
+                        .padding(16).frame(width: 440).background(Color.dpWindow).environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-sessions" + suffix))
             }
             NSApp.terminate(nil)
@@ -494,12 +494,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openManagement() { showManagement() }
 
-    /// «Неактивные сессии» — шторка в панели под значком меню-бара (из уведомления и меню приложения).
+    /// «Неактивные сессии» — панель под значком меню-бара, сразу на разделе «Сессии».
     @objc func openSessions() {
+        monitor.care.sessionsOpen = true
         if panel?.isVisible != true {
             if let button = statusItem?.button { showNearButton(button) } else { showCentered() }
         }
-        withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) { monitor.care.sessionsOpen = true }
     }
 
     public func showManagement() {

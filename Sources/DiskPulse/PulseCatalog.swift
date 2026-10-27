@@ -1,6 +1,7 @@
 // Interface translations. Russian templates are the stable lookup keys.
 enum PulseCatalog {
     static let entries: [String: [String: String]] = [
+        "Сессии": ["en": "Sessions", "es": "Sesiones", "fr": "Sessions", "de": "Sitzungen", "zh-Hans": "会话", "hi": "सत्र", "ar": "الجلسات"],
         "можно освободить": ["en": "can be freed", "es": "se pueden liberar", "fr": "peuvent être libérés", "de": "können frei werden", "zh-Hans": "可释放", "hi": "खाली किया जा सकता है", "ar": "يمكن تحريرها"],
         "ничья": ["en": "unowned", "es": "sin dueño", "fr": "sans propriétaire", "de": "ohne Besitzer", "zh-Hans": "无归属", "hi": "बिना स्वामी", "ar": "بلا مالك"],
         "занята процессом": ["en": "in use by a process", "es": "en uso por un proceso", "fr": "utilisée par un processus", "de": "von einem Prozess belegt", "zh-Hans": "被进程占用", "hi": "किसी प्रक्रिया द्वारा उपयोग में", "ar": "قيد الاستخدام من عملية"],

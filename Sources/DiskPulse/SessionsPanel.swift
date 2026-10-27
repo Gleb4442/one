@@ -1,8 +1,8 @@
 import SwiftUI
 import AppKit
 
-// «Неактивные сессии» — шторка внутри панели меню-бара: съезжает сверху поверх
-// панели и показывает завершённые сессии агентов, которые движок нашёл заранее
+// «Сессии» — раздел панели меню-бара рядом с вкладками, приложениями и сборками:
+// завершённые сессии агентов, которые движок нашёл заранее
 // (watch раз в несколько часов, `diskcare.py sessions`). Строка на сессию: имя,
 // агент, проект, сколько молчит; по клику раскрываются проверки, что именно
 // удалится, и кнопки. Сама шторка ничего не удаляет: кнопка отправляет согласие движку
@@ -133,13 +133,17 @@ struct SessionRow: View {
         VStack(alignment: .leading, spacing: 9) {
             Button(action: onToggle) {
                 HStack(spacing: 10) {
-                    Image(systemName: Self.icon(session.kind))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.secondary)
-                        .frame(width: 16)
-                    VStack(alignment: .leading, spacing: 1) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.dpRaised)
+                            .frame(width: 28, height: 28)
+                        Image(systemName: Self.icon(session.kind))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(m.title)
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 11.5, weight: .semibold))
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Group {
@@ -149,14 +153,14 @@ struct SessionRow: View {
                                 Text(m.subtitle)
                             }
                         }
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 10))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                     }
-                    Spacer(minLength: 6)
+                    Spacer(minLength: 8)
                     Text(DecisionCard.size(session.freeable ?? session.size))
-                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                        .foregroundColor(.secondary)
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .foregroundColor(.primary)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundColor(.secondary.opacity(0.7))
@@ -170,12 +174,13 @@ struct SessionRow: View {
 
             if expanded && !isDone {
                 details(m)
-                    .padding(.leading, 26)
+                    .padding(.leading, 38)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .pulseSurface(radius: 8)
         .opacity(isDone ? 0.55 : 1)
     }
 
@@ -273,13 +278,12 @@ struct SessionRow: View {
     }
 }
 
-/// Шторка «Неактивные сессии» внутри панели меню-бара.
-struct SessionsSheet: View {
+/// Раздел «Сессии» в панели меню-бара (рядом с вкладками, приложениями и сборками):
+/// строка-итог с «почистить кэш у всех», затем строки сессий в том же стиле, что и другие разделы.
+struct SessionsList: View {
     @ObservedObject var care: DiskCareBridge
-    var onBack: () -> Void = {}
-    /// Для снимков вида: образец вместо `care.sessions`, без прокрутки, раскрытые строки.
+    /// Для снимков вида: образец вместо `care.sessions` и раскрытые строки.
     var sample: SessionsReport? = nil
-    var scrolls = true
     @State var expanded: Set<String> = []
     @State private var states: [String: SessionCardState] = [:]
     @State private var confirmAll = false
@@ -291,19 +295,32 @@ struct SessionsSheet: View {
     private let spring = Animation.spring(response: 0.32, dampingFraction: 0.86)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            header
-            summary
-            if scrolls {
-                ScrollView(.vertical, showsIndicators: false) { list }
+        VStack(spacing: 6) {
+            if shown.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "rectangle.stack")
+                        .font(.system(size: 22))
+                        .foregroundColor(.secondary.opacity(0.5))
+                    Text(care.isScanningSessions ? L("Проверяю сессии…") : L("Неактивных сессий нет"))
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 40)
             } else {
-                list
+                summary
+                ForEach(shown) { s in
+                    SessionRow(session: s, state: states[s.id] ?? .idle, expanded: expanded.contains(s.id),
+                               onToggle: { withAnimation(spring) { toggle(s.id) } },
+                               onCache: { run(s, "cache") },
+                               onWhole: { withAnimation(spring) { states[s.id] = .confirmWhole } },
+                               onConfirmWhole: { run(s, "whole") },
+                               onCancel: { withAnimation(spring) { states[s.id] = .idle } },
+                               onKeep: { run(s, "keep") },
+                               onPin: { run(s, "pin") })
+                }
             }
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 14)
-        .padding(.bottom, 12)
         .onAppear {
             guard sample == nil else { return }
             care.loadSessions()
@@ -311,91 +328,56 @@ struct SessionsSheet: View {
         }
     }
 
-    private var header: some View {
-        HStack(spacing: 8) {
-            Button(action: onBack) { Image(systemName: "chevron.left") }
-                .buttonStyle(PulseIconButtonStyle(size: 22))
-                .help(L("Назад"))
-            Text(L("Неактивные сессии"))
-                .font(.system(size: 13, weight: .semibold))
-            Spacer()
-            Button { care.scanSessions() } label: {
-                if care.isScanningSessions { ProgressView().controlSize(.mini) } else { Image(systemName: "arrow.clockwise") }
-            }
-            .buttonStyle(PulseIconButtonStyle(size: 22))
-            .disabled(care.isScanningSessions)
-            .help(L("Проверить заново"))
-        }
-    }
-
     private var summary: some View {
         let freeable = shown.filter { $0.canCache || $0.canWhole }.reduce(Int64(0)) { $0 + ($1.freeable ?? 0) }
         let cacheAll = shown.filter(\.canCache).reduce(Int64(0)) { $0 + ($1.cache_bytes ?? 0) }
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(DecisionCard.size(freeable))
-                    .font(.system(size: 24, weight: .semibold, design: .rounded))
-                Text(L("можно освободить"))
-                    .font(.system(size: 11)).foregroundColor(.secondary)
+        let backups = report?.backups.map {
+            L("Без активности \(Int(report?.idle_hours ?? 24)) ч и никем не заняты. Бэкапы: \(DecisionCard.size($0.bytes)), хранятся \(Int($0.days)) дн.")
+        } ?? ""
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(DecisionCard.size(freeable) + " " + L("можно освободить"))
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .help(backups)
+                Spacer(minLength: 4)
+                if cacheAll > 0 && !confirmAll {
+                    Button { withAnimation(spring) { confirmAll = true } } label: {
+                        HStack(spacing: 5) {
+                            if allWorking { ProgressView().controlSize(.mini) }
+                            Text(L("Почистить кэш у всех") + " · " + DecisionCard.size(cacheAll))
+                        }
+                    }
+                    .buttonStyle(PulseButtonStyle(prominent: false, height: 22, expand: false))
+                    .disabled(allWorking || report?.scan_id == nil)
+                }
+                Button { care.scanSessions() } label: {
+                    if care.isScanningSessions { ProgressView().controlSize(.mini) } else { Image(systemName: "arrow.clockwise") }
+                }
+                .buttonStyle(PulseIconButtonStyle(size: 22))
+                .disabled(care.isScanningSessions || sample != nil)
+                .help(L("Проверить заново"))
             }
-            if let b = report?.backups {
-                Text(L("Без активности \(Int(report?.idle_hours ?? 24)) ч и никем не заняты. Бэкапы: \(DecisionCard.size(b.bytes)), хранятся \(Int(b.days)) дн."))
-                    .font(.system(size: 10.5)).foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            if confirmAll {
+                HStack(spacing: 6) {
+                    Text(L("Удалить кэши сборки у всех (\(DecisionCard.size(cacheAll)))? Они пересоберутся."))
+                        .font(.system(size: 10.5))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button(L("Отмена")) { withAnimation(spring) { confirmAll = false } }
+                        .buttonStyle(PulseButtonStyle(prominent: false, height: 22, expand: false))
+                    Button(L("Почистить")) { runAll() }
+                        .buttonStyle(PulseButtonStyle(prominent: true, height: 22, expand: false))
+                }
             }
             if let message {
                 Text(message).font(.system(size: 10.5)).foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if cacheAll > 0 {
-                if confirmAll {
-                    HStack(spacing: 6) {
-                        Text(L("Удалить кэши сборки у всех (\(DecisionCard.size(cacheAll)))? Они пересоберутся."))
-                            .font(.system(size: 10.5))
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                        Button(L("Отмена")) { withAnimation(spring) { confirmAll = false } }
-                            .buttonStyle(PulseButtonStyle(prominent: false, height: 26, expand: false))
-                        Button(L("Почистить")) { runAll() }
-                            .buttonStyle(PulseButtonStyle(prominent: true, height: 26, expand: false))
-                    }
-                } else {
-                    Button { withAnimation(spring) { confirmAll = true } } label: {
-                        HStack(spacing: 6) {
-                            if allWorking { ProgressView().controlSize(.mini) }
-                            Text(L("Почистить кэш у всех") + " · " + DecisionCard.size(cacheAll))
-                        }
-                    }
-                    .buttonStyle(PulseButtonStyle(prominent: false, height: 28, expand: true))
-                    .disabled(allWorking || report?.scan_id == nil)
-                }
-            }
         }
-        .padding(14)
-        .pulseSurface(radius: 14)
-    }
-
-    private var list: some View {
-        VStack(spacing: 0) {
-            if shown.isEmpty {
-                Text(care.isScanningSessions ? L("Проверяю сессии…") : L("Неактивных сессий нет"))
-                    .font(.system(size: 11.5)).foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 90)
-            }
-            ForEach(Array(shown.enumerated()), id: \.element.id) { i, s in
-                if i > 0 { Divider().opacity(0.5).padding(.leading, 38) }
-                SessionRow(session: s, state: states[s.id] ?? .idle, expanded: expanded.contains(s.id),
-                           onToggle: { withAnimation(spring) { toggle(s.id) } },
-                           onCache: { run(s, "cache") },
-                           onWhole: { withAnimation(spring) { states[s.id] = .confirmWhole } },
-                           onConfirmWhole: { run(s, "whole") },
-                           onCancel: { withAnimation(spring) { states[s.id] = .idle } },
-                           onKeep: { run(s, "keep") },
-                           onPin: { run(s, "pin") })
-            }
-        }
-        .padding(.vertical, 2)
-        .pulseSurface(radius: 14)
+        .padding(.horizontal, 2)
+        .padding(.bottom, 2)
     }
 
     private func toggle(_ id: String) {
