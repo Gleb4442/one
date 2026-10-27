@@ -76,6 +76,10 @@ def by_name(sessions, name):
     return next((s for s in sessions if s["name"] == name), None)
 
 
+def by_thread(sessions, tid):
+    return next((s for s in sessions if s["kind"] == "codex_artifacts" and s.get("thread") == tid), None)
+
+
 def scan():
     with later():
         dc.reset_probes()
@@ -120,6 +124,15 @@ write(os.path.join(VIS, "performance-series-1", "take.wav"), size=256 * 1024, wh
 write(os.path.join(VIS, "performance-series-1", "summary.json"), '{"ok": true}', when=FUTURE)
 os.utime(os.path.join(VIS, "performance-series-1"), (FUTURE, FUTURE))
 os.utime(VIS, (FUTURE, FUTURE))
+# Codex собирает прямо в артефакты треда: swift build --scratch-path, xcodebuild -derivedDataPath
+BUILD_THREAD = "01a176f2-600a-7b40-b40f-101d63b20bbe"
+BVIS = os.path.join(CX, "visualizations", "2026", "10", "23", BUILD_THREAD)
+write(os.path.join(BVIS, "evidence", "spm-build", "arm64-apple-macosx", "debug", "App.o"), size=96 * 1024, when=FUTURE)
+write(os.path.join(BVIS, "evidence", "xcode-build", "info.plist"), "plist", when=FUTURE)
+write(os.path.join(BVIS, "evidence", "xcode-build", "Build", "Products", "App"), size=96 * 1024, when=FUTURE)
+write(os.path.join(BVIS, "evidence", "dd", "info.plist"), "plist", when=FUTURE)    # dd == DD на APFS
+write(os.path.join(BVIS, "evidence", "dd", "Build", "x.o"), size=32 * 1024, when=FUTURE)
+write(os.path.join(BVIS, "evidence", "report.md"), "# итог\n", when=FUTURE)
 write(os.path.join(CX, "sessions", "2026", "10", "22", "rollout-2026-10-22-" + THREAD + ".jsonl"),
       json.dumps({"type": "session_meta", "payload": {"cwd": "/nowhere"}}) + "\n", when=BASE - 5 * DAY)
 write(os.path.join(CX, "thread_history_1.sqlite"), "db")
@@ -181,10 +194,11 @@ try:
     sessions, data = scan()
     names = {s["name"] for s in sessions}
     clean, dirty, unp, busy = (by_name(sessions, n) for n in ("clean-task", "dirty-task", "unpushed-task", "busy-task"))
-    art = next((s for s in sessions if s["kind"] == "codex_artifacts"), None)
+    art = by_thread(sessions, THREAD)
+    bart = by_thread(sessions, BUILD_THREAD)
     job = next((s for s in sessions if s["kind"] == "claude_job"), None)
     orphan = by_name(sessions, "orphan-build")
-    check("all fixtures found", None not in (clean, dirty, unp, busy, art, job, orphan))
+    check("all fixtures found", None not in (clean, dirty, unp, busy, art, bart, job, orphan))
     paths = [p["path"] for s in sessions for p in s["parts"]] + [q for s in sessions for q in s["paths"]]
     check("~/.codex/sessions and thread_history are never candidates",
           not any(x.startswith(os.path.join(CX, "sessions")) or "thread_history" in x or x.endswith("auth.json")
@@ -208,6 +222,13 @@ try:
     check("artifacts with 2036 mtime: inactive, data part, title from thread",
           art["inactive"] and art["can_whole"] and art["name"] == "Проверь звук теста производительности")
     check("artifacts: wav has no copy, json does -> 'partial'", art["parts"][0]["copy"] == "partial")
+    bcache = sorted(os.path.basename(p["path"]) for p in bart["parts"] if p["cat"] == "cache")
+    check("visualizations: spm-build, xcode-build and dd are rebuildable cache parts",
+          bcache == ["dd", "spm-build", "xcode-build"] and bart["can_cache"] and bart["inactive"])
+    bdata = [p for p in bart["parts"] if p["cat"] == "data"]
+    check("visualizations: data part excludes the build caches, report.md copied",
+          len(bdata) == 1 and bdata[0]["bytes"] < 64 * 1024 and bdata[0]["copy"] == "full"
+          and bart["cache_bytes"] >= 200 * 1024)
     check("blocked Claude job: cache (DD) yes, whole no",
           job["inactive"] and job["can_cache"] and not job["can_whole"]
           and any(b["code"] == "job_open" for b in job["blockers"]) and job["name"] == "Почини онбординг")
@@ -266,7 +287,7 @@ try:
           and os.path.isdir(WT["clean-task"]))
     os.unlink(os.path.join(WT["clean-task"], "late.txt"))
     sessions, data = scan()
-    art = next(s for s in sessions if s["kind"] == "codex_artifacts")
+    art = by_thread(sessions, THREAD)
     holder = sp.Popen(["sleep", "600"], cwd=os.path.join(VIS, "performance-series-1"))
     procs.append(holder)
     time.sleep(0.3)
@@ -288,8 +309,19 @@ try:
     check("cache backup = manifest only", found and found[1]["action"] == "cache"
           and all(p["copy"] == "none" for p in found[1]["parts"]))
 
+    # --- Сборки Codex в артефактах: кэш без копии, отчёт на месте --------------
+    bart = by_thread(data["sessions"], BUILD_THREAD)
+    with later():
+        r = dc.session_action(bart["id"], "cache", bart["fingerprint"], approve=True)
+    check("visualizations cache removed, report kept",
+          r["ok"] and not any(os.path.exists(os.path.join(BVIS, "evidence", n)) for n in ("spm-build", "xcode-build", "dd"))
+          and os.path.isfile(os.path.join(BVIS, "evidence", "report.md")))
+    found = dc.find_backup(bart["id"])
+    check("visualizations cache backup = manifest only", found and found[1]["action"] == "cache"
+          and all(p["copy"] == "none" for p in found[1]["parts"]))
+
     # --- Артефакты целиком: текст в бэкап, медиа без копии; restore -------------
-    art = next(s for s in data["sessions"] if s["kind"] == "codex_artifacts")
+    art = by_thread(data["sessions"], THREAD)
     with later():
         r = dc.session_action(art["id"], "whole", art["fingerprint"], approve=True)
     check("artifacts removed after backup", r["ok"] and not os.path.exists(VIS) and r["backups"])

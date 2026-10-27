@@ -105,6 +105,13 @@ JOBS = H(".claude", "jobs")
 CODEX_HOME = H(".codex")
 CODEX_WT = os.path.join(CODEX_HOME, "worktrees")
 CODEX_VIS = os.path.join(CODEX_HOME, "visualizations")
+# Codex собирает прямо в артефакты треда (swift build --scratch-path, xcodebuild
+# -derivedDataPath): такие каталоги внутри <тред>/… — пересобираемый кэш. Имена
+# DD-вида (dd, DD, DDdev, DDsim; том регистронезависим) — кэш, только если и по
+# содержимому это DerivedData/SwiftPM (artifact_caches).
+ARTIFACT_CACHE_RE = re.compile(r"^(spm-build|xcode-build|\.build|deriveddata|node_modules|modulecache(\.noindex)?"
+                               r"|sourcepackages|\.swiftpm|dd[a-z0-9_-]*)$", re.I)
+ARTIFACT_DD_RE = re.compile(r"^dd[a-z0-9_-]*$", re.I)
 DERIVED = H("Library/Developer/Xcode/DerivedData")
 MODULE_CACHE = os.path.join(DERIVED, "ModuleCache.noindex")
 SIM_DEVICES = H("Library/Developer/CoreSimulator/Devices")
@@ -3235,6 +3242,10 @@ SPM_SCRATCH_PARTS = {"arm64-apple-macosx", "x86_64-apple-macosx", "debug", "rele
 TMP_BUILD_MIN = 50 * MB
 # Части вложенного корня сборки (/private/tmp/x/dd/Build): глубина 1 и сам
 # /private/tmp/x/y уже есть в ALLOWED, здесь — ровно пересобираемые части на глубине 2.
+# Внутри артефактов треда Codex — только каталоги-кэши сборки (ARTIFACT_CACHE_RE);
+# сами файлы треда удаляются только вместе с ним (с бэкапом).
+ALLOWED.append(re.compile("^" + re.escape(CODEX_VIS) + r"/[^/]+/[^/]+/[^/]+/[^/]+/(?:[^/]+/){0,3}"
+                          + r"(?i:" + ARTIFACT_CACHE_RE.pattern.strip("^$") + r")$"))
 ALLOWED.extend(_glob_re(SHARED_TMP + "/*/*/" + part) for part in sorted(XCODE_DD_PARTS | SPM_SCRATCH_PARTS))
 SOURCE_MARKERS = ("Package.swift", ".git", "project.yml", "Podfile", "package.json")
 
@@ -6919,7 +6930,10 @@ ACTIVITY_SECONDS = 20.0
 # бэкап не берём.
 REBUILD_DIRS = {"node_modules", ".build", "DerivedData", "build", "dist", ".next", "target", "__pycache__",
                 ".venv", "venv", "Pods", ".gradle", ".swiftpm", "ModuleCache", "ModuleCache.noindex",
-                ".cache", ".pytest_cache", ".mypy_cache", ".turbo", ".parcel-cache", "SourcePackages"}
+                ".cache", ".pytest_cache", ".mypy_cache", ".turbo", ".parcel-cache", "SourcePackages",
+                # Codex собирает прямо в артефакты треда: swift build --scratch-path,
+                # xcodebuild -derivedDataPath (~/.codex/visualizations/…/<тред>/<имя>/…)
+                "spm-build", "xcode-build"}
 TEXT_EXTS = {"json", "jsonl", "log", "md", "txt", "csv", "tsv", "yaml", "yml", "toml", "ini", "xml", "html",
              "patch", "diff", "sh", "py", "swift", "js", "ts", "tsx", "jsx", "css", "plist", "strings", "rtf"}
 MEDIA_EXTS = {"wav", "aif", "aiff", "caf", "m4a", "mp3", "flac", "mov", "mp4", "m4v", "webm", "avi", "png", "jpg",
@@ -7427,6 +7441,36 @@ def inspect_job(sc, jid, job):
     return out
 
 
+ARTIFACT_CACHE_DEPTH = 4
+
+
+def artifact_caches(root, depth=ARTIFACT_CACHE_DEPTH):
+    """Пересобираемые каталоги внутри артефактов треда Codex (ARTIFACT_CACHE_RE):
+    spm-build, xcode-build, .build, DerivedData, node_modules; dd/DD/DDdev — только
+    если по содержимому это DerivedData/SwiftPM (job_tmp_cache). Без вложенных,
+    без симлинков, каждый ещё раз через permitted()."""
+    found, stack = [], [(root, 0)]
+    while stack:
+        cur, level = stack.pop()
+        try:
+            entries = list(os.scandir(cur))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if not e.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            if ARTIFACT_CACHE_RE.match(e.name) and (not ARTIFACT_DD_RE.match(e.name) or job_tmp_cache(e.path)):
+                if permitted(e.path):
+                    found.append(e.path)
+                continue
+            if level + 1 < depth:
+                stack.append((e.path, level + 1))
+    return sorted(found)
+
+
 def inspect_artifacts(sc, tid, dirs):
     """Артефакты треда Codex (visualizations): данные; текст — в архив, медиа — без копии."""
     th = sc.threads.get(tid) or {}
@@ -7435,13 +7479,24 @@ def inspect_artifacts(sc, tid, dirs):
     s = _base("codex_artifacts", tid, dirs[0], "Codex", th.get("title") or tid, project, paths=dirs,
               title=th.get("title") or "")
     s["thread"] = tid
+    total = 0
     for d in dirs:
         files = []
         tree_activity(d, sc.now, files=files)
+        caches = artifact_caches(d)
+        cache_set = tuple(c + "/" for c in caches)
+        files = [f for f in files if not f[0].startswith(cache_set)]
         copied, left = copy_coverage(files, sc.artifact_limit)
-        s["parts"].append(_part(d, "data", du(d, timeout=60),
+        size = du(d, timeout=60)
+        cache_bytes = 0
+        for c in caches:
+            b = du(c, timeout=60)
+            cache_bytes += b
+            s["parts"].append(_part(c, "cache", b, "rebuild"))
+        total += size
+        s["parts"].append(_part(d, "data", max(0, size - cache_bytes),
                                 "full" if not left else ("none" if not copied else "partial")))
-    s["size"] = s["whole_bytes"] = sum(p["bytes"] for p in s["parts"])
+    s["size"] = s["whole_bytes"] = total
     stamps = [sc.transcript_ts(ids=[tid]), th.get("updated")]
     return _finish(sc, s, dirs, stamps)
 
@@ -7743,6 +7798,8 @@ def sessions_lines(data, show_all=False):
             verdict = "активна — не предлагается" + (f" ({s['whole_reason']})" if s.get("whole_reason") and s.get("idle_s") is None else "")
         elif s["can_whole"]:
             verdict = f"можно целиком ({fmt(s['whole_bytes'])})" + (f" или только кэш ({fmt(s['cache_bytes'])})" if s["can_cache"] else "")
+        elif not s.get("whole_bytes"):
+            verdict = "пусто — удалять нечего"
         else:
             verdict = ("только кэш" + (f" ({fmt(s['cache_bytes'])})" if s["cache_bytes"] else " (кэша нет)")
                        + ", целиком нельзя: " + (s.get("whole_reason") or "?"))
