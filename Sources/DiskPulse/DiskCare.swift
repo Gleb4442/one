@@ -172,6 +172,22 @@ public struct AgentSession: Decodable, Sendable, Identifiable, Equatable {
         public var github: Bool? = nil
         public var branch: String? = nil
     }
+    /// Что это была за работа: заголовок сессии, первый запрос (задача), последний
+    /// запрос или статус, коммиты ветки сверх main. Пустые поля — движок не нашёл.
+    public struct Context: Decodable, Sendable, Equatable {
+        public var title: String? = nil
+        public var task: String? = nil
+        public var last: String? = nil
+        public var commits: [String]? = nil
+        /// Коммитов ветки сверх main: 0 — своих нет, nil — не проверено.
+        public var own_commits: Int? = nil
+        /// Незакоммиченные файлы (имена, до трёх).
+        public var changed: [String]? = nil
+        /// Своей сессии нет — воркtree вела общая сессия с этим заголовком.
+        public var parent: String? = nil
+        /// Когда создан воркtree (epoch).
+        public var started: Double? = nil
+    }
     public let id: String
     public let kind: String
     public let agent: String
@@ -185,6 +201,7 @@ public struct AgentSession: Decodable, Sendable, Identifiable, Equatable {
     public let checks: Checks
     public let blockers: [Blocker]
     public var git: Git? = nil
+    public var context: Context? = nil
     public var cache_bytes: Int64? = nil
     public var whole_bytes: Int64? = nil
     public var can_cache: Bool? = nil

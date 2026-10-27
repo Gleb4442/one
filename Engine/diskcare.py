@@ -1556,7 +1556,7 @@ def load_jobs():
         path = os.path.join(JOBS, entry)
         if not os.path.isdir(path):
             continue
-        state, idle, sessions, cwd, name = None, None, set(), None, None
+        state, idle, sessions, cwd, name, extra = None, None, set(), None, None, {}
         try:
             state_path = os.path.join(path, "state.json")
             idle = now - os.path.getmtime(state_path)
@@ -1568,6 +1568,10 @@ def load_jobs():
                         if isinstance(data.get(k), str) and data.get(k)}
             cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else None
             name = data.get("name") if isinstance(data.get("name"), str) else None   # подпись для окна сессий
+            # Контекст для раздела «Сессии»: с чем задача пришла и на чём остановилась.
+            extra = {k: data.get(src) for k, src in (("intent", "intent"), ("detail", "detail"),
+                                                     ("worktree", "worktreePath"))
+                     if isinstance(data.get(src), str) and data.get(src)}
         except (OSError, ValueError, AttributeError):
             pass
         alive = live is None or entry in live or entry in PIN_JOBS   # pin: всегда живая
@@ -1575,7 +1579,7 @@ def load_jobs():
         terminal = isinstance(state, str) and state.lower() in TERMINAL_STATES and not alive
         jobs[entry] = {"dir": os.path.realpath(path), "state": state,
                        "idle": idle, "terminal": terminal, "alive": alive,
-                       "sessions": sessions, "cwd": cwd, "name": name}
+                       "sessions": sessions, "cwd": cwd, "name": name, **extra}
     return jobs
 
 
@@ -7006,16 +7010,21 @@ def codex_threads():
                 try:
                     cols = {r[1] for r in con.execute("pragma table_info(threads)")}
                     name = "name" if "name" in cols else "''"
-                    rows = con.execute(f"select id, {name}, title, cwd, updated_at from threads").fetchall()
+                    first = "first_user_message" if "first_user_message" in cols else "''"
+                    branch = "git_branch" if "git_branch" in cols else "''"
+                    rows = con.execute(f"select id, {name}, title, cwd, updated_at, {first}, {branch} "
+                                       "from threads").fetchall()
                 finally:
                     con.close()
             except Exception:
                 continue
-            for tid, nm, title, cwd, upd in rows:
+            for tid, nm, title, cwd, upd, first, branch in rows:
                 if isinstance(tid, str):
                     out[tid] = {"title": clean_title(nm) or clean_title(title),
                                 "cwd": cwd if isinstance(cwd, str) else None,
-                                "updated": upd if isinstance(upd, (int, float)) else None}
+                                "updated": upd if isinstance(upd, (int, float)) else None,
+                                "first": first if isinstance(first, str) else "",
+                                "branch": branch if isinstance(branch, str) else ""}
             return out
     try:
         with open(os.path.join(CODEX_HOME, "session_index.jsonl"), encoding="utf-8") as fh:
@@ -7029,6 +7038,300 @@ def codex_threads():
     except OSError:
         pass
     return out
+
+
+# --- Контекст сессии: что это была за работа ---------------------------------
+#
+# Имя воркtree («unified-search») или номер задачи не говорят, что там делали.
+# Подпись собирается из того, что агенты уже записали сами, ТОЛЬКО чтением:
+# Claude — заголовок сессии (custom-title от /rename, ai-title), первый и
+# последний запрос из транскрипта ~/.claude/projects/<папка>/<id>.jsonl, у
+# фоновой задачи — intent/detail из state.json; Codex — name/title и
+# first_user_message из state_*.sqlite; воркtree — коммиты ветки сверх main.
+# Текст обрезается, похожее на ключи/токены заменяется на «•••»; в журналы не
+# пишется, живёт только в sessions.json (локальное состояние окна).
+
+CONTEXT_HEAD = 2 * MB          # первый запрос — в начале транскрипта
+CONTEXT_TAIL = 512 * 1024      # заголовок и последний запрос — в конце
+CONTEXT_FILES = 3              # транскриптов на сессию (самые свежие + самый старый)
+_SECRETISH = re.compile(
+    r"(?:sk|pk|rk)-[A-Za-z0-9_\-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[abprs]-[A-Za-z0-9\-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-.]+"
+    r"|\b\d{6,}:[A-Za-z0-9_\-]{30,}|\b[A-Fa-f0-9]{32,}\b|[A-Za-z0-9+/_\-]{40,}={0,2}"
+    r"|(?i:(?:password|passwd|пароль|token|secret|api[_ -]?key)\s*[:=]\s*)\S+")
+
+
+def context_text(text, limit=220):
+    """Одна чистая строка для подписи: без тегов и разметки, ключи — «•••»."""
+    if not isinstance(text, str):
+        return ""
+    if "## My request:" in text:
+        text = text.split("## My request:", 1)[1]
+    text = re.sub(r"<[a-zA-Z_\-]{1,40}>.*?</[a-zA-Z_\-]{1,40}>", " ", text, flags=re.S)
+    text = re.sub(r"</?[a-zA-Z_\-]{1,40}[^>]{0,200}>", " ", text)
+    # Пути — по последней части (в них имя пользователя, и читать их незачем);
+    # пути в самом начале запроса (рабочая папка, вложения) — убрать совсем.
+    text = re.sub(r"^\s*(?:(?:~|/(?:Users|private|var|tmp|Volumes))(?:/[^\s/]+)+/?\s*)+", "", text)
+    text = re.sub(r"(?:~|/(?:Users|private|var|tmp|Volumes|Library|Applications|opt))(?:/[^\s/\"'`]+)+/?",
+                  lambda m: os.path.basename(m.group(0).rstrip("/.,;:")), text)
+    text = _SECRETISH.sub("•••", text)
+    text = re.sub(r"[`*#>]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" -–—:")
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def humanize_slug(slug):
+    """«notch-expanded-panel-resize» -> «Notch expanded panel resize»; не слаг — как есть."""
+    if not isinstance(slug, str) or not slug.strip():
+        return ""
+    slug = slug.strip()
+    if re.fullmatch(r"[a-z0-9]+(?:[-_][a-z0-9]+)+", slug):
+        words = re.split(r"[-_]", slug)
+        return " ".join(words)[:1].upper() + " ".join(words)[1:]
+    return slug
+
+
+def claude_project_dir(folder):
+    """Папка транскриптов Claude Code для рабочей папки (все не-буквоцифры -> «-»)."""
+    return os.path.join(CLAUDE_PROJECTS, re.sub(r"[^A-Za-z0-9]", "-", folder))
+
+
+_COMMANDISH = re.compile(r"\s*(?:!|/[A-Za-z][\w:-]*(?:\s|$))")   # «! git status», «/clear» — не запрос
+
+
+def _user_prompt(d):
+    """Текст запроса человека из строки транскрипта Claude; служебное — None."""
+    if d.get("type") != "user" or d.get("isMeta") or d.get("isSidechain") or d.get("toolUseResult") is not None:
+        return None
+    m = d.get("message")
+    c = m.get("content") if isinstance(m, dict) else None
+    if isinstance(c, list):
+        c = " ".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
+    if not isinstance(c, str):
+        return None
+    c = c.strip()
+    if not c or c.startswith(("<", "Caveat:", "[Request interrupted")):
+        return None
+    return c
+
+
+def transcript_context(path):
+    """{"custom", "ai", "first", "last"} из транскрипта Claude: голова и хвост файла,
+    только чтение. Нет файла или прав — {}."""
+    out = {}
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            head = fh.read(CONTEXT_HEAD)
+            tail = b""
+            if size > len(head):
+                fh.seek(max(len(head), size - CONTEXT_TAIL))
+                tail = fh.read()
+    except OSError:
+        return out
+    for chunk, is_tail in ((head, False), (tail, True)):
+        for raw in chunk.splitlines():
+            kind = None
+            probe = raw[:4096].replace(b'"type": "', b'"type":"')
+            for k in (b'"type":"custom-title"', b'"type":"ai-title"', b'"type":"last-prompt"', b'"type":"user"'):
+                if k in probe:
+                    kind = k
+                    break
+            if kind is None or (kind == b'"type":"user"' and "first" in out and not is_tail):
+                continue
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(d, dict):
+                continue
+            typ = d.get("type")
+            if typ == "custom-title" and isinstance(d.get("customTitle"), str):
+                out["custom"] = d["customTitle"]
+            elif typ == "ai-title" and isinstance(d.get("aiTitle"), str):
+                out["ai"] = d["aiTitle"]
+            elif typ == "last-prompt" and isinstance(d.get("lastPrompt"), str):
+                if not _COMMANDISH.match(d["lastPrompt"]):   # не команды shell/slash
+                    out["last"] = d["lastPrompt"]
+            elif typ == "user":
+                text = _user_prompt(d)
+                if text and _COMMANDISH.match(text):
+                    text = None
+                if text:
+                    if "first" not in out:
+                        out["first"] = text
+                    if is_tail or size <= len(head):
+                        out["last_user"] = text
+    if "last" not in out and out.get("last_user"):
+        out["last"] = out["last_user"]
+    out.pop("last_user", None)
+    return out
+
+
+TRANSCRIPT_CWDS = os.path.join(STATE_DIR, "transcript-cwds.json")
+TRANSCRIPT_INDEX_SECONDS = 30.0
+SHARED_SESSION_WORKTREES = 2   # сессия, бывшая в большем числе воркtree, — общая: её запрос не про этот
+_WT_CWD_RE = re.compile(rb'"cwd": ?"([^"]{1,600}?/\.claude/worktrees/[^"/]{1,200})')
+
+
+def _wt_key(path):
+    """<репо>/.claude/worktrees/<имя> — ключ воркtree без начала пути (симлинки, TCC)."""
+    return "/".join(path.rstrip("/").split("/")[-4:])
+
+
+def transcript_worktree_index(budget=TRANSCRIPT_INDEX_SECONDS):
+    """{ключ воркtree: [транскрипт, …]} — в каких транскриптах Claude рабочая папка
+    бывала внутри воркtree (сессии часто начинаются в домашней папке и уходят в
+    воркtree позже, их транскрипт лежит не в папке воркtree). Транскрипты только
+    дописываются, поэтому кэш (размер, mtime, ключи) дочитывает лишь новое;
+    не уложились в budget — остальное в следующий раз."""
+    cache = _read_json(TRANSCRIPT_CWDS, {})
+    files = cache.get("files") if isinstance(cache.get("files"), dict) else {}
+    out_files = {}
+    deadline = time.monotonic() + budget
+    stamped = []
+    # Сами сессии и их субагенты: агент с изоляцией в воркtree пишет свой транскрипт
+    # в <сессия>/subagents/, его первый запрос — поручение, ради которого создан воркtree.
+    for path in glob.glob(os.path.join(glob.escape(CLAUDE_PROJECTS), "*", "*.jsonl")) + \
+            glob.glob(os.path.join(glob.escape(CLAUDE_PROJECTS), "*", "*", "subagents", "*.jsonl")):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        stamped.append((st.st_mtime, st.st_size, path))
+    for mtime, size, path in sorted(stamped, reverse=True):      # свежие первыми
+        old = files.get(path) if isinstance(files.get(path), dict) else None
+        keys, start = set(), 0
+        if old and isinstance(old.get("size"), int) and old["size"] <= size:
+            if old["size"] == size and old.get("mtime") == mtime:
+                out_files[path] = old
+                continue
+            keys = set(old.get("keys") or [])
+            start = max(0, old["size"] - 4096)
+        if time.monotonic() > deadline:
+            if old:
+                out_files[path] = old
+            continue
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(start)
+                carry = b""
+                while True:
+                    chunk = fh.read(8 * MB)
+                    if not chunk:
+                        break
+                    buf = carry + chunk
+                    for m in _WT_CWD_RE.findall(buf):
+                        keys.add(_wt_key(m.decode("utf-8", "replace")))
+                    carry = buf[-4096:]
+        except OSError:
+            continue
+        out_files[path] = {"size": size, "mtime": mtime, "keys": sorted(keys)}
+    _write_atomic(TRANSCRIPT_CWDS, json.dumps({"files": out_files}, ensure_ascii=False))
+    idx = {}
+    for path, v in out_files.items():
+        keys = v.get("keys") or []
+        for k in keys:
+            idx.setdefault(k, []).append((path, len(keys)))
+    return idx
+
+
+def claude_transcripts(folder=None, ids=(), extra=()):
+    """Транскрипты Claude сессии: по папке (её каталог в projects) и по id сессий."""
+    found = set(extra)
+    if folder:
+        found.update(glob.glob(os.path.join(glob.escape(claude_project_dir(folder)), "*.jsonl")))
+    for sid in ids:
+        if isinstance(sid, str) and re.fullmatch(r"[0-9a-fA-F\-]{8,64}", sid):
+            found.update(glob.glob(os.path.join(glob.escape(CLAUDE_PROJECTS), "*", sid + ".jsonl")))
+    stamped = []
+    for f in found:
+        try:
+            stamped.append((os.path.getmtime(f), f))
+        except OSError:
+            pass
+    return [f for _, f in sorted(stamped)]
+
+
+def branch_commits(wt, limit=3):
+    """Темы коммитов ветки воркtree сверх main/master (новые первыми); [] — своих нет,
+    None — не с чем сравнить или git не ответил."""
+    for base in ("origin/main", "main", "origin/master", "master"):
+        if run(["git", "-C", wt, "rev-parse", "--verify", "-q", base], timeout=20):
+            out = run(["git", "-C", wt, "--no-optional-locks", "log", f"-{limit}", "--format=%s",
+                       "HEAD", "--not", base], timeout=20)
+            if out is None:
+                return None
+            return [context_text(x, 90) for x in out.splitlines() if x.strip()]
+    return None
+
+
+def session_context(sc, s, folder=None, ids=(), job=None, thread=None, wt=None):
+    """s["context"] = {"title", "task", "last", "commits"} — подпись, по которой человек
+    узнаёт сессию. Ничего не находится — поля пустые, имя остаётся прежним."""
+    ctx = {"title": "", "task": "", "last": "", "commits": []}
+    if sc.late():
+        s["context"] = ctx
+        return
+    tr = {}
+    files, shared = [], []
+    if s.get("agent") == "Claude":
+        own, shared = (sc.worktree_transcripts(folder) if folder and s.get("kind") == "claude_worktree"
+                       else ([], []))
+        files = claude_transcripts(folder, ids, own)
+    if files:
+        pick = files[-CONTEXT_FILES:]
+        if files[0] not in pick:
+            pick = [files[0]] + pick[1:]
+        for f in pick:                        # старые -> новые: заголовок и последний — из свежего
+            got = transcript_context(f)
+            for k, v in got.items():
+                if k == "first":
+                    tr.setdefault("first", v)
+                else:
+                    tr[k] = v
+    if job:
+        tr.setdefault("first", job.get("intent") or "")
+        if job.get("detail"):
+            tr["status"] = job["detail"]
+    if thread:
+        tr.setdefault("first", thread.get("first") or "")
+        if thread.get("title"):
+            tr.setdefault("ai", thread["title"])
+    name = s.get("name") or ""
+    title = context_text(tr.get("custom"), 80)
+    ai = humanize_slug(tr.get("ai"))
+    if not title and ai and ai.lower().replace(" ", "-") != name.lower():
+        title = context_text(ai, 80)
+    task = context_text(tr.get("first"))
+    if not title and task:
+        title = context_text(clean_title(tr.get("first")) or task, 80)
+    if not title and job and job.get("name") and job["name"] != name:
+        title = humanize_slug(job["name"])
+    ctx["title"] = title
+    ctx["task"] = task if task and task != title else ""
+    last = context_text(tr.get("status") or tr.get("last"), 160)
+    ctx["last"] = last if last and last not in (task, title) and not task.startswith(last.rstrip("…")) else ""
+    if not files and shared:
+        # Своей сессии нет — воркtree вела общая (оркестратор, интеграция). Её запрос
+        # не про этот воркtree, поэтому только «из какой сессии», без задачи.
+        got = transcript_context(claude_transcripts(extra=shared)[-1])
+        parent = context_text(got.get("custom"), 80) or context_text(humanize_slug(got.get("ai")), 80) \
+            or context_text(clean_title(got.get("first")), 80)
+        if parent:
+            ctx["parent"] = parent
+    if wt:
+        commits = branch_commits(wt)
+        ctx["commits"] = commits or []
+        ctx["own_commits"] = None if commits is None else len(commits)
+        facts = s.get("git") or {}
+        ctx["changed"] = [os.path.basename(c) or c for c in facts.get("changed") or []][:3]
+        try:
+            st = os.lstat(os.path.join(wt, ".git"))
+            ctx["started"] = int(getattr(st, "st_birthtime", 0) or st.st_mtime)
+        except OSError:
+            pass
+    s["context"] = ctx
 
 
 def tree_activity(path, now=None, limit=ACTIVITY_LIMIT, seconds=ACTIVITY_SECONDS, files=None):
@@ -7129,6 +7432,7 @@ def worktree_git_facts(wt):
                     break
     urls = _git_lines(["remote", "-v"], wt) or []
     return {"dirty": None if status is None else len(status),
+            "changed": [ln[3:].strip().strip('"').rstrip("/") for ln in (status or [])[:4]],
             "head": head[0] if head else None,
             "branch": (branch or "").strip() or None,
             "pushed": pushed,
@@ -7238,6 +7542,16 @@ class SessionScan:
                 best = max(best or 0, ts)
         return best
 
+    def worktree_transcripts(self, wt):
+        """Транскрипты Claude, где рабочая папка бывала внутри воркtree (индекс — один на проход):
+        ([своя сессия — была в 1–2 воркtree], [общая — ходила по многим])."""
+        if getattr(self, "_wt_index", None) is None:
+            self._wt_index = transcript_worktree_index()
+        own, shared = [], []
+        for path, n in self._wt_index.get(_wt_key(wt), []):
+            (own if n <= SHARED_SESSION_WORKTREES else shared).append(path)
+        return own, shared
+
     def thread_for_cwd(self, root):
         best = None
         for tid, t in self.threads.items():
@@ -7315,7 +7629,8 @@ def _base(kind, key, root, agent, name, project, paths=None, title=""):
                                        else hashlib.sha1(key.encode()).hexdigest()[:10])
     return {"id": sid, "kind": kind, "agent": agent, "name": name, "title": title, "project": project,
             "root": root, "paths": paths or [root], "parts": [], "blockers": [],
-            "checks": {"procs": "unknown", "clean": "na", "pushed": "na"}, "size": 0, "whole_bytes": 0}
+            "checks": {"procs": "unknown", "clean": "na", "pushed": "na"}, "size": 0, "whole_bytes": 0,
+            "context": {"title": "", "task": "", "last": "", "commits": []}}
 
 
 def inspect_worktree(sc, kind, wt, repo=None):
@@ -7331,10 +7646,13 @@ def inspect_worktree(sc, kind, wt, repo=None):
         name, project, agent = os.path.basename(wt), os.path.basename(repo or os.path.dirname(wt)), "Claude"
     th = sc.thread_for_cwd(wt)
     title = th[1].get("title") if th else ""
-    if not title:
-        for jid, job in sc.jobs.items():
-            if job.get("cwd") and (job["cwd"] == wt or job["cwd"].startswith(wt + "/")):
-                title = job.get("name") or ""
+    wjob = None
+    for jid, job in sc.jobs.items():
+        where = [w for w in (job.get("worktree"), job.get("cwd")) if w]
+        if any(os.path.realpath(w) == wt or w == wt or w.startswith(wt + "/") for w in where):
+            wjob = job
+            title = title or job.get("name") or ""
+            break
     s = _base(kind, wt, wt, agent, name, project, title=title)
     s["repo"] = repo
     for c in worktree_cache_parts(wt):
@@ -7382,6 +7700,8 @@ def inspect_worktree(sc, kind, wt, repo=None):
             pass
     if th and th[1].get("updated"):
         stamps.append(th[1]["updated"])
+    session_context(sc, s, folder=wt, ids=(wjob or {}).get("sessions") or (), job=wjob,
+                    thread=th[1] if th else None, wt=wt if facts.get("head") else None)
     return _finish(sc, s, [wt], stamps)
 
 
@@ -7429,6 +7749,7 @@ def inspect_job(sc, jid, job):
     # Только по id сессии задачи: cwd задачи часто — домашняя папка, и «папка»
     # совпала бы с любой сессией на машине.
     stamps = [sc.transcript_ts(ids=job.get("sessions") or ())]
+    session_context(sc, s, ids=job.get("sessions") or (), job=job)
     try:
         stamps.append(activity_time(os.lstat(os.path.join(root, "state.json")), sc.now))
     except OSError:
@@ -7479,6 +7800,9 @@ def inspect_artifacts(sc, tid, dirs):
     s = _base("codex_artifacts", tid, dirs[0], "Codex", th.get("title") or tid, project, paths=dirs,
               title=th.get("title") or "")
     s["thread"] = tid
+    session_context(sc, s, thread=th)
+    if s["context"]["title"] == s["name"]:
+        s["context"]["title"] = ""     # имя уже и есть заголовок треда
     total = 0
     for d in dirs:
         files = []
@@ -7777,8 +8101,14 @@ def sessions_lines(data, show_all=False):
     for s in (ss if show_all else offered):
         idle = "активность неизвестна" if s.get("idle_s") is None else f"нет активности {age(s['idle_s'])}"
         agent = s.get("agent") or "ничья"
+        ctx = s.get("context") or {}
         out.append(f"• {s['name']} — {agent} · {s.get('project') or '—'} · {idle} · {fmt(s['size'])}"
-                   + (f" · «{s['title']}»" if s.get("title") and s["title"] != s["name"] else ""))
+                   + (f" · «{ctx.get('title') or s['title']}»" if (ctx.get("title") or s.get("title"))
+                      and (ctx.get("title") or s["title"]) != s["name"] else ""))
+        if ctx.get("task"):
+            out.append(f"    задача: {ctx['task']}")
+        if ctx.get("parent"):
+            out.append(f"    из сессии «{ctx['parent']}»")
         c = s["checks"]
         checks = [f"процессов нет {mark[c['procs']]}" if c["procs"] != "bad" else "процесс держит ✗"]
         if c["clean"] != "na":

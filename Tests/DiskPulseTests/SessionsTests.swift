@@ -13,8 +13,13 @@ import Testing
 @Test func dirtyWorktreeCardOffersOnlyCacheWithReason() throws {
     let s = SessionsSnapshotDemo.report().sessions[0]
     let m = SessionCardModel(s, language: .russian)
-    #expect(m.title == "export-setup")
-    #expect(m.subtitle == "Codex · app · нет активности 3 дн.")
+    #expect(m.title == "Setup button in settings")
+    #expect(m.subtitle == "Codex · app · export-setup · нет активности 3 дн.")
+    #expect(m.task?.hasPrefix("Add a button in settings") == true)
+    #expect(m.last == "Make the button smaller and move it under the list")
+    #expect(m.commits == ["Add export setup button"])
+    #expect(m.facts.map(\.label) == ["Задача", "Последнее", "Коммиты", "Изменения", "Начата"])
+    #expect(m.facts[3].text == "SettingsView.swift, Export.swift")
     #expect(m.canCache && !m.canWhole)
     #expect(m.wholeReason == "7 незакоммиченных файлов")
     #expect(m.checks == [.init(label: "процессов нет", state: .ok), .init(label: "чисто", state: .bad),
@@ -32,13 +37,15 @@ import Testing
     #expect(m.checks.count == 1)
     #expect(m.lines.map(\.label) == ["Данные — текст в бэкап, медиа без копии"])
     #expect(m.subtitle.hasSuffix("нет активности 4 дн."))
+    #expect(m.title == "Check the performance test audio")   // без контекста — прежнее имя
+    #expect(m.task == nil && m.commits.isEmpty)
 }
 
 @Test func sessionCardTranslatesReasonsByCode() throws {
     let s = SessionsSnapshotDemo.report().sessions[0]
     let m = SessionCardModel(s, language: .english)
     #expect(m.wholeReason == "uncommitted files: 7")
-    #expect(m.subtitle == "Codex · app · idle for 3 d")
+    #expect(m.subtitle == "Codex · app · export-setup · idle for 3 d")
     let unpushed = AgentSession.Blocker(code: "unpushed", text: "коммит не на GitHub", github: false)
     #expect(SessionCardModel.reason(unpushed, language: .german) == "Commit nicht gepusht")
     #expect(SessionCardModel.idle(nil, language: .russian) == "активность неизвестна")
@@ -58,4 +65,19 @@ import Testing
     #expect(m.wholeReason == nil)   // «не проверено» — не причина, а отказ показать
     #expect(!m.canCache && !m.canWhole)
     #expect(!s.isOffered)
+}
+
+@Test func worktreeWithoutOwnSessionSaysWhereItCameFrom() throws {
+    let json = """
+    {"id": "cw-1", "kind": "claude_worktree", "agent": "Claude", "name": "hub-press", "project": "app",
+     "root": "/r/.claude/worktrees/hub-press", "size": 10, "idle_s": 90000, "parts": [],
+     "checks": {"procs": "ok", "clean": "ok", "pushed": "ok"}, "blockers": [],
+     "context": {"title": "", "task": "", "last": "", "commits": [], "own_commits": 0, "parent": "Launch check"}}
+    """
+    let s = try JSONDecoder().decode(AgentSession.self, from: Data(json.utf8))
+    let m = SessionCardModel(s, language: .russian)
+    #expect(m.title == "hub-press")
+    #expect(m.subtitle == "Claude · app · нет активности 25 ч")
+    #expect(m.facts == [.init(label: "Из сессии", text: "«Launch check»", lines: 1),
+                        .init(label: "Коммиты", text: "своих нет — всё уже в main", lines: 1)])
 }

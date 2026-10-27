@@ -26,6 +26,18 @@ struct SessionCardModel: Equatable {
 
     let title: String
     let subtitle: String
+    /// С чего началась сессия (первый запрос или задача), последний запрос/статус, коммиты ветки.
+    let task: String?
+    let last: String?
+    let commits: [String]
+    /// Строки «что это была за работа» в раскрытой строке: подпись + текст.
+    struct Fact: Equatable {
+        let label: String
+        let text: String
+        var lines: Int = 2
+        var primary: Bool = false
+    }
+    let facts: [Fact]
     let checks: [Check]
     let lines: [Line]
     /// Почему сессию нельзя удалить целиком (красная строка); nil — можно.
@@ -36,12 +48,43 @@ struct SessionCardModel: Equatable {
     let wholeBytes: Int64
 
     init(_ s: AgentSession, language: InterfaceLanguage = .current) {
-        title = s.name
+        // Имя воркtree или номер задачи не говорят, что там делали: заголовок —
+        // из контекста сессии, а техническое имя уходит в подпись.
+        func nonEmpty(_ v: String?) -> String? { (v ?? "").trimmingCharacters(in: .whitespaces).isEmpty ? nil : v }
+        let human = nonEmpty(s.context?.title)
+        title = human ?? s.name
         let agent = s.agent.isEmpty ? L("ничья", language: language) : s.agent
         var sub = [agent]
         if let p = s.project, !p.isEmpty, p != "—" { sub.append(p) }
+        if human != nil, s.kind != "codex_artifacts" { sub.append(s.name) }
         sub.append(Self.idle(s.idle_s, language: language))
         subtitle = sub.joined(separator: " · ")
+        task = nonEmpty(s.context?.task)
+        last = nonEmpty(s.context?.last)
+        commits = (s.context?.commits ?? []).filter { !$0.isEmpty }
+        var facts: [Fact] = []
+        if let task { facts.append(Fact(label: L("Задача", language: language), text: task, lines: 4, primary: true)) }
+        if let parent = nonEmpty(s.context?.parent) {
+            facts.append(Fact(label: L("Из сессии", language: language), text: "«\(parent)»", lines: 1))
+        }
+        if let last { facts.append(Fact(label: L("Последнее", language: language), text: last)) }
+        if !commits.isEmpty {
+            facts.append(Fact(label: L("Коммиты", language: language), text: commits.joined(separator: " · ")))
+        } else if s.context?.own_commits == 0 {
+            facts.append(Fact(label: L("Коммиты", language: language),
+                              text: L("своих нет — всё уже в main", language: language), lines: 1))
+        }
+        if let changed = s.context?.changed, !changed.isEmpty {
+            facts.append(Fact(label: L("Изменения", language: language), text: changed.joined(separator: ", "), lines: 1))
+        }
+        if let started = s.context?.started, started > 0 {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: language.rawValue)
+            f.setLocalizedDateFormatFromTemplate("d MMM")
+            facts.append(Fact(label: L("Начата", language: language),
+                              text: f.string(from: Date(timeIntervalSince1970: started)), lines: 1))
+        }
+        self.facts = facts
 
         var checks: [Check] = []
         func state(_ v: String) -> CheckState { v == "ok" ? .ok : v == "bad" ? .bad : .unknown }
@@ -167,7 +210,7 @@ struct SessionRow: View {
                         .rotationEffect(.degrees(expanded ? 180 : 0))
                 }
                 .contentShape(Rectangle())
-                .help(session.title ?? "")
+                .help(session.context?.task ?? session.title ?? "")
             }
             .buttonStyle(.plain)
             .disabled(isDone)
@@ -188,6 +231,14 @@ struct SessionRow: View {
 
     @ViewBuilder private func details(_ m: SessionCardModel) -> some View {
         VStack(alignment: .leading, spacing: 8) {
+            if !m.facts.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(m.facts.enumerated()), id: \.offset) { _, f in
+                        contextLine(f.label, f.text, lines: f.lines, primary: f.primary)
+                    }
+                }
+                .textSelection(.enabled)
+            }
             HStack(spacing: 10) {
                 ForEach(Array(m.checks.enumerated()), id: \.offset) { _, c in
                     HStack(spacing: 3) {
@@ -218,6 +269,14 @@ struct SessionRow: View {
             }
             footer(m)
         }
+    }
+
+    private func contextLine(_ label: String, _ text: String, lines: Int, primary: Bool = false) -> some View {
+        (Text(label + "  ").foregroundColor(.secondary.opacity(0.75)).font(.system(size: 10, weight: .medium))
+         + Text(text).foregroundColor(primary ? .primary.opacity(0.85) : .secondary).font(.system(size: 10.5)))
+            .lineLimit(lines)
+            .fixedSize(horizontal: false, vertical: true)
+            .help(text)
     }
 
     @ViewBuilder private func footer(_ m: SessionCardModel) -> some View {

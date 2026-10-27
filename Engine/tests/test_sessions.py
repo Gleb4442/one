@@ -9,6 +9,7 @@
 открытые файлы — настоящие (lsof), «живой» процесс — `sleep` с cwd в воркtree.
 """
 import json
+import re
 import os
 import shutil
 import sqlite3
@@ -390,6 +391,57 @@ try:
             else:
                 os.environ[k] = v
     check("pinned worktree is protected", not dc2.permitted(os.path.join(WT["dirty-task"], "node_modules")))
+
+    # --- Контекст: что это была за работа ----------------------------------------
+    check("context: paths dropped, secrets masked, tags removed",
+          dc.context_text("/Users/me/Desktop/app <command-name>x</command-name> Почини вход, ключ " + "sk-" + "abcdefghijklmnop1234 и /Users/me/a/b.swift")
+          == "Почини вход, ключ ••• и b.swift")
+    check("context: slug title humanized", dc.humanize_slug("notch-panel-resize") == "Notch panel resize"
+          and dc.humanize_slug("Уже фраза") == "Уже фраза")
+    CP = os.path.join(HOME, ".claude", "projects")
+    own_wt = os.path.join(HOME, "Developer", "app", ".claude", "worktrees", "wt-own")
+    lines = [
+        {"type": "user", "isMeta": True, "message": {"role": "user", "content": "<local-command-caveat>x</local-command-caveat>"}},
+        {"type": "user", "cwd": HOME, "message": {"role": "user", "content": HOME + "/Developer/app Сделай поиск по истории, token: hunter2"}},
+        {"type": "user", "cwd": HOME, "toolUseResult": {}, "message": {"role": "user", "content": [{"type": "tool_result"}]}},
+        {"type": "ai-title", "aiTitle": "history-search"},
+        {"type": "last-prompt", "lastPrompt": "Сделай поле поиска поменьше"},
+        {"type": "last-prompt", "lastPrompt": "! git status"},
+    ]
+    own_file = os.path.join(CP, re.sub(r"[^A-Za-z0-9]", "-", HOME), "11111111-aaaa.jsonl")
+    write(own_file, "\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n")
+    got = dc.transcript_context(own_file)
+    check("transcript: first real prompt, ai title, last non-shell prompt",
+          got.get("ai") == "history-search" and got.get("last") == "Сделай поле поиска поменьше"
+          and got.get("first", "").endswith("token: hunter2"))
+    # Общая сессия ходила по трём воркtree, своя (субагент) — только по одному
+    hub = os.path.join(CP, "-hub", "22222222-bbbb.jsonl")
+    write(hub, "\n".join(json.dumps({"type": "user", "cwd": os.path.join(HOME, "Developer", "app", ".claude", "worktrees", n),
+                                     "message": {"role": "user", "content": "Интеграция всего"}})
+                         for n in ("wt-own", "wt-b", "wt-c")) + "\n" + json.dumps({"type": "ai-title", "aiTitle": "Integrate all"}) + "\n")
+    sub = os.path.join(CP, "-hub", "22222222-bbbb", "subagents", "agent-1.jsonl")
+    write(sub, json.dumps({"type": "user", "cwd": own_wt, "message": {"role": "user", "content": "Добавь кнопку экспорта в настройки"}}) + "\n")
+    with later():
+        sc = dc.SessionScan(budget=60)
+        own, shared = sc.worktree_transcripts(own_wt)
+        check("index: subagent transcript is own, hub transcript is shared", own == [sub] and shared == [hub])
+        fake = {"agent": "Claude", "kind": "claude_worktree", "name": "wt-own"}
+        dc.session_context(sc, fake, folder=own_wt)
+        check("worktree context from its own (subagent) session",
+              fake["context"]["title"] == "Добавь кнопку экспорта в настройки" and not fake["context"].get("parent"))
+        lonely = {"agent": "Claude", "kind": "claude_worktree", "name": "wt-b"}
+        dc.session_context(sc, lonely, folder=os.path.join(HOME, "Developer", "app", ".claude", "worktrees", "wt-b"))
+        check("worktree led only by a shared session: no task, only parent",
+              lonely["context"]["title"] == "" and lonely["context"]["task"] == ""
+              and lonely["context"].get("parent") == "Integrate all")
+    check("index cache written and reused", os.path.isfile(dc.TRANSCRIPT_CWDS)
+          and own_file in json.load(open(dc.TRANSCRIPT_CWDS))["files"])
+    sessions_c, _ = scan()
+    cx = by_name(sessions_c, "clean-task")
+    up = by_name(sessions_c, "unpushed-task")
+    check("codex worktree: thread title, no own commits", cx and cx["context"]["title"] == "Почистить клиент"
+          and cx["context"]["own_commits"] == 0)
+    check("unpushed worktree lists its own commit", up and up["context"]["commits"] == ["local only"])
 
     # --- Бэкапы: хранение и учёт ------------------------------------------------
     old = os.path.join(dc.BACKUP_ROOT, "2000-01-01", "xa-old")

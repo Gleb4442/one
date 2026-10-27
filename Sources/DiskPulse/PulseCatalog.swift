@@ -1,6 +1,13 @@
 // Interface translations. Russian templates are the stable lookup keys.
 enum PulseCatalog {
     static let entries: [String: [String: String]] = [
+        "Из сессии": ["en": "From session", "es": "De la sesión", "fr": "De la session", "de": "Aus Sitzung", "zh-Hans": "来自会话", "hi": "सत्र से", "ar": "من الجلسة"],
+        "Изменения": ["en": "Changes", "es": "Cambios", "fr": "Modifications", "de": "Änderungen", "zh-Hans": "改动", "hi": "बदलाव", "ar": "التغييرات"],
+        "Начата": ["en": "Started", "es": "Iniciada", "fr": "Commencée", "de": "Begonnen", "zh-Hans": "开始于", "hi": "शुरू", "ar": "بدأت"],
+        "своих нет — всё уже в main": ["en": "none of its own — all already in main", "es": "ninguno propio: todo ya está en main", "fr": "aucun en propre — tout est déjà dans main", "de": "keine eigenen — alles schon in main", "zh-Hans": "没有自己的提交，全部已在 main 中", "hi": "अपने नहीं — सब पहले से main में", "ar": "لا شيء خاص بها — كل شيء في main بالفعل"],
+        "Задача": ["en": "Task", "es": "Tarea", "fr": "Tâche", "de": "Aufgabe", "zh-Hans": "任务", "hi": "काम", "ar": "المهمة"],
+        "Последнее": ["en": "Last", "es": "Último", "fr": "Dernier", "de": "Zuletzt", "zh-Hans": "最近", "hi": "आख़िरी", "ar": "الأخير"],
+        "Коммиты": ["en": "Commits", "es": "Commits", "fr": "Commits", "de": "Commits", "zh-Hans": "提交", "hi": "कमिट", "ar": "الالتزامات"],
         "Сессии": ["en": "Sessions", "es": "Sesiones", "fr": "Sessions", "de": "Sitzungen", "zh-Hans": "会话", "hi": "सत्र", "ar": "الجلسات"],
         "можно освободить": ["en": "can be freed", "es": "se pueden liberar", "fr": "peuvent être libérés", "de": "können frei werden", "zh-Hans": "可释放", "hi": "खाली किया जा सकता है", "ar": "يمكن تحريرها"],
         "ничья": ["en": "unowned", "es": "sin dueño", "fr": "sans propriétaire", "de": "ohne Besitzer", "zh-Hans": "无归属", "hi": "बिना स्वामी", "ar": "بلا مالك"],
