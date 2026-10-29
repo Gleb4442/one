@@ -35,11 +35,20 @@ enum SessionsSnapshotDemo {
        "title": "Landing page redesign", "project": "site", "root": "/Users/me/.gemini/antigravity/conversations/c.db",
        "size": 310000000, "idle_s": 604800,
        "parts": [{"path": "/Users/me/.gemini/antigravity/conversations/c.db", "cat": "data", "bytes": 90000000, "copy": "none"},
-                 {"path": "/Users/me/.gemini/antigravity/brain/c", "cat": "data", "bytes": 220000000, "copy": "none"}],
+                 {"path": "/Users/me/.gemini/antigravity/brain/c/.tempmediaStorage", "cat": "cache", "bytes": 140000000, "copy": "temp"},
+                 {"path": "/Users/me/.gemini/antigravity/brain/c", "cat": "data", "bytes": 80000000, "copy": "none"}],
+       "checks": {"procs": "ok", "clean": "na", "pushed": "na"},
+       "blockers": [{"code": "cache_only", "text": "сам разговор DiskPulse не удаляет — только временные файлы"}],
+       "cache_bytes": 140000000, "whole_bytes": 310000000, "can_cache": true, "can_whole": false, "offered": true, "listed": true,
+       "view_only": false, "inactive": true, "freeable": 140000000, "fingerprint": "f4"},
+      {"id": "ag-5", "kind": "antigravity", "agent": "Antigravity", "agent_id": "antigravity", "name": "Fix login form",
+       "title": "Fix login form", "project": "site", "root": "/Users/me/.gemini/antigravity/conversations/d.db",
+       "size": 120000000, "idle_s": 1209600,
+       "parts": [{"path": "/Users/me/.gemini/antigravity/conversations/d.db", "cat": "data", "bytes": 120000000, "copy": "none"}],
        "checks": {"procs": "ok", "clean": "na", "pushed": "na"},
        "blockers": [{"code": "view_only", "text": "только просмотр: удалять сессии этого агента DiskPulse пока не умеет"}],
-       "cache_bytes": 0, "whole_bytes": 310000000, "can_cache": false, "can_whole": false, "offered": false, "listed": true,
-       "view_only": true, "inactive": true, "freeable": 0, "fingerprint": "f4"}
+       "cache_bytes": 0, "whole_bytes": 120000000, "can_cache": false, "can_whole": false, "offered": false, "listed": true,
+       "view_only": true, "inactive": true, "freeable": 0, "fingerprint": "f5"}
      ]}
     """
 

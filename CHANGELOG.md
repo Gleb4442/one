@@ -12,11 +12,14 @@ Sections: **Added**, **Changed**, **Fixed**, **Safety** (anything about what can
 ## [Unreleased]
 
 ### Added
+- One-click cleanup per agent: in Sessions, pick Claude Code, Codex or Antigravity and press «Clear cache: <agent>» — caches of all its inactive sessions go at once, with no extra confirmation (only that agent is touched).
+- Antigravity: temp files of idle conversations (browser DOM snapshots and frames in `.tempmediaStorage`, click screenshots in `.system_generated/click_feedback`) can be cleared. The conversation itself, its messages, logs and plans are never deleted.
 - Sessions by agent: the Sessions section has a switcher — All, Claude Code, Codex, Antigravity and other agents — with a count for each. The summary and «Clean caches for all» apply only to the selected agent.
 - Antigravity conversations (Google's agent IDE) appear in Sessions as view only: size, project, how long they have been idle. DiskPulse does not delete them.
 - Build queue: when free space drops below 4 GB and two or more builds are running, DiskPulse pauses the newest build (the whole process tree) and resumes it, oldest first, once 8 GB are free or no other build is running. One build always keeps running; apps and builds you paused yourself are never touched. Off with `"throttle": false` in config.json; limits via `throttle_pause_gb` / `throttle_resume_gb`.
 
 ### Safety
+- `~/.gemini` stays closed to deletion except exactly `antigravity/brain/<uuid>/.tempmediaStorage` and `.../.system_generated/click_feedback` (both keys enforce it); whole-conversation delete for Antigravity is refused by the engine.
 - Sessions of agents DiskPulse only shows (Antigravity) cannot be cleaned, deleted or pinned: the engine refuses even a direct command.
 - Compacting a repository after deleting Codex snapshots no longer removes git objects younger than 15 minutes, and checks again that no git command started before the final prune. A commit in a neighbouring worktree can no longer lose freshly written objects.
 - Folders of running ARM tasks and of registered agent sessions (Hermes, Cursor and others, not only Claude and Codex) count as in use: nothing inside them is cleaned.

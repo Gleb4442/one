@@ -410,7 +410,7 @@ PROTECTED = [p for p in [
     CURRENT_JOB,                   # своя задача целиком
     SPM_CANONICAL,                 # общий склад чекаутов (если задан в config.json)
     H("Library/Caches/org.swift.swiftpm"),   # бинарные артефакты SwiftPM
-    H(".gemini"), H(".cursor"),    # контекст других агентов (~/.codex — codex_closed ниже)
+    H(".cursor"),                  # контекст других агентов (~/.codex, ~/.gemini — *_closed ниже)
     H(".hermes"),                  # сессии, память и навыки Hermes Agent
     H("Library/Keychains"), H("Library/Mail"), H("Library/Messages"),
     H("Documents"), H("Desktop"), H("Pictures"), H("Movies"), H("Music"),
@@ -483,6 +483,25 @@ _CODEX_OPEN = [_glob_re(CODEX_WT + "/*/*/**"), _glob_re(CODEX_VIS + "/*/*/*/*"),
                _glob_re(CODEX_VIS + "/*/*/*/*/**")]
 
 
+GEMINI_HOME = H(".gemini")
+# Временные файлы разговора Antigravity — единственное, что открыто в ~/.gemini:
+# снимки DOM и кадры браузерного агента (.tempmediaStorage) и скриншоты кликов
+# (.system_generated/click_feedback). Только сами эти каталоги, целиком.
+ANTIGRAVITY_TEMP_PARTS = (".tempmediaStorage", ".system_generated/click_feedback")
+_UUID_PAT = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_GEMINI_OPEN = re.compile("^" + re.escape(GEMINI_HOME + "/antigravity/brain/") + _UUID_PAT + "/(?:"
+                          + "|".join(re.escape(p) for p in ANTIGRAVITY_TEMP_PARTS) + ")$")
+ALLOWED.append(_GEMINI_OPEN)
+
+
+def gemini_closed(real):
+    """~/.gemini закрыт целиком (настройки, разговоры, brain, логи, …), кроме
+    временных каталогов разговора Antigravity (_GEMINI_OPEN)."""
+    if real != GEMINI_HOME and not real.startswith(GEMINI_HOME + "/"):
+        return False
+    return not _GEMINI_OPEN.match(real)
+
+
 def codex_closed(real):
     """~/.codex закрыт целиком (сам каталог, sessions, archived_sessions,
     thread_history, logs, auth, config, plugins, packages, hooks, …), кроме
@@ -497,7 +516,7 @@ def permitted(path):
     c = canonical(path)
     if not any(c.startswith(r + "/") for r in DELETE_ROOTS):
         return False
-    if codex_closed(c):
+    if codex_closed(c) or gemini_closed(c):
         return False
     for p in PROTECTED:
         if c == p or c.startswith(p + "/"):
@@ -837,6 +856,10 @@ def second_key(path):
     if codex_closed(real) or codex_real.startswith(real + "/") or \
             (real.startswith(codex_real + "/") and codex_closed(CODEX_HOME + real[len(codex_real):])):
         return False
+    gemini_real = os.path.realpath(GEMINI_HOME)
+    if gemini_closed(real) or gemini_real.startswith(real + "/") or real == gemini_real or \
+            (real.startswith(gemini_real + "/") and gemini_closed(GEMINI_HOME + real[len(gemini_real):])):
+        return False
     if GIT_PACK_TMP_RX.match(real):
         try:   # временный файл упаковки git — только обычным файлом, не каталог и не ссылка
             return stat.S_ISREG(os.lstat(path).st_mode) and os.path.realpath(path) == real
@@ -1104,6 +1127,13 @@ def safety_selftest():
               H(".claude.json"), H(".claude/settings.json"), H(".claude/skills/x"),
               H("Documents/x"), H("Desktop/x"), SPM_CANONICAL, H("Library/Caches/org.swift.swiftpm"),
               H(".codex/x"), wt, os.path.join(wt, ".git"), os.path.join(wt, "Sources"),
+              GEMINI_HOME, H(".gemini/antigravity"), H(".gemini/antigravity/brain"),
+              H(".gemini/antigravity/conversations/00000000-0000-4000-8000-000000000000.db"),
+              H(".gemini/antigravity/brain/00000000-0000-4000-8000-000000000000"),
+              H(".gemini/antigravity/brain/00000000-0000-4000-8000-000000000000/.system_generated"),
+              H(".gemini/antigravity/brain/00000000-0000-4000-8000-000000000000/.system_generated/logs"),
+              H(".gemini/antigravity/brain/00000000-0000-4000-8000-000000000000/.tempmediaStorage/x.png"),
+              H(".gemini/antigravity/brain/x/.tempmediaStorage"),
               H("Developer/x/.git/objects"), *EXTRA_PROTECTED]
     refuse += [SHARED_TMP, os.path.join(SHARED_TMP, f"claude-{os.getuid()}"),
                os.path.join(SHARED_TMP, f"claude-{os.getuid()}", "x"), os.path.join(SHARED_TMP, "tmux-501"),
@@ -6957,11 +6987,13 @@ _KIND_AGENT = {"claude_job": "Claude", "claude_worktree": "Claude", "codex_workt
 # Ничья запись /private/tmp — по слову агента в имени (claude-build, x_codex, gemini.tmp).
 _TMP_AGENT_RE = re.compile(r"(?:^|[^a-z0-9])(claude|codex|antigravity|gemini|cursor|opencode|hermes|qwen|aider|copilot)"
                            r"(?:$|[^a-z])")
-# Только просмотр: сессии других агентов движок показывает (размер, когда молчит,
-# о чём была), но не удаляет — их форматы и то, как приложение переживёт пропажу
-# файлов, не проверены. Действия cache/whole/pin для них — отказ.
+# Сессии других агентов: движок показывает их (размер, когда молчит, о чём была)
+# и убирает только временные файлы («кэш»), сам разговор — никогда: его формат и
+# то, как приложение переживёт пропажу, не проверены. whole для них — отказ.
+# Нет временных файлов — «только просмотр» (view_only).
 VIEW_ONLY_KINDS = ("antigravity",)
 VIEW_ONLY_TEXT = "только просмотр: удалять сессии этого агента DiskPulse пока не умеет"
+CACHE_ONLY_TEXT = "сам разговор DiskPulse не удаляет — только временные файлы"
 # Antigravity (Google, ~/.gemini/antigravity): разговор = conversations/<id>.db|pb
 # + brain/<id>/ (планы, скриншоты, логи); заголовки — conversation_summaries.db.
 ANTIGRAVITY = H(".gemini", "antigravity")
@@ -7655,14 +7687,21 @@ def _finish(sc, s, activity_paths, extra_ts=()):
 
 
 def _view_only(s):
-    """Сессия агента, которую движок только показывает: ни кэша, ни «целиком»."""
-    if not any(b["code"] == "view_only" for b in s["blockers"]):
-        s["blockers"].append({"code": "view_only", "text": VIEW_ONLY_TEXT})
-    s["view_only"] = True
+    """Сессия другого агента: целиком — никогда; временные файлы («кэш») — можно,
+    если есть и сессия неактивна. Без них — только просмотр."""
+    s["blockers"] = [b for b in s["blockers"] if b["code"] not in ("view_only", "cache_only")]
     s["listed"] = bool(s.get("offered"))
-    s["can_cache"] = s["can_whole"] = s["offered"] = False
-    s["freeable"] = 0
-    s["whole_reason"] = VIEW_ONLY_TEXT
+    s["can_whole"] = False
+    s["view_only"] = not s.get("can_cache")
+    if s["view_only"]:
+        s["blockers"].append({"code": "view_only", "text": VIEW_ONLY_TEXT})
+        s["can_cache"] = s["offered"] = False
+        s["freeable"] = 0
+        s["whole_reason"] = VIEW_ONLY_TEXT
+    else:
+        s["blockers"].append({"code": "cache_only", "text": CACHE_ONLY_TEXT})
+        s["freeable"] = s["cache_bytes"]
+        s["whole_reason"] = CACHE_ONLY_TEXT
     return s
 
 
@@ -8048,9 +8087,17 @@ def inspect_antigravity(sc, cid, info):
               paths=paths, title=title, agent_id="antigravity")
     s["conversation"] = cid
     for p, b in zip(paths, sizes):
-        s["parts"].append(_part(p, "data", b, "none"))
+        temp = 0
+        if p == info.get("brain"):
+            for rel in ANTIGRAVITY_TEMP_PARTS:
+                t = os.path.join(p, rel)
+                if os.path.isdir(t) and not os.path.islink(t):
+                    tb = du(t, timeout=60)
+                    if tb:
+                        temp += tb
+                        s["parts"].append(_part(t, "cache", tb, "temp"))
+        s["parts"].append(_part(p, "data", max(0, b - temp), "none"))
     s["size"] = s["whole_bytes"] = sum(sizes)
-    s["blockers"].append({"code": "view_only", "text": VIEW_ONLY_TEXT})
     return _finish(sc, s, paths, [info.get("updated")])
 
 
@@ -8301,7 +8348,8 @@ def sessions_lines(data, show_all=False, agent=None):
                           else f"на remote {mark[c['pushed']]}")
         out.append("    проверки: " + " · ".join(checks))
         for p in s["parts"]:
-            label = {"cache": "кэш сборки — пересоберётся", "worktree": "воркtree целиком",
+            label = {"cache": "временные файлы — без копии" if p.get("copy") == "temp" else "кэш сборки — пересоберётся",
+                     "worktree": "воркtree целиком",
                      "data": {"full": "данные — копия в бэкап", "partial": "данные — часть без копии",
                               "none": "данные — без копии"}.get(p["copy"], "данные")}[p["cat"]]
             out.append(f"      {fmt(p['bytes']):>9}  {label}: {short(p['path'])}")
@@ -8475,7 +8523,8 @@ def make_backup(s, action, now=None):
                 entry = {"path": p["path"], "cat": p["cat"], "bytes": p["bytes"]}
                 if p["cat"] == "cache":
                     entry["copy"] = "none"
-                    entry["why"] = "пересобираемый кэш — без копии"
+                    entry["why"] = ("временные файлы агента — без копии" if p.get("copy") == "temp"
+                                    else "пересобираемый кэш — без копии")
                 elif p["cat"] == "worktree":
                     if not whole_wt:
                         continue
@@ -8691,8 +8740,9 @@ def _fresh_session(s, live):
         fresh = inspect_job(sc, s["job"], job) if job else None
     elif kind in WORKTREE_KINDS:
         fresh = inspect_worktree(sc, kind, s["root"], s.get("repo")) if os.path.isdir(s["root"]) else None
-    elif kind in VIEW_ONLY_KINDS:
-        fresh = None   # только просмотр: удалять нечего (session_action уже отказал)
+    elif kind == "antigravity":
+        found = dict(antigravity_candidates()).get(s.get("conversation"))
+        fresh = inspect_antigravity(sc, s["conversation"], found) if found else None
     elif kind == "codex_artifacts":
         dirs = [d for d in glob.glob(os.path.join(glob.escape(CODEX_VIS), "*", "*", "*", glob.escape(s["thread"])))
                 if os.path.isdir(d) and not os.path.islink(d)]
@@ -8778,9 +8828,12 @@ def session_items(s, action):
     if action == "cache":
         for p in s["parts"]:
             if p["cat"] == "cache":
-                items.append(Item("session_act", "ask", f"{label}: кэш сборки {short(p['path'])}", p["bytes"],
+                what = "временные файлы" if p.get("copy") == "temp" else "кэш сборки"
+                items.append(Item("session_act", "ask", f"{label}: {what} {short(p['path'])}", p["bytes"],
                                   lambda ss=s, pp=p["path"]: session_drop(ss, pp), target=p["path"], key=p["path"]))
         return items
+    if s["kind"] in VIEW_ONLY_KINDS:
+        return items     # разговор другого агента целиком — никогда
     if s["kind"] in WORKTREE_KINDS:
         items.append(Item("session_act", "ask", f"{label}: воркtree целиком", s["whole_bytes"] - sum(
             p["bytes"] for p in s["parts"] if p["path"].startswith(SHARED_TMP + "/")),
@@ -8831,8 +8884,7 @@ def session_action(sid, action, token, approve=False, dry_run=False, wait=90, ag
             raise Refused("для всех сразу — только кэш")
         if not token or token != data.get("scan_id"):
             raise Refused("Список сессий обновился — посмотрите его ещё раз")
-        targets = [s for s in shown.values() if s.get("offered") and s.get("can_cache")
-                   and s.get("kind") not in VIEW_ONLY_KINDS and not s.get("view_only")
+        targets = [s for s in shown.values() if s.get("offered") and s.get("can_cache") and not s.get("view_only")
                    and (agent is None or (s.get("agent_id") or "") == agent)]
     else:
         s = shown.get(sid)
@@ -8840,8 +8892,10 @@ def session_action(sid, action, token, approve=False, dry_run=False, wait=90, ag
             raise Refused("Сессия не найдена — обновите список")
         if not token or token != s.get("fingerprint"):
             raise Refused("Сессия изменилась — обновите список")
-        if action != "keep" and (s.get("kind") in VIEW_ONLY_KINDS or s.get("view_only")):
+        if action != "keep" and s.get("view_only"):
             raise Refused("Эту сессию DiskPulse только показывает — удалять сессии этого агента он пока не умеет")
+        if action == "whole" and s.get("kind") in VIEW_ONLY_KINDS:
+            raise Refused("Разговоры этого агента DiskPulse целиком не удаляет — только временные файлы")
         targets = [s]
     if action == "keep":
         if dry_run or not approve:

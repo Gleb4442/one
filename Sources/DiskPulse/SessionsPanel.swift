@@ -49,6 +49,34 @@ enum SessionAgents {
     static func filter(_ sessions: [AgentSession], by key: String) -> [AgentSession] {
         key == all ? sessions : sessions.filter { $0.agentKey == key }
     }
+
+    /// Только временные файлы агента (Antigravity), без кэшей сборки.
+    static func onlyTemp(_ sessions: [AgentSession]) -> Bool {
+        let parts = sessions.filter(\.canCache).flatMap { $0.parts.filter { $0.cat == "cache" } }
+        return !parts.isEmpty && parts.allSatisfy { $0.copy == "temp" }
+    }
+
+    /// Кнопка «почистить у всех» в выбранном блоке: «у всех» или имя агента.
+    static func cleanLabel(agent key: String, sessions: [AgentSession], short: Bool = false,
+                           language: InterfaceLanguage = .current) -> String {
+        let temp = onlyTemp(sessions)
+        if short {
+            return key == all ? L("Почистить всё", language: language)
+                              : L("Почистить: \(name(key, language: language))", language: language)
+        }
+        if key == all {
+            return temp ? L("Почистить временные файлы у всех", language: language) : L("Почистить кэш у всех", language: language)
+        }
+        let who = name(key, language: language)
+        return temp ? L("Почистить временные файлы: \(who)", language: language) : L("Почистить кэш: \(who)", language: language)
+    }
+
+    static func cleanHelp(agent key: String, sessions: [AgentSession], language: InterfaceLanguage = .current) -> String {
+        let n = sessions.filter(\.canCache).count
+        return onlyTemp(sessions)
+            ? L("Сразу удалить временные файлы неактивных сессий (\(n)). Сами разговоры останутся.", language: language)
+            : L("Сразу удалить кэши сборки неактивных сессий (\(n)) — они пересоберутся. Код и коммиты не трогаются.", language: language)
+    }
 }
 
 /// Что показать в карточке — без SwiftUI, чтобы проверять тестами.
@@ -90,6 +118,8 @@ struct SessionCardModel: Equatable {
     let wholeBytes: Int64
     /// Только просмотр: вместо кнопок удаления — пояснение.
     let viewOnly: Bool
+    /// «Кэш» сессии — временные файлы агента (Antigravity), а не кэш сборки.
+    let cacheIsTemp: Bool
 
     init(_ s: AgentSession, language: InterfaceLanguage = .current) {
         // Имя воркtree или номер задачи не говорят, что там делали: заголовок —
@@ -148,10 +178,12 @@ struct SessionCardModel: Equatable {
         self.checks = checks
 
         lines = s.parts.filter { $0.bytes > 0 || $0.cat == "worktree" }.map { p in
-            Line(label: s.isViewOnly ? L("Файлы сессии", language: language) : Self.partLabel(p, language: language),
+            Line(label: s.isViewOnly || (Self.foreignKinds.contains(s.kind) && p.cat != "cache")
+                    ? L("Файлы сессии", language: language) : Self.partLabel(p, language: language),
                  bytes: p.bytes, path: p.path, isCache: p.cat == "cache")
         }
         viewOnly = s.isViewOnly
+        cacheIsTemp = s.parts.contains { $0.cat == "cache" } && s.parts.filter { $0.cat == "cache" }.allSatisfy { $0.copy == "temp" }
         canCache = s.canCache && !s.isViewOnly
         canWhole = s.canWhole && !s.isViewOnly
         cacheBytes = s.cache_bytes ?? s.parts.filter { $0.cat == "cache" }.reduce(0) { $0 + $1.bytes }
@@ -167,8 +199,12 @@ struct SessionCardModel: Equatable {
         return L("нет активности \(max(1, s / 3600)) ч", language: language)
     }
 
+    /// Сессии других агентов: сам разговор не удаляется, только временные файлы.
+    static let foreignKinds: Set<String> = ["antigravity"]
+
     static func partLabel(_ p: AgentSession.Part, language: InterfaceLanguage = .current) -> String {
         switch p.cat {
+        case "cache" where p.copy == "temp": return L("Временные файлы — без копии", language: language)
         case "cache": return L("Кэш сборки — пересоберётся", language: language)
         case "worktree": return L("Воркtree целиком", language: language)
         default:
@@ -192,6 +228,7 @@ struct SessionCardModel: Equatable {
         case "git_in_tmp": return L("внутри несохранённая работа в git", language: language)
         case "ignored_big": return L("слишком много игнорируемых файлов для бэкапа", language: language)
         case "view_only": return L("Только просмотр: удалять сессии этого агента DiskPulse пока не умеет", language: language)
+        case "cache_only": return L("сам разговор DiskPulse не удаляет — только временные файлы", language: language)
         default: return b.text
         }
     }
@@ -339,7 +376,8 @@ struct SessionRow: View {
         case .idle, .done:
             HStack(spacing: 6) {
                 if m.canCache {
-                    Button(L("Почистить кэш") + " · " + DecisionCard.size(m.cacheBytes), action: onCache)
+                    Button((m.cacheIsTemp ? L("Почистить временные файлы") : L("Почистить кэш"))
+                           + " · " + DecisionCard.size(m.cacheBytes), action: onCache)
                         .buttonStyle(PulseButtonStyle(prominent: true, height: 24, expand: false))
                 }
                 if m.canWhole {
@@ -403,7 +441,6 @@ struct SessionsList: View {
     var sample: SessionsReport? = nil
     @State var expanded: Set<String> = []
     @State private var states: [String: SessionCardState] = [:]
-    @State private var confirmAll = false
     @State private var allWorking = false
     @State private var message: String?
     /// Чьи сессии показать: ключ агента или SessionAgents.all (запоминается).
@@ -460,7 +497,7 @@ struct SessionsList: View {
             ForEach(chips) { g in
                 let on = g.id == agent
                 Button {
-                    withAnimation(spring) { agentFilter = g.id; expanded = []; message = nil; confirmAll = false }
+                    withAnimation(spring) { agentFilter = g.id; expanded = []; message = nil }
                 } label: {
                     HStack(spacing: 4) {
                         Text(g.name).font(.system(size: 10.5, weight: on ? .semibold : .regular)).lineLimit(1)
@@ -488,6 +525,8 @@ struct SessionsList: View {
     private var summary: some View {
         let freeable = shown.filter { $0.canCache || $0.canWhole }.reduce(Int64(0)) { $0 + ($1.freeable ?? 0) }
         let cacheAll = shown.filter(\.canCache).reduce(Int64(0)) { $0 + ($1.cache_bytes ?? 0) }
+        let allLabel = SessionAgents.cleanLabel(agent: agent, sessions: shown)
+        let allShort = SessionAgents.cleanLabel(agent: agent, sessions: shown, short: true)
         let onlyViewing = !shown.isEmpty && shown.allSatisfy(\.isViewOnly)
         let occupied = shown.reduce(Int64(0)) { $0 + $1.size }
         let backups = report?.backups.map {
@@ -502,16 +541,6 @@ struct SessionsList: View {
                     .lineLimit(1)
                     .help(backups)
                 Spacer(minLength: 4)
-                if cacheAll > 0 && !confirmAll {
-                    Button { withAnimation(spring) { confirmAll = true } } label: {
-                        HStack(spacing: 5) {
-                            if allWorking { ProgressView().controlSize(.mini) }
-                            Text(L("Почистить кэш у всех") + " · " + DecisionCard.size(cacheAll))
-                        }
-                    }
-                    .buttonStyle(PulseButtonStyle(prominent: false, height: 22, expand: false))
-                    .disabled(allWorking || report?.scan_id == nil)
-                }
                 Button { care.scanSessions() } label: {
                     if care.isScanningSessions { ProgressView().controlSize(.mini) } else { Image(systemName: "arrow.clockwise") }
                 }
@@ -519,16 +548,11 @@ struct SessionsList: View {
                 .disabled(care.isScanningSessions || sample != nil)
                 .help(L("Проверить заново"))
             }
-            if confirmAll {
-                HStack(spacing: 6) {
-                    Text(L("Удалить кэши сборки у всех (\(DecisionCard.size(cacheAll)))? Они пересоберутся."))
-                        .font(.system(size: 10.5))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Button(L("Отмена")) { withAnimation(spring) { confirmAll = false } }
-                        .buttonStyle(PulseButtonStyle(prominent: false, height: 22, expand: false))
-                    Button(L("Почистить")) { runAll() }
-                        .buttonStyle(PulseButtonStyle(prominent: true, height: 22, expand: false))
+            if cacheAll > 0 || allWorking {
+                // Один клик: кэш (или временные файлы) у всех сессий выбранного агента.
+                ViewThatFits(in: .horizontal) {
+                    cleanAllButton(allLabel + " · " + DecisionCard.size(cacheAll))
+                    cleanAllButton(allShort + " · " + DecisionCard.size(cacheAll))
                 }
             }
             if let message {
@@ -538,6 +562,18 @@ struct SessionsList: View {
         }
         .padding(.horizontal, 2)
         .padding(.bottom, 2)
+    }
+
+    private func cleanAllButton(_ text: String) -> some View {
+        Button { runAll() } label: {
+            HStack(spacing: 5) {
+                if allWorking { ProgressView().controlSize(.mini) }
+                Text(text).lineLimit(1).fixedSize()
+            }
+        }
+        .buttonStyle(PulseButtonStyle(prominent: true, height: 22, expand: false))
+        .disabled(allWorking || report?.scan_id == nil || sample != nil)
+        .help(SessionAgents.cleanHelp(agent: agent, sessions: shown))
     }
 
     private func toggle(_ id: String) {
@@ -568,7 +604,7 @@ struct SessionsList: View {
 
     private func runAll() {
         guard let scan = report?.scan_id else { return }
-        withAnimation(spring) { confirmAll = false }
+        withAnimation(spring) { message = nil }
         allWorking = true
         care.sessionAction("all", action: "cache", token: scan, agent: agent == SessionAgents.all ? nil : agent) { reply in
             allWorking = false
