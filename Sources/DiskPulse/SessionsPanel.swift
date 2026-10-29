@@ -71,6 +71,27 @@ enum SessionAgents {
         return temp ? L("Почистить временные файлы: \(who)", language: language) : L("Почистить кэш: \(who)", language: language)
     }
 
+    /// Сессии агента, которые можно удалить целиком одной кнопкой (у «Все» — нет:
+    /// движок удаляет целиком только сессии одного агента).
+    static func wholeTargets(agent key: String, sessions: [AgentSession]) -> [AgentSession] {
+        key == all ? [] : sessions.filter { $0.canWhole && !$0.isViewOnly && $0.agentKey == key }
+    }
+
+    static func wholeLabel(agent key: String, short: Bool = false, language: InterfaceLanguage = .current) -> String {
+        short ? L("Удалить все: \(name(key, language: language))", language: language)
+              : L("Удалить сессии целиком: \(name(key, language: language))", language: language)
+    }
+
+    static func wholeConfirm(count: Int, language: InterfaceLanguage = .current) -> String {
+        L("Точно удалить сессии: \(count)?", language: language)
+    }
+
+    static func wholeHelp(agent key: String, count: Int, language: InterfaceLanguage = .current) -> String {
+        key == "antigravity"
+            ? L("Удалить насовсем неактивные разговоры (\(count)). Копии не будет — в Antigravity их больше не будет.", language: language)
+            : L("Удалить целиком неактивные сессии, где всё закоммичено и выгружено (\(count)). Сначала бэкап; ветки и коммиты останутся в репозитории.", language: language)
+    }
+
     static func cleanHelp(agent key: String, sessions: [AgentSession], language: InterfaceLanguage = .current) -> String {
         let n = sessions.filter(\.canCache).count
         return onlyTemp(sessions)
@@ -229,6 +250,7 @@ struct SessionCardModel: Equatable {
         case "ignored_big": return L("слишком много игнорируемых файлов для бэкапа", language: language)
         case "view_only": return L("Только просмотр: удалять сессии этого агента DiskPulse пока не умеет", language: language)
         case "cache_only": return L("сам разговор DiskPulse не удаляет — только временные файлы", language: language)
+        case "ag_open": return L("разговор открыт в Antigravity", language: language)
         default: return b.text
         }
     }
@@ -287,7 +309,8 @@ struct SessionRow: View {
                         .lineLimit(1)
                     }
                     Spacer(minLength: 8)
-                    Text(DecisionCard.size(session.isViewOnly ? session.size : (session.freeable ?? session.size)))
+                    // Сколько освободится; нечего (вид, открытый разговор) — сколько занимает.
+                    Text(DecisionCard.size(!session.isViewOnly && (session.freeable ?? 0) > 0 ? (session.freeable ?? 0) : session.size))
                         .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                         .foregroundColor(.primary)
                     Image(systemName: "chevron.down")
@@ -363,6 +386,31 @@ struct SessionRow: View {
         }
     }
 
+    private func actions(_ m: SessionCardModel, short: Bool) -> some View {
+        HStack(spacing: 6) {
+            if m.canCache {
+                Button((short ? L("Почистить") : m.cacheIsTemp ? L("Почистить временные файлы") : L("Почистить кэш"))
+                       + " · " + DecisionCard.size(m.cacheBytes), action: onCache)
+                    .buttonStyle(PulseButtonStyle(prominent: true, height: 24, expand: false))
+                    .fixedSize()
+            }
+            if m.canWhole {
+                Button(short ? L("Удалить целиком") : L("Удалить сессию целиком"), action: onWhole)
+                    .buttonStyle(PulseButtonStyle(prominent: !m.canCache, height: 24, expand: false))
+                    .fixedSize()
+            }
+            Button(L("Оставить"), action: onKeep)
+                .buttonStyle(PulseButtonStyle(prominent: false, height: 24, expand: false))
+                .fixedSize()
+            Spacer(minLength: 0)
+            if !m.viewOnly {
+                Button(action: onPin) { Image(systemName: "pin") }
+                    .buttonStyle(PulseIconButtonStyle(size: 22))
+                    .help(L("Не спрашивать про эту"))
+            }
+        }
+    }
+
     private func contextLine(_ label: String, _ text: String, lines: Int, primary: Bool = false) -> some View {
         (Text(label + "  ").foregroundColor(.secondary.opacity(0.75)).font(.system(size: 10, weight: .medium))
          + Text(text).foregroundColor(primary ? .primary.opacity(0.85) : .secondary).font(.system(size: 10.5)))
@@ -374,28 +422,17 @@ struct SessionRow: View {
     @ViewBuilder private func footer(_ m: SessionCardModel) -> some View {
         switch state {
         case .idle, .done:
-            HStack(spacing: 6) {
-                if m.canCache {
-                    Button((m.cacheIsTemp ? L("Почистить временные файлы") : L("Почистить кэш"))
-                           + " · " + DecisionCard.size(m.cacheBytes), action: onCache)
-                        .buttonStyle(PulseButtonStyle(prominent: true, height: 24, expand: false))
-                }
-                if m.canWhole {
-                    Button(L("Удалить сессию целиком"), action: onWhole)
-                        .buttonStyle(PulseButtonStyle(prominent: !m.canCache, height: 24, expand: false))
-                }
-                Button(L("Оставить"), action: onKeep)
-                    .buttonStyle(PulseButtonStyle(prominent: false, height: 24, expand: false))
-                Spacer(minLength: 0)
-                if !m.viewOnly {
-                    Button(action: onPin) { Image(systemName: "pin") }
-                        .buttonStyle(PulseIconButtonStyle(size: 22))
-                        .help(L("Не спрашивать про эту"))
-                }
+            // Три кнопки (кэш + целиком + оставить) не влезают с полными подписями —
+            // тогда короткие, а не обрезанные «Почистить време…».
+            ViewThatFits(in: .horizontal) {
+                actions(m, short: false)
+                actions(m, short: true)
             }
         case .confirmWhole:
             VStack(alignment: .leading, spacing: 6) {
-                Text(L("Удалить «\(m.title)» целиком (\(DecisionCard.size(m.wholeBytes)))? Сначала будет бэкап; ветка и коммиты останутся в репозитории."))
+                Text(session.kind == "antigravity"
+                     ? L("Удалить разговор «\(m.title)» насовсем (\(DecisionCard.size(m.wholeBytes)))? Копии не будет — в Antigravity его больше не будет.")
+                     : L("Удалить «\(m.title)» целиком (\(DecisionCard.size(m.wholeBytes)))? Сначала будет бэкап; ветка и коммиты останутся в репозитории."))
                     .font(.system(size: 10.5))
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 6) {
@@ -442,11 +479,16 @@ struct SessionsList: View {
     @State var expanded: Set<String> = []
     @State private var states: [String: SessionCardState] = [:]
     @State private var allWorking = false
+    /// Кнопка «удалить сессии агента целиком»: первый клик — вопрос, второй — удаление.
+    @State private var wholeConfirm = false
+    @State private var wholeWorking = false
     @State private var message: String?
     /// Чьи сессии показать: ключ агента или SessionAgents.all (запоминается).
     @AppStorage("sessionsAgentFilter") private var agentFilter = SessionAgents.all
     /// Для снимков: выбранный агент вместо сохранённого.
     var initialAgent: String? = nil
+    /// Для снимков: кнопка «удалить целиком» уже в состоянии вопроса.
+    var previewWholeConfirm = false
 
     private var report: SessionsReport? { sample ?? care.sessions }
     private var listed: [AgentSession] { report?.shown ?? [] }
@@ -497,7 +539,7 @@ struct SessionsList: View {
             ForEach(chips) { g in
                 let on = g.id == agent
                 Button {
-                    withAnimation(spring) { agentFilter = g.id; expanded = []; message = nil }
+                    withAnimation(spring) { agentFilter = g.id; expanded = []; message = nil; wholeConfirm = false }
                 } label: {
                     HStack(spacing: 4) {
                         Text(g.name).font(.system(size: 10.5, weight: on ? .semibold : .regular)).lineLimit(1)
@@ -529,6 +571,8 @@ struct SessionsList: View {
         let allShort = SessionAgents.cleanLabel(agent: agent, sessions: shown, short: true)
         let onlyViewing = !shown.isEmpty && shown.allSatisfy(\.isViewOnly)
         let occupied = shown.reduce(Int64(0)) { $0 + $1.size }
+        let whole = SessionAgents.wholeTargets(agent: agent, sessions: shown)
+        let wholeBytes = whole.reduce(Int64(0)) { $0 + ($1.whole_bytes ?? $1.size) }
         let backups = report?.backups.map {
             L("Без активности \(Int(report?.idle_hours ?? 24)) ч и никем не заняты. Бэкапы: \(DecisionCard.size($0.bytes)), хранятся \(Int($0.days)) дн.")
         } ?? ""
@@ -555,6 +599,9 @@ struct SessionsList: View {
                     cleanAllButton(allShort + " · " + DecisionCard.size(cacheAll))
                 }
             }
+            if !whole.isEmpty || wholeWorking {
+                wholeAllRow(count: whole.count, bytes: wholeBytes)
+            }
             if let message {
                 Text(message).font(.system(size: 10.5)).foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -574,6 +621,62 @@ struct SessionsList: View {
         .buttonStyle(PulseButtonStyle(prominent: true, height: 22, expand: false))
         .disabled(allWorking || report?.scan_id == nil || sample != nil)
         .help(SessionAgents.cleanHelp(agent: agent, sessions: shown))
+    }
+
+    /// «Удалить сессии целиком: <агент>» — серая; по клику превращается в
+    /// «Точно удалить сессии: N?» + «Отмена», удаляет только второй клик.
+    @ViewBuilder private func wholeAllRow(count: Int, bytes: Int64) -> some View {
+        let size = DecisionCard.size(bytes)
+        let busy = wholeWorking || allWorking || report?.scan_id == nil || sample != nil
+        if wholeConfirm || wholeWorking || previewWholeConfirm {
+            HStack(spacing: 6) {
+                Button { runAllWhole() } label: {
+                    HStack(spacing: 5) {
+                        if wholeWorking { ProgressView().controlSize(.mini) }
+                        Text(SessionAgents.wholeConfirm(count: count) + " · " + size).lineLimit(1).fixedSize()
+                    }
+                }
+                .buttonStyle(PulseButtonStyle(prominent: true, height: 22, expand: false))
+                .disabled(busy)
+                if !wholeWorking {
+                    Button(L("Отмена")) { withAnimation(spring) { wholeConfirm = false } }
+                        .buttonStyle(PulseButtonStyle(prominent: false, height: 22, expand: false))
+                }
+            }
+            .help(SessionAgents.wholeHelp(agent: agent, count: count))
+        } else {
+            ViewThatFits(in: .horizontal) {
+                wholeAllButton(SessionAgents.wholeLabel(agent: agent) + " · " + size, count: count, disabled: busy)
+                wholeAllButton(SessionAgents.wholeLabel(agent: agent, short: true) + " · " + size, count: count, disabled: busy)
+            }
+        }
+    }
+
+    private func wholeAllButton(_ text: String, count: Int, disabled: Bool) -> some View {
+        Button { withAnimation(spring) { message = nil; wholeConfirm = true } } label: {
+            Text(text).lineLimit(1).fixedSize()
+        }
+        .buttonStyle(PulseButtonStyle(prominent: false, height: 22, expand: false))
+        .disabled(disabled)
+        .help(SessionAgents.wholeHelp(agent: agent, count: count))
+    }
+
+    private func runAllWhole() {
+        guard let scan = report?.scan_id, agent != SessionAgents.all else { return }
+        wholeWorking = true
+        care.sessionAction("all", action: "whole", token: scan, agent: agent) { reply in
+            wholeWorking = false
+            withAnimation(spring) {
+                wholeConfirm = false
+                if reply.ok {
+                    var text = L("Удалено сессий: \(reply.removed ?? 0) — освобождено ≈\(DecisionCard.size(reply.freed ?? 0))")
+                    if let note = reply.reason { text += " " + L("Пропущено: \(localizedDiagnostic(note))") }
+                    message = text
+                } else {
+                    message = L("Не удалено: \(reply.reason.map(localizedDiagnostic) ?? L("движок отказал")). Ничего не тронуто.")
+                }
+            }
+        }
     }
 
     private func toggle(_ id: String) {

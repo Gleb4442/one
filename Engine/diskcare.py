@@ -492,13 +492,22 @@ _UUID_PAT = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _GEMINI_OPEN = re.compile("^" + re.escape(GEMINI_HOME + "/antigravity/brain/") + _UUID_PAT + "/(?:"
                           + "|".join(re.escape(p) for p in ANTIGRAVITY_TEMP_PARTS) + ")$")
 ALLOWED.append(_GEMINI_OPEN)
+# Разговор Antigravity целиком: файл разговора, его brain/<id> и аннотация — сами
+# эти объекты, ничего вокруг. Открыты ТОЛЬКО по согласию человека на этот самый
+# объект (APPROVED_IDENTITIES из «Сессий»), иначе закрыты, как весь ~/.gemini.
+_GEMINI_WHOLE = re.compile("^" + re.escape(GEMINI_HOME + "/antigravity/") + "(?:conversations/" + _UUID_PAT
+                           + r"\.(?:db|pb)|brain/" + _UUID_PAT + "|annotations/" + _UUID_PAT + r"\.pbtxt)$")
+ALLOWED.append(_GEMINI_WHOLE)
 
 
 def gemini_closed(real):
     """~/.gemini закрыт целиком (настройки, разговоры, brain, логи, …), кроме
-    временных каталогов разговора Antigravity (_GEMINI_OPEN)."""
+    временных каталогов разговора Antigravity (_GEMINI_OPEN) и разговора целиком
+    (_GEMINI_WHOLE), когда человек подтвердил удаление именно этого объекта."""
     if real != GEMINI_HOME and not real.startswith(GEMINI_HOME + "/"):
         return False
+    if _GEMINI_WHOLE.match(real):
+        return APPROVED_IDENTITIES is None or real not in APPROVED_IDENTITIES
     return not _GEMINI_OPEN.match(real)
 
 
@@ -6987,11 +6996,11 @@ _KIND_AGENT = {"claude_job": "Claude", "claude_worktree": "Claude", "codex_workt
 # Ничья запись /private/tmp — по слову агента в имени (claude-build, x_codex, gemini.tmp).
 _TMP_AGENT_RE = re.compile(r"(?:^|[^a-z0-9])(claude|codex|antigravity|gemini|cursor|opencode|hermes|qwen|aider|copilot)"
                            r"(?:$|[^a-z])")
-# Сессии других агентов: движок показывает их (размер, когда молчит, о чём была)
-# и убирает только временные файлы («кэш»), сам разговор — никогда: его формат и
-# то, как приложение переживёт пропажу, не проверены. whole для них — отказ.
-# Нет временных файлов — «только просмотр» (view_only).
-VIEW_ONLY_KINDS = ("antigravity",)
+# Сессии других агентов «только просмотр» (view_only): показываются, но целиком
+# не удаляются; есть временные файлы — чистятся только они. Сейчас таких нет:
+# Antigravity удаляет неактивный разговор целиком по согласию человека (решение
+# пользователя 2026-10-29: насовсем, без копии — бэкап занял бы столько же места).
+VIEW_ONLY_KINDS = ()
 VIEW_ONLY_TEXT = "только просмотр: удалять сессии этого агента DiskPulse пока не умеет"
 CACHE_ONLY_TEXT = "сам разговор DiskPulse не удаляет — только временные файлы"
 # Antigravity (Google, ~/.gemini/antigravity): разговор = conversations/<id>.db|pb
@@ -8065,6 +8074,12 @@ def antigravity_candidates(root=None):
         pass
     if not found:
         return []
+    for cid, info in found.items():
+        a = os.path.join(root, "annotations", cid + ".pbtxt")
+        if os.path.isfile(a) and not os.path.islink(a):
+            info["annotation"] = a
+        # -wal/-shm живут, пока базу разговора держит открытой Antigravity
+        info["open"] = any(os.path.lexists(f + sfx) for f in info["files"] for sfx in ("-wal", "-shm"))
     meta = antigravity_summaries(root)
     out = []
     for cid in sorted(found):
@@ -8075,8 +8090,12 @@ def antigravity_candidates(root=None):
 
 
 def inspect_antigravity(sc, cid, info):
-    """Разговор Antigravity — только просмотр. Мельче SESSION_SHOW_MIN — не сессия (None)."""
+    """Разговор Antigravity: файл разговора + brain/<id> (+ аннотация). Временные
+    файлы — «кэш»; целиком — только неактивный и не открытый (-wal/-shm).
+    Мельче SESSION_SHOW_MIN — не сессия (None)."""
     paths = sorted(info.get("files") or []) + ([info["brain"]] if info.get("brain") else [])
+    if paths and info.get("annotation"):
+        paths.append(info["annotation"])
     if not paths:
         return None
     sizes = [du(p, timeout=60) for p in paths]
@@ -8098,6 +8117,8 @@ def inspect_antigravity(sc, cid, info):
                         s["parts"].append(_part(t, "cache", tb, "temp"))
         s["parts"].append(_part(p, "data", max(0, b - temp), "none"))
     s["size"] = s["whole_bytes"] = sum(sizes)
+    if info.get("open"):
+        s["blockers"].append({"code": "ag_open", "text": "разговор открыт в Antigravity"})
     return _finish(sc, s, paths, [info.get("updated")])
 
 
@@ -8872,7 +8893,8 @@ def _rewrite_after(ids_done, refreshed):
 
 def session_action(sid, action, token, approve=False, dry_run=False, wait=90, agent=None):
     """cache | whole | keep | pin для сессии из sessions.json (или sid=all: кэш у
-    всех предложенных; agent — только у сессий этого агента, "" — у ничьих).
+    всех предложенных, agent — только у сессий этого агента, "" — у ничьих;
+    whole для all — только с agent: все сессии агента, которые можно целиком).
     token — отпечаток показанной сессии (для all — scan_id).
     Без --approve — только что было бы (dry-run)."""
     if action not in ("cache", "whole", "keep", "pin"):
@@ -8880,11 +8902,14 @@ def session_action(sid, action, token, approve=False, dry_run=False, wait=90, ag
     data = _read_json(SESSIONS_FILE, {})
     shown = {s.get("id"): s for s in data.get("sessions") or [] if isinstance(s, dict)}
     if sid == "all":
-        if action != "cache":
-            raise Refused("для всех сразу — только кэш")
+        if action not in ("cache", "whole"):
+            raise Refused("для всех сразу — только кэш или сессии целиком")
+        if action == "whole" and not agent:
+            raise Refused("Целиком сразу — только сессии одного агента")
         if not token or token != data.get("scan_id"):
             raise Refused("Список сессий обновился — посмотрите его ещё раз")
-        targets = [s for s in shown.values() if s.get("offered") and s.get("can_cache") and not s.get("view_only")
+        want = "can_cache" if action == "cache" else "can_whole"
+        targets = [s for s in shown.values() if s.get("offered") and s.get(want) and not s.get("view_only")
                    and (agent is None or (s.get("agent_id") or "") == agent)]
     else:
         s = shown.get(sid)
@@ -9014,7 +9039,8 @@ def session_action(sid, action, token, approve=False, dry_run=False, wait=90, ag
     _rewrite_after(list(after), after)
     freed = results.get("session_act", 0)
     notes = refused + ([x.split(": ", 1)[-1] for x in (ctx.skipped + ctx.failed)] if ctx else [])
-    out = {"ok": bool(freed) or (bool(items) and not notes), "freed": freed, "backups": backups}
+    out = {"ok": bool(freed) or (bool(items) and not notes), "freed": freed, "backups": backups,
+           "removed": sum(1 for v in after.values() if v is None) if action == "whole" else 0}
     if notes:
         out["reason"] = notes[0]
         out["notes"] = notes[:20]

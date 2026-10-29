@@ -5,8 +5,8 @@ import Testing
 @Test func sessionsReportDecodesEngineJSON() throws {
     let report = SessionsSnapshotDemo.report()
     #expect(report.sessions.count == 5)
-    #expect(report.offered.count == 4)
-    #expect(report.shown.count == 5)   // + Antigravity «только просмотр»
+    #expect(report.offered.count == 5)   // + открытый разговор Antigravity: показан, удалить нельзя
+    #expect(report.shown.count == 5)
     #expect(report.backups?.days == 14)
     #expect(report.scan_id == "demo")
 }
@@ -117,26 +117,37 @@ import Testing
     #expect(SessionCardModel(unowned, language: .russian).subtitle.hasPrefix("ничья · "))
 }
 
-@Test func viewOnlySessionHasNoDeleteActions() throws {
+@Test func openAntigravityConversationIsNeverDeleted() throws {
     let s = SessionsSnapshotDemo.report().sessions[4]
     let m = SessionCardModel(s, language: .english)
-    #expect(s.isViewOnly && s.isListed && !s.isOffered)
-    #expect(m.viewOnly && !m.canCache && !m.canWhole)
-    #expect(m.wholeReason == nil)   // вместо «целиком нельзя» — строка «только просмотр»
+    #expect(!s.isViewOnly && s.isListed && s.isOffered)
+    #expect(!m.viewOnly && !m.canCache && !m.canWhole)
+    #expect(m.wholeReason == "the conversation is open in Antigravity")
     #expect(m.subtitle == "Antigravity · site · idle for 14 d")
-    #expect(m.lines.map(\.label) == ["Session files"])   // не «без копии»: удалять нечего
-    #expect(SessionCardModel.reason(s.blockers[0], language: .english)
-            == "View only: DiskPulse can't delete this agent's sessions yet")
+    #expect(m.lines.map(\.label) == ["Session files"])
 }
 
 
-@Test func antigravityCleansOnlyTempFiles() throws {
+@Test func antigravityCleansTempFilesOrDeletesWholeConversation() throws {
     let report = SessionsSnapshotDemo.report()
     let s = report.sessions[3]
     let m = SessionCardModel(s, language: .english)
-    #expect(!s.isViewOnly && s.isOffered && m.canCache && !m.canWhole && m.cacheIsTemp)
+    #expect(!s.isViewOnly && s.isOffered && m.canCache && m.canWhole && m.cacheIsTemp)
     #expect(m.lines.map(\.label) == ["Session files", "Temp files — no copy", "Session files"])
-    #expect(m.wholeReason == "DiskPulse never deletes the conversation itself — only temp files")
+    #expect(m.wholeReason == nil)
+}
+
+@Test func bulkWholeDeleteFollowsSelectedAgent() throws {
+    let shown = SessionsSnapshotDemo.report().shown
+    #expect(SessionAgents.wholeTargets(agent: SessionAgents.all, sessions: shown).isEmpty)   // только у одного агента
+    #expect(SessionAgents.wholeTargets(agent: "codex", sessions: shown).map(\.id) == ["xa-2"])  // грязный воркtree — нет
+    #expect(SessionAgents.wholeTargets(agent: "antigravity", sessions: shown).map(\.id) == ["ag-4"])  // открытый — нет
+    #expect(SessionAgents.wholeLabel(agent: "claude", language: .russian) == "Удалить сессии целиком: Claude Code")
+    #expect(SessionAgents.wholeLabel(agent: "codex", short: true, language: .english) == "Delete all: Codex")
+    #expect(SessionAgents.wholeConfirm(count: 3, language: .russian) == "Точно удалить сессии: 3?")
+    #expect(SessionAgents.wholeHelp(agent: "antigravity", count: 1, language: .english)
+            .hasPrefix("Permanently delete inactive conversations (1)."))
+    #expect(SessionAgents.wholeHelp(agent: "claude", count: 2, language: .russian).contains("Сначала бэкап"))
 }
 
 @Test func oneClickCleanLabelFollowsSelectedAgent() throws {

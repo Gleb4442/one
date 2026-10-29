@@ -255,6 +255,8 @@ public struct SessionReply: Decodable, Sendable {
     public var backups: [String]? = nil
     public var kept: String? = nil
     public var pinned: String? = nil
+    /// id "all" + whole: сколько сессий удалено целиком.
+    public var removed: Int? = nil
 }
 
 public struct DecisionReply: Decodable, Sendable {
@@ -445,13 +447,13 @@ public final class DiskCareBridge: ObservableObject {
         }
     }
 
-    /// cache / whole / keep / pin для сессии (или id "all" — кэш у всех). Движок
+    /// cache / whole / keep / pin для сессии (или id "all" — кэш у всех, целиком — у агента). Движок
     /// проверяет всё заново, делает бэкап и удаляет только показанное (отпечаток token).
     public func sessionAction(_ id: String, action: String, token: String, agent: String? = nil,
                               done: @escaping @MainActor (SessionReply) -> Void) {
         guard !engineMissing else { done(SessionReply(ok: false, reason: "Движок не найден")); return }
         var args = [script, "session", "--id", id, "--action", action, "--token", token, "--approve", "--json"]
-        if let agent { args += ["--agent", agent] }   // id "all": кэш только у сессий этого агента
+        if let agent { args += ["--agent", agent] }   // id "all": только сессии этого агента
         Task.detached(priority: .userInitiated) {
             let reply: SessionReply
             do {

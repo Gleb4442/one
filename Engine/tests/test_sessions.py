@@ -357,6 +357,25 @@ try:
     check("restore: worktree is back with .env", os.path.isfile(os.path.join(WT["clean-task"], "README.md"))
           and open(os.path.join(WT["clean-task"], ".env")).read() == "TOKEN=local-only\n")
 
+    # --- Все сессии агента целиком: только чистые и выгруженные -----------------
+    sessions, data = scan()
+    clean = by_name(sessions, "clean-task")
+    who = clean.get("agent_id")
+    with later():
+        would = dc.session_action("all", "whole", data["scan_id"], dry_run=True, agent=who)
+    paths = [w["path"] for w in would.get("would", [])]
+    check("all whole --agent (dry): clean worktree in, dirty/unpushed out",
+          bool(who) and dc.short(WT["clean-task"]) in paths
+          and not any(dc.short(WT[n]) in paths for n in ("dirty-task", "unpushed-task")))
+    with later():
+        r = dc.session_action("all", "whole", data["scan_id"], approve=True, agent=who)
+    check("all whole --agent: clean worktree removed, dirty and unpushed kept",
+          r["ok"] and r.get("removed", 0) >= 1 and not os.path.exists(WT["clean-task"])
+          and os.path.exists(WT["dirty-task"]) and os.path.exists(WT["unpushed-task"]))
+    check("all whole --agent: backup made", dc.find_backup(clean["id"])[1].get("git", {}).get("head"))
+    dc.restore_session(clean["id"])
+    check("all whole: restore brings the worktree back", os.path.isfile(os.path.join(WT["clean-task"], "README.md")))
+
     # --- Кэш у всех, оставить, закрепить ----------------------------------------
     sessions, data = scan()
     try:
