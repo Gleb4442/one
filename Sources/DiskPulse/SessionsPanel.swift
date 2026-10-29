@@ -9,6 +9,48 @@ import AppKit
 // (`session --approve` с отпечатком показанной сессии), тот всё перепроверяет,
 // делает бэкап и удаляет только то, что было показано.
 
+/// Деление сессий по агентам (Claude Code, Codex, Antigravity…): группы для
+/// переключателя над списком и сам фильтр — без SwiftUI, чтобы проверять тестами.
+enum SessionAgents {
+    struct Group: Equatable, Identifiable {
+        let id: String
+        let name: String
+        let count: Int
+    }
+    /// Выбор «все агенты» (ключ агента не бывает таким).
+    static let all = "*"
+    static let order = ["claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes", "qwen", "aider", "copilot"]
+    static let names = ["claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity", "gemini": "Gemini CLI",
+                        "cursor": "Cursor", "opencode": "OpenCode", "hermes": "Hermes", "qwen": "Qwen Code",
+                        "aider": "Aider", "copilot": "Copilot"]
+
+    static func name(_ key: String, language: InterfaceLanguage = .current) -> String {
+        key.isEmpty ? L("Без агента", language: language) : names[key] ?? key.capitalized
+    }
+
+    /// Агенты, у которых есть показанные сессии: известные — в постоянном порядке,
+    /// незнакомые — по имени, ничьи — последними.
+    static func groups(_ sessions: [AgentSession], language: InterfaceLanguage = .current) -> [Group] {
+        var counts: [String: Int] = [:]
+        for s in sessions { counts[s.agentKey, default: 0] += 1 }
+        func rank(_ k: String) -> (Int, String) {
+            if k.isEmpty { return (Int.max, "") }
+            return (order.firstIndex(of: k) ?? order.count, k)
+        }
+        return counts.keys.sorted { rank($0) < rank($1) }
+            .map { Group(id: $0, name: name($0, language: language), count: counts[$0] ?? 0) }
+    }
+
+    /// Выбранный агент, если у него ещё есть сессии; иначе — все.
+    static func effective(_ selected: String, in groups: [Group]) -> String {
+        groups.contains { $0.id == selected } ? selected : all
+    }
+
+    static func filter(_ sessions: [AgentSession], by key: String) -> [AgentSession] {
+        key == all ? sessions : sessions.filter { $0.agentKey == key }
+    }
+}
+
 /// Что показать в карточке — без SwiftUI, чтобы проверять тестами.
 struct SessionCardModel: Equatable {
     enum CheckState: Equatable { case ok, bad, unknown }
@@ -46,6 +88,8 @@ struct SessionCardModel: Equatable {
     let canWhole: Bool
     let cacheBytes: Int64
     let wholeBytes: Int64
+    /// Только просмотр: вместо кнопок удаления — пояснение.
+    let viewOnly: Bool
 
     init(_ s: AgentSession, language: InterfaceLanguage = .current) {
         // Имя воркtree или номер задачи не говорят, что там делали: заголовок —
@@ -53,10 +97,12 @@ struct SessionCardModel: Equatable {
         func nonEmpty(_ v: String?) -> String? { (v ?? "").trimmingCharacters(in: .whitespaces).isEmpty ? nil : v }
         let human = nonEmpty(s.context?.title)
         title = human ?? s.name
-        let agent = s.agent.isEmpty ? L("ничья", language: language) : s.agent
+        let key = s.agentKey
+        let agent = key.isEmpty ? (s.agent.isEmpty ? L("ничья", language: language) : s.agent)
+                                : SessionAgents.names[key] ?? (s.agent.isEmpty ? key : s.agent)
         var sub = [agent]
         if let p = s.project, !p.isEmpty, p != "—" { sub.append(p) }
-        if human != nil, s.kind != "codex_artifacts" { sub.append(s.name) }
+        if human != nil, s.kind != "codex_artifacts", !s.isViewOnly { sub.append(s.name) }
         sub.append(Self.idle(s.idle_s, language: language))
         subtitle = sub.joined(separator: " · ")
         task = nonEmpty(s.context?.task)
@@ -102,14 +148,16 @@ struct SessionCardModel: Equatable {
         self.checks = checks
 
         lines = s.parts.filter { $0.bytes > 0 || $0.cat == "worktree" }.map { p in
-            Line(label: Self.partLabel(p, language: language), bytes: p.bytes, path: p.path, isCache: p.cat == "cache")
+            Line(label: s.isViewOnly ? L("Файлы сессии", language: language) : Self.partLabel(p, language: language),
+                 bytes: p.bytes, path: p.path, isCache: p.cat == "cache")
         }
-        canCache = s.canCache
-        canWhole = s.canWhole
+        viewOnly = s.isViewOnly
+        canCache = s.canCache && !s.isViewOnly
+        canWhole = s.canWhole && !s.isViewOnly
         cacheBytes = s.cache_bytes ?? s.parts.filter { $0.cat == "cache" }.reduce(0) { $0 + $1.bytes }
         wholeBytes = s.whole_bytes ?? s.size
         let reasons = s.blockers.filter { !["busy", "unchecked"].contains($0.code) }
-        wholeReason = s.canWhole || reasons.isEmpty ? nil
+        wholeReason = s.canWhole || reasons.isEmpty || s.isViewOnly ? nil
             : reasons.map { Self.reason($0, language: language) }.joined(separator: "; ")
     }
 
@@ -143,6 +191,7 @@ struct SessionCardModel: Equatable {
         case "git_unknown": return L("git не ответил", language: language)
         case "git_in_tmp": return L("внутри несохранённая работа в git", language: language)
         case "ignored_big": return L("слишком много игнорируемых файлов для бэкапа", language: language)
+        case "view_only": return L("Только просмотр: удалять сессии этого агента DiskPulse пока не умеет", language: language)
         default: return b.text
         }
     }
@@ -180,7 +229,7 @@ struct SessionRow: View {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(Color.dpRaised)
                             .frame(width: 28, height: 28)
-                        Image(systemName: Self.icon(session.kind))
+                        Image(systemName: Self.icon(session.kind, agent: session.agentKey))
                             .font(.system(size: 12, weight: .medium))
                             .foregroundColor(.secondary)
                     }
@@ -201,7 +250,7 @@ struct SessionRow: View {
                         .lineLimit(1)
                     }
                     Spacer(minLength: 8)
-                    Text(DecisionCard.size(session.freeable ?? session.size))
+                    Text(DecisionCard.size(session.isViewOnly ? session.size : (session.freeable ?? session.size)))
                         .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                         .foregroundColor(.primary)
                     Image(systemName: "chevron.down")
@@ -267,6 +316,12 @@ struct SessionRow: View {
                     .help(line.path)
                 }
             }
+            if m.viewOnly {
+                Text(L("Только просмотр: удалять сессии этого агента DiskPulse пока не умеет"))
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             footer(m)
         }
     }
@@ -294,9 +349,11 @@ struct SessionRow: View {
                 Button(L("Оставить"), action: onKeep)
                     .buttonStyle(PulseButtonStyle(prominent: false, height: 24, expand: false))
                 Spacer(minLength: 0)
-                Button(action: onPin) { Image(systemName: "pin") }
-                    .buttonStyle(PulseIconButtonStyle(size: 22))
-                    .help(L("Не спрашивать про эту"))
+                if !m.viewOnly {
+                    Button(action: onPin) { Image(systemName: "pin") }
+                        .buttonStyle(PulseIconButtonStyle(size: 22))
+                        .help(L("Не спрашивать про эту"))
+                }
             }
         case .confirmWhole:
             VStack(alignment: .leading, spacing: 6) {
@@ -327,11 +384,12 @@ struct SessionRow: View {
         }
     }
 
-    static func icon(_ kind: String) -> String {
+    static func icon(_ kind: String, agent: String = "") -> String {
         switch kind {
         case "claude_job": return "bolt.horizontal"
         case "claude_worktree", "codex_worktree": return "arrow.triangle.branch"
         case "codex_artifacts": return "waveform"
+        case "antigravity": return "sparkles"
         default: return "folder"
         }
     }
@@ -348,14 +406,21 @@ struct SessionsList: View {
     @State private var confirmAll = false
     @State private var allWorking = false
     @State private var message: String?
+    /// Чьи сессии показать: ключ агента или SessionAgents.all (запоминается).
+    @AppStorage("sessionsAgentFilter") private var agentFilter = SessionAgents.all
+    /// Для снимков: выбранный агент вместо сохранённого.
+    var initialAgent: String? = nil
 
     private var report: SessionsReport? { sample ?? care.sessions }
-    private var shown: [AgentSession] { report?.offered ?? [] }
+    private var listed: [AgentSession] { report?.shown ?? [] }
+    private var groups: [SessionAgents.Group] { SessionAgents.groups(listed) }
+    private var agent: String { SessionAgents.effective(initialAgent ?? agentFilter, in: groups) }
+    private var shown: [AgentSession] { SessionAgents.filter(listed, by: agent) }
     private let spring = Animation.spring(response: 0.32, dampingFraction: 0.86)
 
     var body: some View {
         VStack(spacing: 6) {
-            if shown.isEmpty {
+            if listed.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "rectangle.stack")
                         .font(.system(size: 22))
@@ -367,6 +432,7 @@ struct SessionsList: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 40)
             } else {
+                if groups.count > 1 { agentSwitcher }
                 summary
                 ForEach(shown) { s in
                     SessionRow(session: s, state: states[s.id] ?? .idle, expanded: expanded.contains(s.id),
@@ -387,15 +453,50 @@ struct SessionsList: View {
         }
     }
 
+    /// Переключатель агентов: «Все» и по сегменту на агента с числом сессий.
+    private var agentSwitcher: some View {
+        let chips = [SessionAgents.Group(id: SessionAgents.all, name: L("Все"), count: listed.count)] + groups
+        let row = HStack(spacing: 4) {
+            ForEach(chips) { g in
+                let on = g.id == agent
+                Button {
+                    withAnimation(spring) { agentFilter = g.id; expanded = []; message = nil; confirmAll = false }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(g.name).font(.system(size: 10.5, weight: on ? .semibold : .regular)).lineLimit(1)
+                        Text(String(g.count)).font(.system(size: 9.5, weight: .medium, design: .rounded))
+                            .foregroundColor(.secondary).fixedSize()
+                    }
+                    .foregroundColor(on ? .primary : .secondary)
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(on ? Color.dpRaised : Color.clear))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 0)
+        }
+        return ViewThatFits(in: .horizontal) {
+            row
+            ScrollView(.horizontal, showsIndicators: false) { row }
+        }
+        .padding(.horizontal, 2)
+    }
+
     private var summary: some View {
         let freeable = shown.filter { $0.canCache || $0.canWhole }.reduce(Int64(0)) { $0 + ($1.freeable ?? 0) }
         let cacheAll = shown.filter(\.canCache).reduce(Int64(0)) { $0 + ($1.cache_bytes ?? 0) }
+        let onlyViewing = !shown.isEmpty && shown.allSatisfy(\.isViewOnly)
+        let occupied = shown.reduce(Int64(0)) { $0 + $1.size }
         let backups = report?.backups.map {
             L("Без активности \(Int(report?.idle_hours ?? 24)) ч и никем не заняты. Бэкапы: \(DecisionCard.size($0.bytes)), хранятся \(Int($0.days)) дн.")
         } ?? ""
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text(DecisionCard.size(freeable) + " " + L("можно освободить"))
+                Text(onlyViewing ? L("\(DecisionCard.size(occupied)) занимают сессии")
+                                 : DecisionCard.size(freeable) + " " + L("можно освободить"))
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
                     .lineLimit(1)
@@ -469,7 +570,7 @@ struct SessionsList: View {
         guard let scan = report?.scan_id else { return }
         withAnimation(spring) { confirmAll = false }
         allWorking = true
-        care.sessionAction("all", action: "cache", token: scan) { reply in
+        care.sessionAction("all", action: "cache", token: scan, agent: agent == SessionAgents.all ? nil : agent) { reply in
             allWorking = false
             withAnimation(spring) {
                 message = reply.ok ? L("Удалено — освобождено ≈\(DecisionCard.size(reply.freed ?? 0))")

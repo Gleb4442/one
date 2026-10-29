@@ -349,6 +349,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         .padding(16).frame(width: 440).background(Color.dpWindow).environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-sessions" + suffix))
             }
+            // Деление по агентам: выбран один агент (только просмотр — Antigravity).
+            for (agent, open) in [("codex", "xw-1"), ("antigravity", "ag-4")] {
+                save(SessionsList(care: care, sample: sampleSessions, expanded: [open], initialAgent: agent)
+                        .padding(16).frame(width: 440).background(Color.dpWindow).environment(\.colorScheme, .light),
+                     path.replacingOccurrences(of: ".png", with: "-sessions-\(agent).png"))
+            }
             NSApp.terminate(nil)
         }
     }

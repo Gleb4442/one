@@ -191,6 +191,8 @@ public struct AgentSession: Decodable, Sendable, Identifiable, Equatable {
     public let id: String
     public let kind: String
     public let agent: String
+    /// claude / codex / antigravity / … ; "" — чья, неизвестно. Старые файлы — без поля.
+    public var agent_id: String? = nil
     public let name: String
     public var title: String? = nil
     public var project: String? = nil
@@ -212,8 +214,16 @@ public struct AgentSession: Decodable, Sendable, Identifiable, Equatable {
     public var freeable: Int64? = nil
     public var fingerprint: String? = nil
     public var whole_reason: String? = nil
+    /// Видна в окне (у предложенных совпадает с offered).
+    public var listed: Bool? = nil
+    /// Только просмотр: сессию другого агента движок показывает, но не удаляет.
+    public var view_only: Bool? = nil
 
     public var isOffered: Bool { offered ?? false }
+    public var isListed: Bool { isOffered || (listed ?? false) }
+    public var isViewOnly: Bool { view_only ?? false }
+    /// Ключ агента для деления сессий: agent_id движка, для старых файлов — по подписи.
+    public var agentKey: String { agent_id ?? ["Claude": "claude", "Codex": "codex"][agent] ?? "" }
     public var canCache: Bool { can_cache ?? false }
     public var canWhole: Bool { can_whole ?? false }
 }
@@ -231,8 +241,10 @@ public struct SessionsReport: Decodable, Sendable, Equatable {
     public let offered_bytes: Int64
     public var backups: Backups? = nil
 
-    /// Что показать в окне: предложенные сессии, крупные первыми.
+    /// Что можно почистить: предложенные сессии, крупные первыми (счётчик раздела).
     public var offered: [AgentSession] { sessions.filter(\.isOffered) }
+    /// Что показать в разделе: предложенные + «только просмотр» других агентов.
+    public var shown: [AgentSession] { sessions.filter(\.isListed) }
 }
 
 /// Ответ `diskcare.py session …`.
@@ -435,10 +447,11 @@ public final class DiskCareBridge: ObservableObject {
 
     /// cache / whole / keep / pin для сессии (или id "all" — кэш у всех). Движок
     /// проверяет всё заново, делает бэкап и удаляет только показанное (отпечаток token).
-    public func sessionAction(_ id: String, action: String, token: String,
+    public func sessionAction(_ id: String, action: String, token: String, agent: String? = nil,
                               done: @escaping @MainActor (SessionReply) -> Void) {
         guard !engineMissing else { done(SessionReply(ok: false, reason: "Движок не найден")); return }
-        let args = [script, "session", "--id", id, "--action", action, "--token", token, "--approve", "--json"]
+        var args = [script, "session", "--id", id, "--action", action, "--token", token, "--approve", "--json"]
+        if let agent { args += ["--agent", agent] }   // id "all": кэш только у сессий этого агента
         Task.detached(priority: .userInitiated) {
             let reply: SessionReply
             do {

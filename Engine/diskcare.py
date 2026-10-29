@@ -6943,8 +6943,35 @@ TEXT_EXTS = {"json", "jsonl", "log", "md", "txt", "csv", "tsv", "yaml", "yml", "
 MEDIA_EXTS = {"wav", "aif", "aiff", "caf", "m4a", "mp3", "flac", "mov", "mp4", "m4v", "webm", "avi", "png", "jpg",
               "jpeg", "gif", "heic", "tif", "tiff", "webp", "bmp", "pdf", "trace", "zip", "gz", "tar"}
 SESSION_KINDS = {"claude_job": "cj", "claude_worktree": "cw", "codex_worktree": "xw",
-                 "codex_artifacts": "xa", "tmp": "tm"}
+                 "codex_artifacts": "xa", "tmp": "tm", "antigravity": "ag"}
 WORKTREE_KINDS = ("claude_worktree", "codex_worktree")
+# Сессии делятся по агенту: agent_id → как показывать. "" — чья, неизвестно
+# (ничья папка в /private/tmp). Окно фильтрует по agent_id, `session --id all
+# --agent X` чистит кэш только у сессий этого агента.
+AGENT_NAMES = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity", "gemini": "Gemini CLI",
+               "cursor": "Cursor", "opencode": "OpenCode", "hermes": "Hermes", "qwen": "Qwen Code",
+               "aider": "Aider", "copilot": "Copilot"}
+_AGENT_BY_LABEL = {"Claude": "claude", "Codex": "codex", "Antigravity": "antigravity"}
+_KIND_AGENT = {"claude_job": "Claude", "claude_worktree": "Claude", "codex_worktree": "Codex",
+               "codex_artifacts": "Codex", "antigravity": "Antigravity", "tmp": ""}
+# Ничья запись /private/tmp — по слову агента в имени (claude-build, x_codex, gemini.tmp).
+_TMP_AGENT_RE = re.compile(r"(?:^|[^a-z0-9])(claude|codex|antigravity|gemini|cursor|opencode|hermes|qwen|aider|copilot)"
+                           r"(?:$|[^a-z])")
+# Только просмотр: сессии других агентов движок показывает (размер, когда молчит,
+# о чём была), но не удаляет — их форматы и то, как приложение переживёт пропажу
+# файлов, не проверены. Действия cache/whole/pin для них — отказ.
+VIEW_ONLY_KINDS = ("antigravity",)
+VIEW_ONLY_TEXT = "только просмотр: удалять сессии этого агента DiskPulse пока не умеет"
+# Antigravity (Google, ~/.gemini/antigravity): разговор = conversations/<id>.db|pb
+# + brain/<id>/ (планы, скриншоты, логи); заголовки — conversation_summaries.db.
+ANTIGRAVITY = H(".gemini", "antigravity")
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def tmp_agent(name):
+    """agent_id ничьей записи /private/tmp по имени; "" — не понять."""
+    m = _TMP_AGENT_RE.search(name.lower())
+    return m.group(1) if m else ""
 SESSION_PENDING = None         # пункты session_act (только внутри session_action)
 SESSION_THREADS = 6
 
@@ -7621,13 +7648,31 @@ def _finish(sc, s, activity_paths, extra_ts=()):
     s["kept"] = bool(isinstance(kept, dict) and kept.get("fp") == s["fingerprint"]
                      and now - kept.get("ts", 0) < SESSION_KEEP_FORGET)
     s["offered"] = bool(s["inactive"] and not pinned and not s["kept"] and s["size"] >= SESSION_SHOW_MIN)
+    s["listed"] = s["offered"]   # видна в окне (у «только просмотр» — своё правило)
+    if s["kind"] in VIEW_ONLY_KINDS:
+        _view_only(s)
     return s
 
 
-def _base(kind, key, root, agent, name, project, paths=None, title=""):
+def _view_only(s):
+    """Сессия агента, которую движок только показывает: ни кэша, ни «целиком»."""
+    if not any(b["code"] == "view_only" for b in s["blockers"]):
+        s["blockers"].append({"code": "view_only", "text": VIEW_ONLY_TEXT})
+    s["view_only"] = True
+    s["listed"] = bool(s.get("offered"))
+    s["can_cache"] = s["can_whole"] = s["offered"] = False
+    s["freeable"] = 0
+    s["whole_reason"] = VIEW_ONLY_TEXT
+    return s
+
+
+def _base(kind, key, root, agent, name, project, paths=None, title="", agent_id=None):
     sid = SESSION_KINDS[kind] + "-" + (key if re.match(r"^[0-9a-f]{8}$", key or "")
                                        else hashlib.sha1(key.encode()).hexdigest()[:10])
-    return {"id": sid, "kind": kind, "agent": agent, "name": name, "title": title, "project": project,
+    if agent_id is None:
+        agent_id = _AGENT_BY_LABEL.get(agent, "")
+    return {"id": sid, "kind": kind, "agent": agent, "agent_id": agent_id, "name": name, "title": title,
+            "project": project,
             "root": root, "paths": paths or [root], "parts": [], "blockers": [],
             "checks": {"procs": "unknown", "clean": "na", "pushed": "na"}, "size": 0, "whole_bytes": 0,
             "context": {"title": "", "task": "", "last": "", "commits": []}}
@@ -7863,7 +7908,7 @@ def tmp_owner(name, tokens):
 
 def inspect_tmp(sc, path, size):
     name = os.path.basename(path)
-    s = _base("tmp", path, path, "", name, "—")
+    s = _base("tmp", path, path, "", name, "—", agent_id=tmp_agent(name))
     s["parts"] = _tmp_parts(path, size)
     if s["parts"] and s["parts"][-1]["cat"] == "data" and s["parts"][-1]["bytes"] == 0:
         s["parts"][-1]["bytes"] = max(0, size - sum(p["bytes"] for p in s["parts"] if p["cat"] == "cache"))
@@ -7906,6 +7951,109 @@ def _refinish_with_tmp(sc, s, entries):
     return s
 
 
+def _iso_epoch(v):
+    try:
+        return dt.datetime.fromisoformat(str(v).strip().replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _file_uri_path(uri):
+    """file:///a/my%20site -> /a/my site (без сетевых модулей: только разбор строки)."""
+    path = re.sub(r"^file://[^/]*", "", str(uri or "")).split("?", 1)[0].split("#", 1)[0]
+    raw = re.sub(rb"%([0-9A-Fa-f]{2})", lambda m: bytes([int(m.group(1), 16)]), path.encode("utf-8"))
+    return raw.decode("utf-8", "replace")
+
+
+def antigravity_summaries(root=None):
+    """{id разговора: {"title", "project", "updated"}} из conversation_summaries.db —
+    ТОЛЬКО чтение (mode=ro, при неудаче immutable=1). Ошибка — {}."""
+    db = os.path.join(root or ANTIGRAVITY, "conversation_summaries.db")
+    if not os.path.isfile(db):
+        return {}
+    try:
+        import sqlite3
+    except ImportError:
+        return {}
+    for mode in ("mode=ro", "immutable=1"):
+        try:
+            con = sqlite3.connect(_sqlite_uri(db, mode), uri=True, timeout=1)
+            try:
+                cols = {r[1] for r in con.execute("pragma table_info(conversation_summaries)")}
+                if "conversation_id" not in cols:
+                    return {}
+                pick = [c if c in cols else "''" for c in ("title", "preview", "workspace_uris", "last_modified_time")]
+                rows = con.execute(f"select conversation_id, {', '.join(pick)} from conversation_summaries").fetchall()
+            finally:
+                con.close()
+        except Exception:
+            continue
+        out = {}
+        for cid, title, preview, uris, modified in rows:
+            project = ""
+            try:
+                first = (json.loads(uris or "[]") or [""])[0]
+                project = os.path.basename(_file_uri_path(first).rstrip("/"))
+            except (TypeError, ValueError, IndexError, AttributeError):
+                pass
+            name = (title or preview or "").strip()
+            out[str(cid)] = {"title": name.splitlines()[0][:120] if name else "", "project": project,
+                             "updated": _iso_epoch(modified)}
+        return out
+    return {}
+
+
+def antigravity_candidates(root=None):
+    """[(id, {"files", "brain", ...сводка})] разговоров Antigravity: файл разговора
+    (без -wal/-shm) и папка brain/<id>. Ничего не открывает на запись."""
+    root = root or ANTIGRAVITY
+    conv, brain = os.path.join(root, "conversations"), os.path.join(root, "brain")
+    found = {}
+    try:
+        for n in os.listdir(conv):
+            stem, _, ext = n.partition(".")
+            p = os.path.join(conv, n)
+            if _UUID_RE.match(stem) and ext in ("db", "pb") and os.path.isfile(p) and not os.path.islink(p):
+                found.setdefault(stem, {"files": [], "brain": None})["files"].append(p)
+    except OSError:
+        pass
+    try:
+        for n in os.listdir(brain):
+            p = os.path.join(brain, n)
+            if _UUID_RE.match(n) and os.path.isdir(p) and not os.path.islink(p):
+                found.setdefault(n, {"files": [], "brain": None})["brain"] = p
+    except OSError:
+        pass
+    if not found:
+        return []
+    meta = antigravity_summaries(root)
+    out = []
+    for cid in sorted(found):
+        info = dict(found[cid])
+        info.update(meta.get(cid) or {})
+        out.append((cid, info))
+    return out
+
+
+def inspect_antigravity(sc, cid, info):
+    """Разговор Antigravity — только просмотр. Мельче SESSION_SHOW_MIN — не сессия (None)."""
+    paths = sorted(info.get("files") or []) + ([info["brain"]] if info.get("brain") else [])
+    if not paths:
+        return None
+    sizes = [du(p, timeout=60) for p in paths]
+    if sum(sizes) < SESSION_SHOW_MIN:
+        return None
+    title = info.get("title") or ""
+    s = _base("antigravity", cid, paths[0], "Antigravity", title or cid[:8], info.get("project") or "—",
+              paths=paths, title=title, agent_id="antigravity")
+    s["conversation"] = cid
+    for p, b in zip(paths, sizes):
+        s["parts"].append(_part(p, "data", b, "none"))
+    s["size"] = s["whole_bytes"] = sum(sizes)
+    s["blockers"].append({"code": "view_only", "text": VIEW_ONLY_TEXT})
+    return _finish(sc, s, paths, [info.get("updated")])
+
+
 def session_candidates(sc):
     """[(вид, аргументы)] всех сессий на машине — без проверок."""
     out = []
@@ -7924,6 +8072,8 @@ def session_candidates(sc):
             threads.setdefault(os.path.basename(d), []).append(d)
     for tid, dirs in sorted(threads.items()):
         out.append(("codex_artifacts", (tid, dirs)))
+    for cid, info in antigravity_candidates():
+        out.append(("antigravity", (cid, info)))
     return out
 
 
@@ -7935,16 +8085,21 @@ def _inspect(sc, kind, args):
         return inspect_worktree(sc, kind, wt, repo)
     if kind == "codex_artifacts":
         return inspect_artifacts(sc, *args)
+    if kind == "antigravity":
+        return inspect_antigravity(sc, *args)
     return None
 
 
 def _unchecked(kind, args):
     root = args[0] if kind != "claude_job" else args[1]["dir"]
     s = _base(kind, args[0] if kind != "claude_job" else args[0], root if isinstance(root, str) else str(root),
-              "Codex" if kind.startswith("codex") else "Claude", os.path.basename(str(args[0])), "—")
+              _KIND_AGENT.get(kind, ""), os.path.basename(str(args[0])), "—")
     s.update(last_activity=None, idle_s=None, inactive=False, can_cache=False, can_whole=False, offered=False,
-             pinned=False, kept=False, freeable=0, cache_bytes=0, fingerprint="", whole_reason="не проверена: кончилось время")
+             listed=False, pinned=False, kept=False, freeable=0, cache_bytes=0, fingerprint="",
+             whole_reason="не проверена: кончилось время")
     s["blockers"] = [{"code": "unchecked", "text": "не проверена: кончилось время прохода"}]
+    if kind in VIEW_ONLY_KINDS:
+        s["view_only"] = True
     return s
 
 
@@ -8039,11 +8194,34 @@ def _public(s):
     return {k: v for k, v in s.items() if k not in ("fp_detail",)}
 
 
+def agent_name(agent_id, fallback=""):
+    return AGENT_NAMES.get(agent_id or "") or fallback or ("ничья" if not agent_id else agent_id)
+
+
+def agents_summary(sessions):
+    """По агентам: сколько сессий всего и в окне, сколько можно освободить —
+    [{"id", "name", "count", "listed", "bytes", "freeable"}]; ничьи — последними."""
+    by = {}
+    for s in sessions:
+        a = s.get("agent_id")
+        if a is None:
+            a = _AGENT_BY_LABEL.get(s.get("agent") or "", "")
+        g = by.setdefault(a, {"id": a, "name": agent_name(a), "count": 0, "listed": 0, "bytes": 0, "freeable": 0})
+        g["count"] += 1
+        g["bytes"] += int(s.get("size") or 0)
+        if s.get("offered") or s.get("listed"):
+            g["listed"] += 1
+        if s.get("offered"):
+            g["freeable"] += int(s.get("freeable") or 0)
+    return sorted(by.values(), key=lambda g: (g["id"] == "", -g["listed"], -g["freeable"], -g["bytes"], g["id"]))
+
+
 def write_sessions(sessions, sc, events=None):
     data = {"scan_id": uuid.uuid4().hex[:12], "updated_epoch": int(time.time()),
             "idle_hours": session_idle_hours(), "scan_hours": session_scan_hours(),
             "sessions": [_public(s) for s in sessions],
             "offered_bytes": sum(s.get("freeable", 0) for s in sessions if s.get("offered")),
+            "agents": agents_summary(sessions),
             "backups": backups_summary(), "events": events or []}
     _write_atomic(SESSIONS_FILE, json.dumps(data, ensure_ascii=False))
     return data
@@ -8092,17 +8270,22 @@ def _update_sessions_state(fn):
         _write_atomic(SESSIONS_STATE, json.dumps(st, ensure_ascii=False))
 
 
-def sessions_lines(data, show_all=False):
+def sessions_lines(data, show_all=False, agent=None):
     ss = data["sessions"]
-    offered = [s for s in ss if s.get("offered")]
+    if agent is not None:
+        ss = [s for s in ss if (s.get("agent_id") or "") == agent]
+    offered = [s for s in ss if s.get("offered") or s.get("listed")]
     out = [f"Неактивные сессии (порог {data['idle_hours']:g} ч) · освободится {fmt(data['offered_bytes'])}"
            f" · бэкапы {fmt(data['backups']['bytes'])} ({data['backups']['count']}, хранятся {data['backups']['days']:g} дн.)"]
+    groups = [g for g in (data.get("agents") or agents_summary(data["sessions"])) if g.get("listed")]
+    if groups and agent is None:
+        out.append("По агентам: " + " · ".join(f"{g['name']} {g['listed']}" for g in groups))
     mark = {"ok": "✓", "bad": "✗", "unknown": "?", "na": "—"}
     for s in (ss if show_all else offered):
         idle = "активность неизвестна" if s.get("idle_s") is None else f"нет активности {age(s['idle_s'])}"
-        agent = s.get("agent") or "ничья"
+        who = agent_name(s.get("agent_id"), s.get("agent") or "")
         ctx = s.get("context") or {}
-        out.append(f"• {s['name']} — {agent} · {s.get('project') or '—'} · {idle} · {fmt(s['size'])}"
+        out.append(f"• {s['name']} — {who} · {s.get('project') or '—'} · {idle} · {fmt(s['size'])}"
                    + (f" · «{ctx.get('title') or s['title']}»" if (ctx.get("title") or s.get("title"))
                       and (ctx.get("title") or s["title"]) != s["name"] else ""))
         if ctx.get("task"):
@@ -8122,7 +8305,9 @@ def sessions_lines(data, show_all=False):
                      "data": {"full": "данные — копия в бэкап", "partial": "данные — часть без копии",
                               "none": "данные — без копии"}.get(p["copy"], "данные")}[p["cat"]]
             out.append(f"      {fmt(p['bytes']):>9}  {label}: {short(p['path'])}")
-        if s.get("pinned"):
+        if s.get("view_only"):
+            verdict = "только просмотр — удалять сессии этого агента DiskPulse пока не умеет"
+        elif s.get("pinned"):
             verdict = "закреплена — не спрашивать"
         elif not s.get("inactive"):
             verdict = "активна — не предлагается" + (f" ({s['whole_reason']})" if s.get("whole_reason") and s.get("idle_s") is None else "")
@@ -8140,7 +8325,7 @@ def sessions_lines(data, show_all=False):
     return out
 
 
-def sessions_command(scan=False, dry_run=False, as_json=False, show_all=False, max_age=None):
+def sessions_command(scan=False, dry_run=False, as_json=False, show_all=False, max_age=None, agent=None):
     """sessions: по умолчанию свежий файл (моложе max_age), иначе проход. --dry-run —
     проход без записи (ни sessions.json, ни событий, ни чистки старых бэкапов)."""
     data = _read_json(SESSIONS_FILE, {})
@@ -8153,6 +8338,7 @@ def sessions_command(scan=False, dry_run=False, as_json=False, show_all=False, m
             data = {"scan_id": None, "updated_epoch": int(time.time()), "idle_hours": session_idle_hours(),
                     "scan_hours": session_scan_hours(), "sessions": [_public(s) for s in sessions],
                     "offered_bytes": sum(s.get("freeable", 0) for s in sessions if s.get("offered")),
+                    "agents": agents_summary(sessions),
                     "backups": backups_summary(), "events": [session_event(s) for s in sessions
                                                              if s.get("offered") and s.get("freeable")],
                     "dry_run": True}
@@ -8163,7 +8349,7 @@ def sessions_command(scan=False, dry_run=False, as_json=False, show_all=False, m
     if as_json:
         print(json.dumps(data, ensure_ascii=False, indent=1))
     else:
-        print("\n".join(sessions_lines(data, show_all=show_all)))
+        print("\n".join(sessions_lines(data, show_all=show_all, agent=agent)))
         if data.get("dry_run"):
             for line in data["events"]:
                 print(line)
@@ -8505,6 +8691,8 @@ def _fresh_session(s, live):
         fresh = inspect_job(sc, s["job"], job) if job else None
     elif kind in WORKTREE_KINDS:
         fresh = inspect_worktree(sc, kind, s["root"], s.get("repo")) if os.path.isdir(s["root"]) else None
+    elif kind in VIEW_ONLY_KINDS:
+        fresh = None   # только просмотр: удалять нечего (session_action уже отказал)
     elif kind == "codex_artifacts":
         dirs = [d for d in glob.glob(os.path.join(glob.escape(CODEX_VIS), "*", "*", "*", glob.escape(s["thread"])))
                 if os.path.isdir(d) and not os.path.islink(d)]
@@ -8624,13 +8812,15 @@ def _rewrite_after(ids_done, refreshed):
             out.append(s)
     data["sessions"] = out
     data["offered_bytes"] = sum(s.get("freeable", 0) for s in out if s.get("offered"))
+    data["agents"] = agents_summary(out)
     data["backups"] = backups_summary()
     _write_atomic(SESSIONS_FILE, json.dumps(data, ensure_ascii=False))
 
 
-def session_action(sid, action, token, approve=False, dry_run=False, wait=90):
+def session_action(sid, action, token, approve=False, dry_run=False, wait=90, agent=None):
     """cache | whole | keep | pin для сессии из sessions.json (или sid=all: кэш у
-    всех предложенных). token — отпечаток показанной сессии (для all — scan_id).
+    всех предложенных; agent — только у сессий этого агента, "" — у ничьих).
+    token — отпечаток показанной сессии (для all — scan_id).
     Без --approve — только что было бы (dry-run)."""
     if action not in ("cache", "whole", "keep", "pin"):
         raise Refused("действие: cache, whole, keep или pin")
@@ -8641,13 +8831,17 @@ def session_action(sid, action, token, approve=False, dry_run=False, wait=90):
             raise Refused("для всех сразу — только кэш")
         if not token or token != data.get("scan_id"):
             raise Refused("Список сессий обновился — посмотрите его ещё раз")
-        targets = [s for s in shown.values() if s.get("offered") and s.get("can_cache")]
+        targets = [s for s in shown.values() if s.get("offered") and s.get("can_cache")
+                   and s.get("kind") not in VIEW_ONLY_KINDS and not s.get("view_only")
+                   and (agent is None or (s.get("agent_id") or "") == agent)]
     else:
         s = shown.get(sid)
         if s is None:
             raise Refused("Сессия не найдена — обновите список")
         if not token or token != s.get("fingerprint"):
             raise Refused("Сессия изменилась — обновите список")
+        if action != "keep" and (s.get("kind") in VIEW_ONLY_KINDS or s.get("view_only")):
+            raise Refused("Эту сессию DiskPulse только показывает — удалять сессии этого агента он пока не умеет")
         targets = [s]
     if action == "keep":
         if dry_run or not approve:
@@ -8657,6 +8851,7 @@ def session_action(sid, action, token, approve=False, dry_run=False, wait=90):
             st.setdefault("kept", {})[sid] = {"fp": targets[0]["fingerprint"], "ts": int(time.time())}
         _update_sessions_state(keep)
         targets[0]["kept"], targets[0]["offered"], targets[0]["freeable"] = True, False, 0
+        targets[0]["listed"] = False
         _rewrite_after([sid], {sid: targets[0]})
         return {"ok": True, "kept": targets[0]["name"]}
     if action == "pin":
@@ -8684,6 +8879,7 @@ def session_action(sid, action, token, approve=False, dry_run=False, wait=90):
         finally:
             lock.release()
         targets[0]["pinned"], targets[0]["offered"], targets[0]["freeable"] = True, False, 0
+        targets[0]["listed"] = False
         targets[0]["can_cache"] = targets[0]["can_whole"] = False
         _rewrite_after([sid], {sid: targets[0]})
         return {"ok": True, "pinned": targets[0]["name"]}
@@ -10305,6 +10501,8 @@ def main():
     ap.add_argument("--action", choices=["cache", "whole", "keep", "pin"],
                     help="session: cache — кэш сборки, whole — сессию целиком, keep — оставить, pin — не спрашивать")
     ap.add_argument("--token", help="session: отпечаток показанной сессии (для --id all — scan_id)")
+    ap.add_argument("--agent", help="sessions: показать сессии только этого агента (claude, codex, antigravity…; "
+                                    "'' — ничьи); session --id all: кэш только у них")
     args = ap.parse_args()
     only = {s for s in args.only.split(",") if s}
     skip = {s for s in args.skip.split(",") if s}
@@ -10318,7 +10516,7 @@ def main():
     if args.cmd == "sessions":
         if not args.dry_run:
             assert_config()
-        sessions_command(scan=args.scan, dry_run=args.dry_run, as_json=args.json, show_all=args.all)
+        sessions_command(scan=args.scan, dry_run=args.dry_run, as_json=args.json, show_all=args.all, agent=args.agent)
         return
     if args.cmd == "session":
         sid = args.id or args.session
@@ -10326,7 +10524,7 @@ def main():
             ap.error("session needs --id (или all) и --action cache|whole|keep|pin")
         try:
             result = session_action(sid, args.action, args.token, approve=args.approve and not args.dry_run,
-                                    dry_run=args.dry_run)
+                                    dry_run=args.dry_run, agent=args.agent)
         except Refused as exc:
             result = {"ok": False, "reason": str(exc)}
         print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 1))

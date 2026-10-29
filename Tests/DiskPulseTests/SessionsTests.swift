@@ -4,8 +4,9 @@ import Testing
 
 @Test func sessionsReportDecodesEngineJSON() throws {
     let report = SessionsSnapshotDemo.report()
-    #expect(report.sessions.count == 2)
-    #expect(report.offered.count == 2)
+    #expect(report.sessions.count == 4)
+    #expect(report.offered.count == 3)
+    #expect(report.shown.count == 4)   // + Antigravity «только просмотр»
     #expect(report.backups?.days == 14)
     #expect(report.scan_id == "demo")
 }
@@ -77,7 +78,53 @@ import Testing
     let s = try JSONDecoder().decode(AgentSession.self, from: Data(json.utf8))
     let m = SessionCardModel(s, language: .russian)
     #expect(m.title == "hub-press")
-    #expect(m.subtitle == "Claude · app · нет активности 25 ч")
+    #expect(m.subtitle == "Claude Code · app · нет активности 25 ч")   // как в переключателе агентов
     #expect(m.facts == [.init(label: "Из сессии", text: "«Launch check»", lines: 1),
                         .init(label: "Коммиты", text: "своих нет — всё уже в main", lines: 1)])
+}
+
+
+@Test func sessionsSplitByAgent() throws {
+    let report = SessionsSnapshotDemo.report()
+    let groups = SessionAgents.groups(report.shown, language: .russian)
+    #expect(groups.map(\.id) == ["claude", "codex", "antigravity"])
+    #expect(groups.map(\.name) == ["Claude Code", "Codex", "Antigravity"])
+    #expect(groups.map(\.count) == [1, 2, 1])
+    #expect(SessionAgents.filter(report.shown, by: "codex").map(\.id) == ["xw-1", "xa-2"])
+    #expect(SessionAgents.filter(report.shown, by: SessionAgents.all).count == 4)
+    // Выбранного агента больше нет — показываем всех.
+    #expect(SessionAgents.effective("cursor", in: groups) == SessionAgents.all)
+    #expect(SessionAgents.effective("claude", in: groups) == "claude")
+}
+
+@Test func agentKeyFallsBackToLabelAndUnownedGoesLast() throws {
+    func session(_ agent: String, _ agentID: String?) throws -> AgentSession {
+        let id = agentID.map { "\"agent_id\": \"\($0)\"," } ?? ""
+        let json = """
+        {"id": "x\(agent)\(agentID ?? "-")", "kind": "tmp", "agent": "\(agent)", \(id) "name": "n", "root": "/r", "size": 1,
+         "parts": [], "checks": {"procs": "ok", "clean": "na", "pushed": "na"}, "blockers": [], "offered": true}
+        """
+        return try JSONDecoder().decode(AgentSession.self, from: Data(json.utf8))
+    }
+    let old = try session("Codex", nil)          // sessions.json до деления по агентам
+    let unowned = try session("", "")
+    let hermes = try session("", "hermes")       // ничья папка /tmp с «hermes» в имени
+    #expect(old.agentKey == "codex" && unowned.agentKey == "" && hermes.agentKey == "hermes")
+    let groups = SessionAgents.groups([unowned, hermes, old], language: .english)
+    #expect(groups.map(\.id) == ["codex", "hermes", ""])
+    #expect(groups.last?.name == "No agent")
+    #expect(SessionCardModel(hermes, language: .russian).subtitle.hasPrefix("Hermes · "))
+    #expect(SessionCardModel(unowned, language: .russian).subtitle.hasPrefix("ничья · "))
+}
+
+@Test func viewOnlySessionHasNoDeleteActions() throws {
+    let s = SessionsSnapshotDemo.report().sessions[3]
+    let m = SessionCardModel(s, language: .english)
+    #expect(s.isViewOnly && s.isListed && !s.isOffered)
+    #expect(m.viewOnly && !m.canCache && !m.canWhole)
+    #expect(m.wholeReason == nil)   // вместо «целиком нельзя» — строка «только просмотр»
+    #expect(m.subtitle == "Antigravity · site · idle for 7 d")
+    #expect(m.lines.map(\.label) == ["Session files", "Session files"])   // не «без копии»: удалять нечего
+    #expect(SessionCardModel.reason(s.blockers[0], language: .english)
+            == "View only: DiskPulse can't delete this agent's sessions yet")
 }

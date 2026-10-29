@@ -22,7 +22,24 @@ enum SessionsSnapshotDemo {
        "parts": [{"path": "/Users/me/.codex/visualizations/2026/10/22/t", "cat": "data", "bytes": 1100000000, "copy": "partial"}],
        "checks": {"procs": "ok", "clean": "na", "pushed": "na"}, "blockers": [],
        "cache_bytes": 0, "whole_bytes": 1100000000, "can_cache": false, "can_whole": true, "offered": true,
-       "inactive": true, "freeable": 1100000000, "fingerprint": "f2"}
+       "inactive": true, "freeable": 1100000000, "fingerprint": "f2"},
+      {"id": "cw-3", "kind": "claude_worktree", "agent": "Claude", "agent_id": "claude", "name": "search-field",
+       "project": "app", "root": "/Users/me/Developer/app/.claude/worktrees/search-field", "size": 640000000, "idle_s": 172800,
+       "parts": [{"path": "/Users/me/Developer/app/.claude/worktrees/search-field/node_modules", "cat": "cache", "bytes": 600000000, "copy": "rebuild"},
+                 {"path": "/Users/me/Developer/app/.claude/worktrees/search-field", "cat": "worktree", "bytes": 640000000, "copy": "git"}],
+       "checks": {"procs": "ok", "clean": "ok", "pushed": "ok"}, "blockers": [],
+       "context": {"title": "Smaller search field", "task": "Make the search field smaller", "own_commits": 0},
+       "cache_bytes": 600000000, "whole_bytes": 640000000, "can_cache": true, "can_whole": true, "offered": true,
+       "inactive": true, "freeable": 640000000, "fingerprint": "f3"},
+      {"id": "ag-4", "kind": "antigravity", "agent": "Antigravity", "agent_id": "antigravity", "name": "Landing page redesign",
+       "title": "Landing page redesign", "project": "site", "root": "/Users/me/.gemini/antigravity/conversations/c.db",
+       "size": 310000000, "idle_s": 604800,
+       "parts": [{"path": "/Users/me/.gemini/antigravity/conversations/c.db", "cat": "data", "bytes": 90000000, "copy": "none"},
+                 {"path": "/Users/me/.gemini/antigravity/brain/c", "cat": "data", "bytes": 220000000, "copy": "none"}],
+       "checks": {"procs": "ok", "clean": "na", "pushed": "na"},
+       "blockers": [{"code": "view_only", "text": "только просмотр: удалять сессии этого агента DiskPulse пока не умеет"}],
+       "cache_bytes": 0, "whole_bytes": 310000000, "can_cache": false, "can_whole": false, "offered": false, "listed": true,
+       "view_only": true, "inactive": true, "freeable": 0, "fingerprint": "f4"}
      ]}
     """
 
