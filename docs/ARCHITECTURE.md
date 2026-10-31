@@ -80,6 +80,18 @@ The app reads `arm.py agents --json` (Settings → «Агенты», the panel's
 
 Optional config: `<state dir>/arm.json`. A broken file means defaults; it never blocks a build.
 
+### Disk queue: green and red light
+
+`config.json → heuristics.arm_disk_queue` = `off` / `shadow` (default: writes what it would decide, delays nothing) / `on`. Settings are in `arm.json → disk_queue` (`floor_gb` 8, `sessions_threshold` 8, `park_ttl_s` 900, `default_need_gb`).
+
+Green only if free − reserves − what those ahead need − own need stays at or above the floor. Reserves are the remaining need of running leases plus half the default for builds seen only in `ps` (Xcode GUI, terminals: they cannot be held, only subtracted). Need comes from history per repository and command (`arm/need-history.json`, measured only when nothing else ran), with a margin, otherwise a default. Order is the existing priority plus aging, then FIFO; someone behind passes only if those ahead still fit.
+
+Only new work waits, in the hook. Running work is never signalled or changed; SIGSTOP stays with the crisis stage in `pressure.py`. When `hook_max_wait_s` ends in red, the hook exits 2 with text on stderr (`ждите`-style: number, reason, what to do) and the ticket stays parked for `park_ttl_s`, keyed by session, folder and command, so a retry gets its place back. Any failure inside the queue fails open. With the queue `on`, low disk means waiting rather than the old instant `guard_gb` refusal.
+
+The daemon in `pressure.py` asks `clear_demand()` and frees `need of the first two + reserves + floor` ahead of time through `Scenario(proactive=True)`; it acts only with `pressure_crisis` or `pressure_evict` on. `active_paths()` also returns the folders of waiting tickets.
+
+Evidence: `~/Library/Logs/diskcare-queue.jsonl` (commands only in classified form), `arm.py audit`, `arm.py queue`, `arm.py why ID`, `arm.py report --hours N`.
+
 The cleanup engine reads `arm.active_paths()` in `Live` (`Live.busy`, `arm_busy`): a path inside or above the folder of a live ARM task or registered session counts as busy. Adding ARM can only make the engine keep more.
 
 ## Pressure eviction

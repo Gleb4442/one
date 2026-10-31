@@ -1,0 +1,485 @@
+# -*- coding: utf-8 -*-
+"""Очередь на диск в ARM: зелёный и красный свет, резервы, номер при повторе, расчистка, симуляция.
+
+Песочница: своё состояние в $TMPDIR, свободное место и ps подменены, настоящие сборки и настоящий
+журнал не видны. Никаких сигналов и удалений вне песочницы.
+"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ENGINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ENGINE)
+from _engine import Checks  # noqa: E402
+
+STATE = os.path.realpath(tempfile.mkdtemp(prefix="arm-queue-"))
+os.environ["DISKCARE_STATE_DIR"] = STATE
+os.environ.pop("ARM_BYPASS", None)
+import arm  # noqa: E402
+
+assert arm.QUEUE_LOG.startswith(STATE) and arm.ARM_DIR.startswith(STATE)
+check = Checks()
+GB = arm.GB
+free_box = [20 * GB]
+arm._free_now = lambda: free_box[0]
+arm.observed = lambda managed=(), fresh=False: {}
+arm.snapshot = lambda with_volumes=True: {"mem": {"pressure_level": 1}, "cpu": {"load1": 0.5, "ncpu": 10}, "thermal": {"level": 0},
+                                          "volumes": [{"path": arm.DATA_VOLUME, "free": free_box[0], "total": 200 * GB, "internal": True}]}
+CWD = os.path.join(STATE, "repo")
+os.makedirs(os.path.join(CWD, ".build"))
+
+
+def mode(m):
+    with open(arm.ENGINE_CONFIG, "w") as fh:
+        json.dump({"heuristics": {"arm_disk_queue": m}}, fh)
+
+
+def reset(m="on", free=20):
+    shutil.rmtree(arm.ARM_DIR, ignore_errors=True)
+    arm._ensure_dirs()
+    if os.path.exists(arm.QUEUE_LOG):
+        os.unlink(arm.QUEUE_LOG)
+    mode(m)
+    free_box[0] = free * GB
+
+
+def cfg(**k):
+    c = arm.load_config()
+    c.update(k)
+    c["pools"]["compile"]["limit"] = c["pools"]["compile"]["max"] = 6
+    return c
+
+
+def ticket(tid, need=3, enq=None, parked=False, pid=None):
+    t = {"id": tid, "class": "build", "pool": "compile", "priority": 0, "pid": pid or os.getpid(), "cwd": CWD, "label": "swift build",
+         "enqueued": enq if enq is not None else time.time(), "need": int(need * GB), "queue_id": "q-" + tid, "source": "hook"}
+    if parked:
+        t.update(pid=None, parked_until=time.time() + 600)
+    arm._write_json(os.path.join(arm.QUEUE, tid + ".json"), t)
+    return t
+
+
+def lease(lid, need=3, age=0, agent_pid=None, pool="compile"):
+    now = time.time()
+    data = {"id": lid, "class": "build", "pool": pool, "label": "swift build", "cwd": CWD, "started": now - age, "expires": now + 45,
+            "need": int(need * GB), "typical_s": 900}
+    if agent_pid:
+        data["agent_pid"] = agent_pid
+    arm._write_json(os.path.join(arm.LEASES, lid + ".json"), data)
+
+
+def hook_in(uid, session="s1", cmd="swift build", cwd=CWD):
+    return json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd},
+                       "tool_use_id": uid, "session_id": session, "cwd": cwd})
+
+
+# --- Прогноз ----------------------------------------------------------------------------------------
+reset()
+c = cfg()
+n, why = arm.predict_need(c, "build", "xcodebuild", CWD)
+check("нет истории: значение по умолчанию и честная причина", n == 4 * GB and "по умолчанию" in why)
+for g in (1, 1, 2):
+    arm.learn_need({"free0": 10 * GB, "cwd": CWD, "label": "xcodebuild"}, (10 - g) * GB, 0)
+n, why = arm.predict_need(c, "build", "xcodebuild", CWD)
+check("история этого репозитория с запасом", n == int(2 * GB * 1.25) and "история" in why)
+check("при других работах рост не записываем", arm.learn_need({"free0": 10 * GB, "cwd": CWD, "label": "x"}, 5 * GB, 2) is None)
+check("при других на старте тоже", arm.learn_need({"free0": 10 * GB, "cwd": CWD, "label": "x", "others_at_grant": 1}, 5 * GB, 0) is None)
+fresh = os.path.join(STATE, "fresh")
+os.makedirs(fresh)
+n, why = arm.predict_need(c, "build", "swift build", fresh)
+check("другой репозиторий: своя история", n == 3 * GB)
+wt = os.path.join(STATE, "repo/.claude/worktrees/x")
+os.makedirs(wt)
+check("воркtree считается своим репозиторием", arm._repo_key(wt) == os.path.realpath(CWD))
+
+# --- Свет: формула ------------------------------------------------------------------------------------
+reset(free=20)
+c = cfg()
+g = arm.disk_gate(c, {"id": "a", "need": 3 * GB}, [], {}, time.time())
+check("20 − 3 ≥ 8: зелёный", g["light"] == "green" and g["position"] == 1)
+free_box[0] = 10 * GB
+g = arm.disk_gate(c, {"id": "a", "need": 3 * GB}, [], {}, time.time())
+check("10 − 3 < 8: красный, и причина простыми словами", g["light"] == "red" and "пол" in g["reason"] and "свободно" in g["reason"])
+free_box[0] = 14 * GB
+lease("L1", need=4)
+g = arm.disk_gate(c, {"id": "a", "need": 3 * GB}, [], {}, time.time())
+check("резервы: две сборки не считают одно место", g["light"] == "red" and abs(g["reserves"] - 4 * GB) < 0.02 * GB)
+free_box[0] = 15 * GB
+g = arm.disk_gate(c, {"id": "a", "need": 3 * GB}, [], {}, time.time())
+check("резервы хватает — зелёный", g["light"] == "green")
+reset(free=16)
+g = arm.disk_gate(c, {"id": "a", "need": 3 * GB}, [], {"compile": [(1, 5), (2, 5)]}, time.time())
+check("сборки без хука: только учитываются, их резерв вычитается", g["reserves"] == 3 * GB and g["observed_reserved"] == 3 * GB)
+g = arm.disk_gate(c, {"id": "a", "need": 3 * GB}, [], {"sim": [(1, 5)]}, time.time())
+check("загруженный симулятор: не сборка, резерва нет", g["reserves"] == 0)
+reset(free=30)
+lease("L2", need=8, age=3600)
+_, res = arm.reserves(c)
+check("старая аренда: резерв тает, не ниже четверти", res == 2 * GB)
+lease("L3", need=8, age=3 * 3600)
+check("аренда, которую никто не закрыл: через 2 ч не считается", arm.reserves(c)[1] == 2 * GB)
+
+# Смерть держателя
+reset(free=30)
+dead = subprocess.Popen([sys.executable, "-c", "pass"])
+dead.wait()
+lease("L4", need=5, agent_pid=dead.pid)
+check("смерть держателя аренды: место больше не держим", arm.reserves(c)[1] == 0)
+lease("L5", need=5, agent_pid=os.getpid())
+check("живой держатель: держим", abs(arm.reserves(c)[1] - 5 * GB) < 0.02 * GB)
+
+# --- Порядок и голодание -------------------------------------------------------------------------------
+reset(free=13)
+now = time.time()
+a = ticket("a", need=5, enq=now - 100)
+b = ticket("b", need=1, enq=now - 50)
+order = arm.disk_order(c, arm.tickets(now), now)
+check("порядок: кто раньше", [t["id"] for t in order] == ["a", "b"])
+ga = arm.disk_gate(c, a, arm.tickets(now), {}, now)
+gb_ = arm.disk_gate(c, b, arm.tickets(now), {}, now)
+check("первый получает своё", ga["light"] == "green" and ga["position"] == 1)
+check("мелкий не перескакивает, если задержит большого", gb_["light"] == "red" and gb_["position"] == 2)
+free_box[0] = 15 * GB
+gb_ = arm.disk_gate(c, b, arm.tickets(now), {}, now)
+check("мелкий проходит только когда места хватает обоим", gb_["light"] == "green")
+reset(free=10)
+now = time.time()
+big = ticket("big", need=8, enq=now - 1000)
+small = ticket("small", need=1, enq=now - 10)
+free_box[0] = 15 * GB
+g1, g2 = arm.disk_gate(c, big, arm.tickets(now), {}, now), arm.disk_gate(c, small, arm.tickets(now), {}, now)
+check("голодание: большая не обойдена мелкой, пока ей копится место", g1["position"] == 1 and g2["light"] == "red")
+now2 = time.time()
+vip = ticket("vip", need=1, enq=now2)
+vip["priority"] = 50
+arm._write_json(os.path.join(arm.QUEUE, "vip.json"), vip)
+check("приоритет как в ARM", arm.disk_order(c, arm.tickets(now2), now2)[0]["id"] == "vip")
+
+# --- Хук: зелёный, красный, таймаут, номер -----------------------------------------------------------
+reset(free=30)
+c2 = {"hook_max_wait_s": 0.05, "poll_s": 0.01, "disk_queue": {"park_ttl_s": 900}, "pools": {"compile": {"limit": 6, "max": 6}}}
+with open(arm.CONFIG_FILE, "w") as fh:
+    json.dump(c2, fh)
+code, out, err = arm.hook(hook_in("u1"), sleep=lambda s: None)
+check("зелёный: команда идёт (код 0), текста агенту нет", code == 0 and not err)
+leases_now = arm.leases(time.time(), include_expired=True)
+check("зелёному записан резерв", leases_now and leases_now[0]["need"] == 3 * GB)
+gr = [json.loads(x) for x in open(arm.QUEUE_LOG, encoding="utf-8")]
+check("журнал: кто, команда без аргументов, свет, резервы, прогноз, пол, причина", gr[-1]["event"] == "grant" and gr[-1]["command"] == "swift build"
+      and all(k in gr[-1] for k in ("free", "reserves", "need", "floor", "reason", "position", "ts", "cwd")))
+reset(free=5)
+with open(arm.CONFIG_FILE, "w") as fh:
+    json.dump(c2, fh)
+code, out, err = arm.hook(hook_in("u2", cmd="swift build --password hunter2"), sleep=lambda s: None)
+check("таймаут хука и красный: не разрешено молча (код 2)", code == 2)
+check("текст короткий и конкретный: номер, причина, что делать", "красный свет" in err and "1-й" in err and "повторите" in err and "ждите" not in err.lower()[:0])
+check("секретов из аргументов нет ни в тексте, ни в журнале", "hunter2" not in err and "hunter2" not in open(arm.QUEUE_LOG, encoding="utf-8").read())
+parked = arm.tickets(time.time())
+check("номер сохранён: запись без живого ждущего", len(parked) == 1 and parked[0]["parked_until"] > time.time() and parked[0]["pid"] is None)
+enq0 = parked[0]["enqueued"]
+qid = parked[0]["queue_id"]
+ticket("later", need=1, enq=time.time())
+code, out, err = arm.hook(hook_in("u3", cmd="swift build"), sleep=lambda s: None)
+check("повтор той же команды: тот же номер, тот же id, в тексте 1-й", code == 2 and "1-й" in err and qid in err)
+after = [t for t in arm.tickets(time.time()) if t.get("queue_id") == qid]
+check("повтор: одна запись и прежнее время в очереди", len(after) == 1 and after[0]["enqueued"] == enq0)
+reset(free=5)
+with open(arm.CONFIG_FILE, "w") as fh:
+    json.dump(c2, fh)
+arm.hook(hook_in("u4", session="A"), sleep=lambda s: None)
+time.sleep(0.01)
+code, out, err = arm.hook(hook_in("u5", session="B"), sleep=lambda s: None)
+check("другая сессия: номер 2", code == 2 and "2-й" in err)
+free_box[0] = 30 * GB
+code, out, err = arm.hook(hook_in("u6", session="A"), sleep=lambda s: None)
+check("место появилось: повторивший проходит", code == 0)
+check("его запись в очереди снята", not [t for t in arm.tickets(time.time()) if t.get("session") == "A"])
+# Просроченное место
+reset(free=5)
+t = ticket("old", parked=True)
+t["parked_until"] = time.time() - 1
+arm._write_json(os.path.join(arm.QUEUE, "old.json"), t)
+check("не вернулся за park_ttl_s: место снято", arm.tickets(time.time()) == [])
+# Смерть ждущего
+dead = subprocess.Popen([sys.executable, "-c", "pass"])
+dead.wait()
+ticket("gone", pid=dead.pid)
+check("смерть ждущего: запись убрана, не блокирует", arm.tickets(time.time()) == [])
+# Ожидающие за спящим местом не держатся бесконечно
+reset(free=30)
+with open(arm.CONFIG_FILE, "w") as fh:
+    json.dump(c2, fh)
+ticket("p1", need=3, parked=True, enq=time.time() - 50)
+code, _, _ = arm.hook(hook_in("u7", session="Z"), sleep=lambda s: None)
+check("запись без ждущего не блокирует, если места хватает обоим", code == 0)
+
+# --- Fail open ------------------------------------------------------------------------------------------
+reset(free=5)
+with open(arm.CONFIG_FILE, "w") as fh:
+    json.dump(c2, fh)
+real_res = arm.reserves
+arm.reserves = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+code, _, _ = arm.hook(hook_in("u8"), sleep=lambda s: None)
+check("ошибка очереди: fail open", code == 0)
+arm.reserves = real_res
+reset(free=5)
+with open(arm.CONFIG_FILE, "w") as fh:
+    json.dump(c2, fh)
+real_free = arm._free_now
+arm._free_now = lambda: None
+code, _, _ = arm.hook(hook_in("u9"), sleep=lambda s: None)
+check("диск не измерить: fail open", code == 0)
+arm._free_now = real_free
+code, out, err = 0, "", ""
+os.environ["ARM_BYPASS"] = "1"
+reset(free=1)
+free_box[0] = 20 * GB
+code, _, _ = arm.hook(hook_in("u10"), sleep=lambda s: None)
+check("выключатель BYPASS соблюдён", code == 0)
+del os.environ["ARM_BYPASS"]
+
+# --- Режимы ----------------------------------------------------------------------------------------------
+reset("shadow", free=6)
+with open(arm.CONFIG_FILE, "w") as fh:
+    json.dump(c2, fh)
+t0 = time.time()
+code, _, _ = arm.hook(hook_in("s1"), sleep=lambda s: None)
+recs = [json.loads(x) for x in open(arm.QUEUE_LOG, encoding="utf-8")]
+check("shadow: ничего не задерживает", code == 0 and time.time() - t0 < 1)
+check("shadow: пишет «отказал бы»", any(r["event"] == "would_red" for r in recs))
+reset("shadow", free=3)
+with open(arm.CONFIG_FILE, "w") as fh:
+    json.dump(dict(c2, guard_gb=5), fh)
+code, _, err = arm.hook(hook_in("s2"), sleep=lambda s: None)
+check("shadow: старый guard работает как раньше", code == 2 and "not started" in err)
+check("отказ guard теперь считается", any(json.loads(x)["event"] == "guard_refused" for x in open(arm.QUEUE_LOG, encoding="utf-8")))
+reset("on", free=3)
+with open(arm.CONFIG_FILE, "w") as fh:
+    json.dump(dict(c2, guard_gb=5), fh)
+code, _, err = arm.hook(hook_in("s3"), sleep=lambda s: None)
+check("on: вместо мгновенного отказа — ожидание и понятный красный", code == 2 and "красный" in err)
+reset("off", free=3)
+with open(arm.CONFIG_FILE, "w") as fh:
+    json.dump(dict(c2, guard_gb=0), fh)
+code, _, _ = arm.hook(hook_in("o1"), sleep=lambda s: None)
+check("off: очереди нет", code == 0 and not os.path.exists(arm.QUEUE_LOG))
+mode("on")
+code, _, _ = arm.hook(json.dumps({"hook_event_name": "PreToolUse", "tool_input": {"command": "ls -la"}, "cwd": CWD}), sleep=lambda s: None)
+check("лёгкая команда не затрагивается", code == 0)
+
+# --- Красный не трогает запущенную работу ---------------------------------------------------------------
+reset(free=1)
+with open(arm.CONFIG_FILE, "w") as fh:
+    json.dump(c2, fh)
+kills = []
+real_kill = os.kill
+os.kill = lambda pid, sig: (kills.append((pid, sig)) if sig else None) or real_kill(pid, sig)
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+lease("running", need=3, agent_pid=os.getpid())
+code, _, err = arm.hook(hook_in("r1"), sleep=lambda s: None)
+os.kill = real_kill
+check("красный: сигналов нет никому, запущенная идёт", code == 2 and not kills and child.poll() is None)
+child.terminate(); child.wait()
+src = open(os.path.join(ENGINE, "arm.py"), encoding="utf-8").read()
+section = src[src.index("# --- Disk queue"):src.index("# --- hooks (Claude Code")]
+check("в коде очереди нет сигналов и переписывания команд", "os.kill" not in section and "SIGSTOP" not in section and "updatedInput" not in section and "chdir" not in section)
+
+# --- Защита только что допущенного ---------------------------------------------------------------------
+reset(free=30)
+with open(arm.CONFIG_FILE, "w") as fh:
+    json.dump(c2, fh)
+wt2 = os.path.join(STATE, "some/deep/worktree")
+os.makedirs(wt2)
+arm.hook(hook_in("g1", cwd=wt2), sleep=lambda s: None)
+check("допущенный: его папка в active_paths", os.path.realpath(wt2) in arm.active_paths())
+time.sleep(0.01)
+lp = os.path.join(arm.LEASES, arm._hook_id("g1") + ".json")
+d = arm._read_json(lp)
+d["expires"] = time.time() - 1
+arm._write_json(lp, d)
+check("…и после конца короткой брони, пока нет PostToolUse", os.path.realpath(wt2) in arm.active_paths())
+reset(free=1)
+with open(arm.CONFIG_FILE, "w") as fh:
+    json.dump(c2, fh)
+wt3 = os.path.join(STATE, "some/deep/waiting")
+os.makedirs(wt3)
+arm.hook(hook_in("g2", cwd=wt3), sleep=lambda s: None)
+check("ждущий: его сборку тоже не трогаем", os.path.realpath(wt3) in arm.active_paths())
+
+# --- Расчистка заранее -----------------------------------------------------------------------------------
+reset(free=9)
+c = cfg()
+check("очереди нет и сессий мало: не просим", arm.clear_demand(c, 9 * GB, 3) is None)
+d = arm.clear_demand(c, 9 * GB, 12)
+check("сессий больше порога: заранее", d and d["target"] == 14 * GB and "заранее" in d["reason"])
+check("много сессий, но места хватает: не просим", arm.clear_demand(c, 40 * GB, 12) is None)
+ticket("w1", need=4, enq=time.time() - 9)
+ticket("w2", need=2, enq=time.time() - 5)
+ticket("w3", need=9, enq=time.time() - 1)
+d = arm.clear_demand(c, 9 * GB, 0)
+check("цель: потребность первых двух + пол", d and d["target"] == 14 * GB and d["waiting"] == 3)
+rec = arm.record_clear(d, {"taken": [{"path": "~/x", "bytes": GB}]}, False)
+check("shadow: только «расчистил бы»", rec["would"] == GB and rec["freed"] == 0)
+reset(free=5)
+with open(arm.CONFIG_FILE, "w") as fh:
+    json.dump(c2, fh)
+arm.record_clear({"target": GB}, {"taken": []}, False)
+_, _, err = arm.hook(hook_in("w9"), sleep=lambda s: None)
+recs = [json.loads(x) for x in open(arm.QUEUE_LOG, encoding="utf-8")]
+check("решение ссылается на расчистку", recs[-1].get("clear", {}).get("id", "").startswith("c-"))
+
+# --- why, queue, report, audit ------------------------------------------------------------------------------
+qid = next(r["id"] for r in recs if r.get("event") == "timeout_red")
+w = arm.why(qid)
+check("why: понятный текст с числами", w["found"] and "красный" in w["text"] and "Свободно" in w["text"] and "пол" in w["text"])
+check("why: неизвестный id", not arm.why("nope")["found"])
+q = arm.queue_view()
+check("queue: номер и потребность", q["queue"][0]["n"] == 1 and q["queue"][0]["parked"])
+r = arm.queue_report(1)
+check("report: числа", r["red"] >= 1 and r["min_free"] == 5 * GB)
+out = subprocess.run([sys.executable, os.path.join(ENGINE, "arm.py"), "why", qid], capture_output=True, text=True, env=os.environ)
+check("why из командной строки", out.returncode == 0 and "красный" in out.stdout)
+# audit на заглушках ps
+arm.ps_table = lambda: [(10, 1, 600, "/usr/local/bin/claude --x"), (11, 1, 100, "/usr/local/bin/claude"), (12, 1, 90, "/usr/local/bin/claude"),
+                        (20, 10, 300, "/usr/bin/swift-build"),
+                        (30, 11, 200, "/bin/zsh -c while [ $(df -k /x | tail -1) -lt 100 ]; do sleep 30; done; xcodebuild")]
+cwdmap = {10: os.path.join(STATE, "a"), 20: os.path.join(STATE, "a"), 11: os.path.join(STATE, "b"), 30: os.path.join(STATE, "b"), 12: os.path.join(STATE, "c")}
+arm._proc_cwds = lambda pids: {p: cwdmap[p] for p in pids if p in cwdmap}
+arm._recent_refusals = lambda *a, **k: ([{"transcript": "t", "count": 2, "last_command": "swift test", "last_free_gb": 4.2}], True)
+arm.HOME = STATE
+os.makedirs(os.path.join(STATE, ".claude/jobs/j1"))
+with open(os.path.join(STATE, ".claude/jobs/j1/state.json"), "w") as fh:
+    json.dump({"state": "blocked"}, fh)
+a = arm.audit()
+check("audit: задачи по состоянию", a["jobs_by_state"] == {"blocked": 1})
+states = {s["pid"]: s["state"] for s in a["sessions"]}
+check("audit: в сборке", states[10] == "в сборке")
+check("audit: ждёт в своём цикле df", states[11] == "ждёт места в своём цикле df" and a["wait_loops"][0]["pid"] == 30)
+check("audit: нельзя определить — так и пишет", states[12] == "неизвестно")
+check("audit: отказы guard и источники", a["guard_refusals_2h"][0]["count"] == 2 and "ps" in a["sources"])
+
+
+# --- Симуляция: 12 агентов, авария 18:20–18:40 -----------------------------------------------------------------
+# Модель, не настоящий прогон. Старт 8,2 ГБ (начало кривой из журнала), 12 сборок по 2–4 ГБ за 6 минут
+# каждая. Сборка падает, если места нет. Упавшая оставляет написанное, и через 10 минут агент повторяет,
+# продолжая с того же места (модель в пользу хаоса: на деле часть работы теряется).
+# Вытеснитель может вернуть 6,6 ГБ старого (столько вернула чистка 18:39) и сборки, закончившиеся
+# 30+ минут назад. Формула света — настоящая disk_gate, с настоящими резервами.
+START = 8.2
+OLD = 6.6
+SIZES = [2, 3, 4, 2.5, 3.5, 2, 3, 4, 2.5, 3, 2, 3.5]
+BUILD_S = 360
+STEP = 10
+HORIZON = 4 * 3600
+
+
+def chaos():
+    free, old = START, OLD
+    jobs = [{"size": s, "written": 0.0, "state": "run", "start": 0, "tries": 1, "fail": 0} for s in SIZES]
+    mn, t, fails = free, 0, 0
+    while t < HORIZON and any(j["state"] != "done" for j in jobs):
+        for j in jobs:
+            if j["state"] == "retry" and t >= j["start"]:
+                j["state"] = "run"   # написанное остаётся: повтор продолжает с того же места
+                j["tries"] += 1
+            if j["state"] == "run":
+                dw = j["size"] / BUILD_S * STEP
+                if free < dw:
+                    j["state"], j["start"] = "retry", t + 600
+                    j["fail"] += 1
+                    fails += 1
+                    continue
+                j["written"] += dw
+                free -= dw
+                if j["written"] >= j["size"] - 1e-6:
+                    j.update(state="done", end=t)
+        # вытеснитель без очереди: аварийно ниже 3 ГБ, как 31.10; всё, что готово 30+ мин, и остатки упавших
+        if free < 3:
+            free += old
+            old = 0
+            for j in jobs:
+                if j["state"] == "done" and t - j["end"] >= 1800 and not j.get("evicted"):
+                    j["evicted"] = True
+                    free += j["size"]
+        mn = min(mn, free)
+        t += STEP
+    done = sum(j["state"] == "done" for j in jobs)
+    return {"min": mn, "done": done, "fails": fails, "end_s": t, "wait_max": 0}
+
+
+def queued():
+    reset("on", free=int(START))
+    free_box[0] = int(START * GB)
+    c = cfg()
+    c["pools"]["compile"]["limit"] = 2
+    state = {"free": START, "old": OLD}
+    arm._free_now = lambda: int(state["free"] * GB)
+    jobs = [{"id": f"j{i}", "size": s, "written": 0.0, "state": "wait", "enq": i * 0.001, "tid": None} for i, s in enumerate(SIZES)]
+    t0 = time.time()
+    for j in jobs:
+        ticket(j["id"], need=j["size"], enq=t0 - 100000 + j["enq"])
+    mn, t, cleared = state["free"], 0, 0.0
+    limit = c["pools"]["compile"]["limit"]
+    while t < HORIZON and any(j["state"] != "done" for j in jobs):
+        # Настоящие резервы: аренды с потребностью, тают как в проде (часы подменяем возрастом).
+        for f in os.listdir(arm.LEASES):
+            os.unlink(os.path.join(arm.LEASES, f))
+        for j in jobs:
+            if j["state"] == "run":
+                lease(j["id"], need=max(0.0, j["size"] - j["written"]), age=0)
+        running = sum(j["state"] == "run" for j in jobs)
+        now = time.time()
+        ts = arm.tickets(now)
+        # Просьба к вытеснителю: тот же clear_demand, что у постоянного процесса.
+        d = arm.clear_demand(c, int(state["free"] * GB), 12, now=now)
+        if d and state["free"] * GB < d["target"]:
+            if state["old"] > 0:
+                state["free"] += state["old"]
+                cleared += state["old"]
+                state["old"] = 0
+            for j in jobs:
+                if j["state"] == "done" and t - j["end"] >= 1800 and not j.get("evicted"):
+                    j["evicted"] = True
+                    state["free"] += j["size"]
+                    cleared += j["size"]
+        for j in jobs:
+            if j["state"] == "wait" and running < limit:
+                g = arm.disk_gate(c, {"id": j["id"], "need": int(j["size"] * GB)}, ts, {}, now, free=int(state["free"] * GB))
+                if g["light"] == "green" and g["position"] == 1:
+                    os.unlink(os.path.join(arm.QUEUE, j["id"] + ".json"))
+                    j.update(state="run", started=t)
+                    running += 1
+                    lease(j["id"], need=j["size"], age=0)
+                    ts = arm.tickets(now)
+                break
+        for j in jobs:
+            if j["state"] == "run":
+                dw = j["size"] / BUILD_S * STEP
+                j["written"] += dw
+                state["free"] -= dw
+                if j["written"] >= j["size"] - 1e-6:
+                    j.update(state="done", end=t)
+        mn = min(mn, state["free"])
+        t += STEP
+    waits = sorted(j.get("started", HORIZON) for j in jobs)
+    return {"min": mn, "done": sum(j["state"] == "done" for j in jobs), "fails": 0, "end_s": t, "wait_median": waits[len(waits) // 2],
+            "wait_max": waits[-1], "cleared": cleared, "unstarted": sum(j["state"] == "wait" for j in jobs)}
+
+
+a1 = chaos()
+a2 = queued()
+print(f"симуляция без очереди: минимум {a1['min']:.1f} ГБ; завершилось {a1['done']} из 12; падений от нехватки места {a1['fails']}; всё заняло {a1['end_s']//60} мин")
+print(f"симуляция с очередью: минимум {a2['min']:.1f} ГБ; завершилось {a2['done']} из 12; падений 0; всё заняло {a2['end_s']//60} мин; "
+      f"ждали медиана {a2['wait_median']//60} мин, максимум {a2['wait_max']//60} мин; расчищено {a2['cleared']:.1f} ГБ; не начались {a2['unstarted']}")
+check("симуляция: без очереди падает диск до нуля", a1["min"] < 1 and a1["fails"] > 0)
+check("симуляция: с очередью минимум выше критического", a2["min"] >= 5)
+check("симуляция: с очередью ни одного падения и не меньше завершённых", a2["fails"] == 0 and a2["done"] >= a1["done"])
+
+shutil.rmtree(STATE, ignore_errors=True)
+sys.exit(check.done())

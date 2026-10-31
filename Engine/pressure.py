@@ -475,9 +475,13 @@ def owner_of(dc, cand, signals, jobs, now):
         if (cwd == root or _inside(cwd, root)) and not _nested_worktree(root, cwd):
             newest = max(newest or 0, ts)
     if home and os.path.isdir(home):
-        stamp = dc.worktree_last_activity(home)
-        if stamp:
-            newest = max(newest or 0, stamp)
+        # Только git: mtime самой папки меняется и от нашего же переноса .build.
+        g = dc.git_dir(home)
+        for rel in ("index", "HEAD", os.path.join("logs", "HEAD")):
+            try:
+                newest = max(newest or 0, os.path.getmtime(os.path.join(g, rel))) if g else newest
+            except OSError:
+                pass
     if newest is not None and now - newest < SILENCE_LIVE:
         return "live", f"следы работы {dc.age(now - newest)} назад"
     if not home and cand.kind != "derived":
@@ -923,6 +927,7 @@ def _build_label(cmd, cwd, dc):
 NORMAL, PRESSURE, CRISIS, EXTREME = "норма", "давление", "кризис", "крайний"
 LOOK_GB = 12                    # выше этого и без падения даже ps не нужен
 CRISIS_EXIT_GB = 10             # этап 5: стоящие сборки продолжаются отсюда
+CLEAR_EVERY = 60                # с между расчистками заранее
 CALM_ETA = 30 * 60              # с: эпизод закрывается, только когда до нуля дальше этого
 SCENARIO_EVERY = 20             # с между проходами сценария
 SCENARIO_EVERY_SHADOW = 60      # в shadow он только считает и не должен мешать обычному проходу
@@ -978,6 +983,7 @@ class Scenario:
         self.active = False
         self.level = None
         self.episode = None
+        self.proactive = False
 
     def _journal(self, stage, **data):
         dc = self.dc
@@ -1040,8 +1046,9 @@ class Scenario:
         declined = dc.load_decisions().get("declined")
         signals = session_signals(dc, now, live)
         cmode = crisis_mode(dc)
-        allow_paused = (cmode == "on" and self.level == EXTREME) or \
-            (self.level == CRISIS and cfg.get("evict_paused_job_builds") is True)
+        # Заранее, без аварии, чужие задачи на паузе не трогаем ни при какой настройке.
+        allow_paused = not self.proactive and ((cmode == "on" and self.level == EXTREME) or
+                                               (self.level == CRISIS and cfg.get("evict_paused_job_builds") is True))
         rows, blocked = [], []
         deadline = time.monotonic() + PASS_BUDGET
         for cand in registry(dc, jobs):
@@ -1081,14 +1088,17 @@ class Scenario:
 
     # --- весь проход ----------------------------------------------------------------------
 
-    def run(self, free, eta_s, now=None):
+    def run(self, free, eta_s, now=None, target=None, proactive=False):
+        """proactive: заранее, по просьбе очереди ARM. Цель — её, этапа 4 нет, человека не зовём;
+        действует, если включено pressure_crisis или pressure_evict."""
         dc = self.dc
         now = now if now is not None else time.time()
         cmode = crisis_mode(dc)
         cfg = dc.load_config()
-        target = target_from(cfg) * GB
-        act = cmode == "on"
-        self.ev.force_weak = True
+        target = target if target is not None else target_from(cfg) * GB
+        self.proactive = proactive
+        act = cmode == "on" or (proactive and self.ev.mode() == "on")
+        self.ev.force_weak = not proactive or free < WEAK_HOLD_GB * GB
         try:
             if act:
                 self.ev.recover()
@@ -1125,7 +1135,7 @@ class Scenario:
             if taken:
                 self._journal("3: удаление" if act else "3: удалил бы", items=taken, free=current)
             extra = []
-            if current < target:
+            if current < target and not proactive:
                 current, extra = self.stage4(current, target, act, now, cfg)
                 if extra:
                     self._journal("4: сверх сборок" if act else "4: сделал бы сверх сборок", items=extra, free=current)
@@ -1133,7 +1143,7 @@ class Scenario:
             waiting = any(b.get("waiting") for b in blocked)
             self.episode["exhausted"] = current < CRISIS_EXIT_GB * GB and not waiting
             self.episode["blocked"] = blocked
-            if self.episode["exhausted"]:
+            if self.episode["exhausted"] and not proactive:
                 self.episode["step"] = self.ev._one_step({"blockers": blocked})
                 self.notify(current, exhausted=True)
             return {"free": current, "taken": taken, "extra": extra, "blocked": blocked}
@@ -1295,6 +1305,7 @@ class Daemon:
         self.last_status = 0
         self.scenario = Scenario(dc, self.evictor)
         self.last_scenario = None
+        self.last_clear = None
 
     def heavy_due(self, free, eta_s, ladder):
         if required_idle(free, eta_s, ladder) is None:
@@ -1341,6 +1352,7 @@ class Daemon:
         mode = self.evictor.mode()
         action = None
         level = self.crisis_tick(free, rate, eta_s, now, inline)
+        self.clear_tick(free, level, now, inline)
         if level in (CRISIS, EXTREME) and crisis_mode(dc) == "on":   # в shadow обычный проход идёт как шёл
             if inline or now - self.last_status >= 15:
                 self.last_status = now
@@ -1432,6 +1444,52 @@ class Daemon:
                 self.worker = threading.Thread(target=self._run_scenario, args=(free, eta_s), daemon=True)
                 self.worker.start()
         return CRISIS if level not in (CRISIS, EXTREME) else level
+
+    # --- расчистка заранее по просьбе очереди ARM --------------------------------------------
+
+    def clear_tick(self, free, level, now, inline=False):
+        dc = self.dc
+        if self.scenario.active or level in (CRISIS, EXTREME):
+            return None
+        if self.last_clear is not None and self.mono() - self.last_clear < CLEAR_EVERY:
+            return None
+        if self.worker is not None and self.worker.is_alive():
+            return None
+        try:
+            import arm
+            cfg = arm.load_config()
+            if arm.queue_mode() == "off":
+                return None
+            sessions = self.facts()[1] if free < (arm.disk_cfg(cfg)["floor_gb"] + 8) * GB else 0
+            demand = arm.clear_demand(cfg, free, sessions)
+        except Exception as exc:
+            print(f"pressure clear: {exc!r}", file=sys.stderr, flush=True)
+            return None
+        if not demand or free >= demand["target"]:
+            return None
+        self.last_clear = self.mono()
+        if inline:
+            return self._clear(demand, free, now)
+        self.worker = threading.Thread(target=self._clear, args=(demand, free, now), daemon=True)
+        self.worker.start()
+        return None
+
+    def _clear(self, demand, free, now):
+        import arm
+        lock = _pass_lock(self.dc)
+        if lock is None:
+            return None
+        try:
+            scn = Scenario(self.dc, self.evictor)
+            scn.begin(CRISIS, free, None, 0, 0, 0)
+            result = scn.run(free, None, now=now, target=demand["target"], proactive=True)
+            acted = crisis_mode(self.dc) == "on" or self.evictor.mode() == "on"
+            return arm.record_clear(demand, result, acted)
+        except Exception as exc:
+            print(f"pressure clear: {exc!r}", file=sys.stderr, flush=True)
+            return None
+        finally:
+            lock.close()
 
     def _run_scenario(self, free, eta_s):
         lock = _pass_lock(self.dc)

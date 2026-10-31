@@ -146,7 +146,8 @@ GUARD_GB = 5           # guard: тяжёлые команды ниже этог�
 # pressure_evict — вытеснение по давлению (pressure.py). По умолчанию shadow: решает,
 # пишет в журнал, ничего не удаляет и не приостанавливает; "on" включает человек.
 # pressure_crisis — кризисный сценарий (Scenario в pressure.py), включается отдельно от него.
-HEURISTICS = {"memory_link": "on", "resume_guard": "on", "pressure_evict": "shadow", "pressure_crisis": "shadow"}
+HEURISTICS = {"memory_link": "on", "resume_guard": "on", "pressure_evict": "shadow", "pressure_crisis": "shadow",
+              "arm_disk_queue": "shadow"}
 PIN_ID_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 

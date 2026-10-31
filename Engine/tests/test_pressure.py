@@ -37,6 +37,9 @@ spec = importlib.util.spec_from_file_location("diskcare_pressure_test", os.path.
 dc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dc)
 import pressure as P  # noqa: E402
+import arm as ARMQ  # noqa: E402
+ARMQ.observed = lambda managed=(), fresh=False: {}   # настоящие сборки этого Mac здесь не видны
+assert ARMQ.STATE_DIR.startswith(BOX) and ARMQ.QUEUE_LOG.startswith(BOX)
 
 check = Checks()
 assert all(r.startswith(BOX) for r in dc.DELETE_ROOTS), dc.DELETE_ROOTS   # только песочница
@@ -149,7 +152,7 @@ class World:
         L.open_set = set(L.open_pids)
         L.open_sorted = sorted(L.open_pids)
         L._deleted = []
-        L.arm_roots = []
+        L.arm_roots = list(getattr(self, "arm_roots", []))
         return L
 
 
@@ -1269,6 +1272,36 @@ s.run(GB, None); s.run(GB, None); s.run(GB, None)
 check("этап 6, исчерпано: ровно одно уведомление, с одним шагом", len(notes) == 1 and "Шаг" in notes[0][1])
 
 
+# --- Расчистка заранее по просьбе очереди ARM --------------------------------------------------------
+wipe(); reset_world()
+shutil.rmtree(ARMQ.ARM_DIR, ignore_errors=True)
+ARMQ._ensure_dirs()
+stale_wt = worktree("stale", 2 * 3600)
+admitted = worktree("admitted", 2 * 3600)
+sz = {stale_wt: 3 * GB, admitted: 3 * GB}
+dc.du = lambda p, timeout=300: sz.get(p, 0)
+clearbox = [12 * GB]
+dc.free_bytes = lambda: clearbox[0] + sum(v for k, v in sz.items() if not os.path.lexists(k))
+ARMQ._write_json(os.path.join(ARMQ.QUEUE, "w1.json"), {"id": "w1", "class": "build", "pool": "compile", "pid": os.getpid(), "need": 6 * GB,
+                                                       "enqueued": time.time(), "label": "swift build", "cwd": None})
+ARMQ._write_json(os.path.join(ARMQ.LEASES, "ok.json"), {"id": "ok", "class": "build", "pool": "compile", "cwd": os.path.dirname(admitted),
+                                                        "started": time.time(), "expires": time.time() + 45, "need": GB})
+write_config(heuristics={"pressure_crisis": "shadow", "pressure_evict": "shadow", "arm_disk_queue": "shadow"})
+d = P.Daemon(dc, evictor=evictor(), free_fn=lambda: dc.free_bytes(), mono=lambda: 0.0, throttle=False)
+world.arm_roots = ARMQ.active_paths()
+rec = d.clear_tick(12 * GB, P.PRESSURE, time.time(), inline=True)
+check("расчистка заранее, shadow: «расчистил бы», ничего не удалено", rec and not rec["acted"] and rec["would"] > 0 and os.path.isdir(stale_wt))
+write_config(heuristics={"pressure_crisis": "on", "arm_disk_queue": "shadow"})
+d = P.Daemon(dc, evictor=evictor(), free_fn=lambda: dc.free_bytes(), mono=lambda: 0.0, throttle=False)
+rec = d.clear_tick(12 * GB, P.PRESSURE, time.time(), inline=True)
+check("расчистка заранее, on: чужая старая сборка удалена", rec and rec["acted"] and not os.path.lexists(stale_wt))
+check("расчистка заранее: сборку только что допущенного не удаляем", os.path.isdir(admitted))
+write_config(heuristics={"pressure_crisis": "on", "arm_disk_queue": "off"})
+d = P.Daemon(dc, evictor=evictor(), free_fn=lambda: dc.free_bytes(), mono=lambda: 0.0, throttle=False)
+check("arm_disk_queue=off: заранее не расчищаем", d.clear_tick(12 * GB, P.PRESSURE, time.time(), inline=True) is None)
+world.arm_roots = []
+shutil.rmtree(ARMQ.ARM_DIR, ignore_errors=True)
+
 # --- Replay двух живых аварий с реальной кривой --------------------------------------------------------
 CURVE1 = CURVE
 CURVE2 = [(0, 8.0), (1, 12.7), (2, 11.6), (3, 10.6), (4, 8.4), (5, 8.3), (6, 6.5), (7, 4.2), (8, 4.9), (9, 3.6), (10, 2.3), (11, 2.2), (12, 2.2)]
@@ -1390,6 +1423,7 @@ for lat in (0, 20):
         first = next((x[0] for x in h if x[3]), None)
         levels = sorted({x[3] for x in h if x[3]})
         tag = f"{lat}, пауза {'да' if paused_ok else 'нет'}"
+        first = first if first is not None else 0
         print(f"replay 17:38, задержка {lat} с, evict_paused_job_builds={paused_ok}: сценарий с {first/60:.1f} мин; режимы {levels}; минимум {mn:.1f} ГБ; "
               f"в конце {end:.1f} ГБ; удалено {sum(1 for p in planned if not os.path.lexists(p))} из {len(planned)}; "
               f"{sum(v for p, v in planned.items() if not os.path.lexists(p))/GB:.1f} ГБ")
