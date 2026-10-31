@@ -25,6 +25,7 @@ second_key() движка: его защиты здесь не ослабляю�
 import errno
 import json
 import os
+import re
 import signal
 import stat
 import sys
@@ -68,7 +69,16 @@ NOISE_NAMES = {"info.plist", "CACHEDIR.TAG", "Session.modulevalidation", ".DS_St
 # Метки сборки: дешёвый сигнал, когда полный обход не укладывается в бюджет.
 MARKER_GLOBS = ("build.db", "*/build.db", "*/*/build.db", "*/description.json", "workspace-state.json",
                 "Logs/Build", "Build/Intermediates.noindex/XCBuildData/build.db")
-WEAK_HOLDER = ("sourcekit-lsp", "SourceKitService", "sourcekitd")
+# Редактор: держит файлы индекса, сборкой не является. Смотрим только имя исполняемого файла:
+# «swift-build --path …/sourcekit-lsp» — сборка, а не редактор. 31.10 папку держал процесс с
+# именем просто SourceKit, без sourcekit-lsp.
+EDITOR_EXE_RX = re.compile(r"^(sourcekit[-\w.]*|clangd)$", re.I)
+SILENCE_LIVE = 30 * 60          # живой, тёплый или неизвестный владелец: меньше — не брать ни в каком режиме
+SILENCE_UNOWNED = 20 * 60       # владельца не видно: ручная практика 8 дней
+SILENCE_FINISHED = 10 * 60      # задача закончена и её процесса нет
+SIGNAL_WINDOW = 24 * 3600       # следов дольше этого нет — сессия мёртвая
+SIGNAL_SCAN_SECONDS = 2.0
+SIGNAL_SCAN_FILES = 4000
 # Минут до пересборки — только чтобы при равной тишине брать то, что дешевле вернуть.
 REBUILD_MINUTES = {"remotion": 1, "ktrace": 0, "tmp_build": 3, "job_build": 3, "tmp_pkgs": 2, "job_pkgs": 2,
                    "worktree_build": 4, "checkout_build": 5, "codex_artifact": 4, "derived": 8}
@@ -346,17 +356,36 @@ def declined_reason(dc, cand, declined, now):
     return None
 
 
-def busy_reason(dc, live, cand, free, builds):
+def is_editor_cmd(cmd):
+    exe = (cmd or "").split(" ", 1)[0].rsplit("/", 1)[-1]
+    return bool(EDITOR_EXE_RX.match(exe))
+
+
+def _strong(live, pids, weak_ok):
+    """Есть ли среди держащих настоящий владелец. Неизвестный процесс — настоящий."""
+    if not weak_ok:
+        return bool(pids)
+    by_pid = getattr(live, "by_pid", None) or {p[0]: p for p in live.procs}
+    return any(not (pid in by_pid and is_editor_cmd(by_pid[pid][3])) for pid in pids)
+
+
+def editor_only(live, cand):
+    """Держат только редактор (и держат вообще)."""
+    pids = set()
+    for path in cand.paths + [cand.root]:
+        pids |= live.holders(path)
+    return bool(pids) and not _strong(live, pids, True)
+
+
+def busy_reason(dc, live, cand, free, builds, force_weak=False):
     """Занят ли кандидат. Процесс сборки, cwd, аргументы, открытые файлы — занято всегда.
-    Только sourcekit-lsp и его родня при малом месте — не занято (запись уже проверена отдельно)."""
+    Только редактор при малом месте или в кризисе — не занято (запись проверена отдельно)."""
     if not live.ps_ok or not live.lsof_ok:
         return "не удалось проверить процессы"
-    by_pid = getattr(live, "by_pid", None) or {p[0]: p for p in live.procs}
+    weak_ok = force_weak or free < WEAK_HOLD_GB * GB
 
     def strong(pids):
-        if free >= WEAK_HOLD_GB * GB:
-            return bool(pids)
-        return any(not any(w in (by_pid.get(pid) or (0, 0, 0, ""))[3] for w in WEAK_HOLDER) for pid in pids)
+        return _strong(live, pids, weak_ok)
 
     for path in cand.paths + [cand.root]:
         if dc.arm_busy(live, path):
@@ -374,6 +403,98 @@ def busy_reason(dc, live, cand, free, builds):
     return None
 
 
+# --- Владелец ------------------------------------------------------------------------------
+
+def session_signals(dc, now, live):
+    """Следы сессий снимком, один раз: {"cwds": {папка: время}, "complete", "agents": {cwd}, "n": живых}.
+    Сюда входят транскрипты субагентов: индекс тёплых сессий их не видит, а субагент в своём
+    воркtree — это ровно тот случай, когда сборка шла 10 минут назад (31.10, 17:49)."""
+    idx = dc.warm_sessions()
+    cwds = dict((idx or {}).get("cwds") or {})
+    complete = bool((idx or {}).get("complete"))
+    deadline = time.monotonic() + SIGNAL_SCAN_SECONDS
+    seen = 0
+    try:
+        for cur, dirs, files in os.walk(dc.CLAUDE_PROJECTS):
+            if cur.count("/") - dc.CLAUDE_PROJECTS.count("/") > 3:
+                dirs[:] = []
+            if os.path.basename(cur) != "subagents":
+                continue
+            for name in files:
+                seen += 1
+                if seen > SIGNAL_SCAN_FILES or time.monotonic() > deadline:
+                    complete = False
+                    raise StopIteration
+                if not name.endswith(".jsonl"):
+                    continue
+                p = os.path.join(cur, name)
+                try:
+                    ts = os.stat(p).st_mtime
+                except OSError:
+                    continue
+                if now - ts > SIGNAL_WINDOW:
+                    continue
+                cwd = dc._session_cwd(p, codex=False)
+                if cwd:
+                    cwds[cwd] = max(ts, cwds.get(cwd, 0))
+    except StopIteration:
+        pass
+    except OSError:
+        complete = False
+    agents = {p[0]: p[3] for p in live.procs if p[0] not in getattr(live, "own", ()) and AGENT_RX.search(p[3])}
+    cwd_map = dc.process_cwds(list(agents)) if agents else {}
+    live_cwds = {os.path.realpath(c) for c in cwd_map.values() if c}
+    return {"cwds": {os.path.realpath(k): v for k, v in cwds.items()}, "complete": complete, "agents": live_cwds, "n": len(agents)}
+
+
+AGENT_RX = re.compile(r"(^|/)(claude|codex)(\s|$)")
+
+
+def _nested_worktree(root, path):
+    return "/.claude/worktrees/" in path[len(root):]
+
+
+def owner_of(dc, cand, signals, jobs, now):
+    """(finished | dead | warm | paused | live | unknown, почему). Неизвестное — не мёртвое."""
+    if cand.job:
+        job = jobs.get(cand.job) or {}
+        if cand.tier == 2:
+            return "paused", f"задача {job.get('state') or 'без статуса'}"
+        if job.get("alive"):
+            return "warm", "задача done, сессия открыта"
+        return "finished", "задача закончена"
+    if cand.kind in ("remotion", "ktrace"):
+        return "dead", "остаток рендера или трассы"
+    home = cand.checkout
+    # /tmp: своего чекаута нет, владелец — тот, кто там работал.
+    root = home or cand.root
+    if any(a == root or (_inside(a, root) and not _nested_worktree(root, a)) for a in signals["agents"]):
+        return "live", "агент работает в этой папке"
+    newest = None
+    for cwd, ts in signals["cwds"].items():
+        if (cwd == root or _inside(cwd, root)) and not _nested_worktree(root, cwd):
+            newest = max(newest or 0, ts)
+    if home and os.path.isdir(home):
+        stamp = dc.worktree_last_activity(home)
+        if stamp:
+            newest = max(newest or 0, stamp)
+    if newest is not None and now - newest < SILENCE_LIVE:
+        return "live", f"следы работы {dc.age(now - newest)} назад"
+    if not home and cand.kind != "derived":
+        return ("warm", "следы сессии") if newest else ("unknown", "чья папка, не видно")
+    if not signals["complete"]:
+        return "unknown", "следы сессий прочитаны не все"
+    if newest is not None and now - newest < SIGNAL_WINDOW:
+        return "warm", f"следы работы {dc.age(now - newest)} назад"
+    return ("dead", "следов больше суток") if home else ("unknown", "проект неизвестен")
+
+
+def silence_floor(owner):
+    if owner == "finished":
+        return SILENCE_FINISHED
+    return SILENCE_UNOWNED if owner == "dead" else SILENCE_LIVE
+
+
 # --- Вытеснитель ------------------------------------------------------------------------
 
 class Evictor:
@@ -388,6 +509,7 @@ class Evictor:
         self.escalated = None
         self.scan_cache = {}   # root → (когда смотрели, Scan): порядок, не решение об удалении
         self.size_cache = {}   # root → (когда, байты): shadow не гоняет du каждые 20 с
+        self.force_weak = False   # сценарий кризиса: редактор не мешает и выше 8 ГБ
         self.events = []
 
     # режим перечитывается на каждый проход: тумблер меняет файл на лету
@@ -472,12 +594,10 @@ class Evictor:
         if not live.ps_ok or not live.lsof_ok:
             return "не удалось проверить процессы"
         item = os.path.join(entry, "item")
-        by_pid = getattr(live, "by_pid", None) or {p[0]: p for p in live.procs}
+        weak_ok = self.force_weak or free < WEAK_HOLD_GB * GB
 
         def strong(pids):
-            if free >= WEAK_HOLD_GB * GB:
-                return bool(pids)
-            return any(not any(w in (by_pid.get(p) or (0, 0, 0, ""))[3] for w in WEAK_HOLDER) for p in pids)
+            return _strong(live, pids, weak_ok)
 
         if strong(live.holders(item)):
             return "открыт после переноса"
@@ -515,7 +635,7 @@ class Evictor:
                     and dc.restore_quarantined(entry, meta["orig"]):
                 self._log("restored", meta, "восстановлено после перезапуска")
                 self._drop_entry(entry)
-            elif self.mode() == "on" and meta.get("identity") and \
+            elif (self.mode() == "on" or crisis_mode(dc) == "on") and meta.get("identity") and \
                     self._opened_after_rename(entry, meta, dc.free_bytes() or 0) is None:
                 # На прежнем месте уже новая сборка, эта копия никому не нужна.
                 meta["state"] = "deleting"
@@ -628,6 +748,8 @@ class Evictor:
         declined = dc.load_decisions().get("declined")
         pressured = free < WEAK_HOLD_GB * GB or (eta_s is not None and eta_s < ETA_URGENT)
         allow_paused = cfg.get("evict_paused_job_builds") is True and free < PAUSED_JOB_GB * GB
+        signals = session_signals(dc, now, live) if not scope else None
+        floor_of = {}
         ready = []
         for cand in registry(dc, jobs):
             if scope and not any(_inside(cand.root, s) for s in scope):
@@ -662,12 +784,15 @@ class Evictor:
             if scan.newest is None:
                 continue
             idle = now - scan.newest
-            if idle < need:
+            # Тишина сама по себе не доказательство: нужен ещё владелец (при конце задачи он ушёл сам).
+            floor = silence_floor(owner_of(dc, cand, signals, jobs, now)[0]) if signals is not None else 0
+            if idle < max(need, floor):
                 report["waiting"] += 1
                 if idle < 15 * 60:
                     report["writers"].append(f"{dc.short(cand.root)} (запись {dc.age(idle)} назад)")
                 continue
             ready.append((cand, scan.newest, idle))
+            floor_of[cand.root] = floor
         # Самое давно не тронутое первым; при равной тишине — что дешевле вернуть. Сборки задач
         # на паузе — только после всего остального.
         ready.sort(key=lambda r: (r[0].tier, r[1], REBUILD_MINUTES.get(r[0].kind, 5)))
@@ -692,7 +817,7 @@ class Evictor:
                 builds = dc.spm_builds(live)
                 why = busy_reason(dc, live, cand, current, builds)
                 recheck = scan_activity(dc, cand.paths, self.clock()) if not why else None
-                if not why and recheck.newest is not None and self.clock() - recheck.newest < need:
+                if not why and recheck.newest is not None and self.clock() - recheck.newest < max(need, floor_of.get(cand.root, 0)):
                     why = "появилась свежая запись"
                 if why:
                     report["blockers"].append({"path": cand.root, "reason": why})
@@ -769,7 +894,7 @@ class Evictor:
 
     # --- статус -----------------------------------------------------------------------
 
-    def write_status(self, free, rate, eta_s, now):
+    def write_status(self, free, rate, eta_s, now, crisis=None):
         dc = self.dc
         rep = self.last_report or {}
         data = {"mode": self.mode(), "updated_epoch": int(now), "free_bytes": free,
@@ -779,13 +904,361 @@ class Evictor:
                 "engine_freed_bytes": self.engine_freed, "returned_itself_bytes": self.returned,
                 "last_pass": {k: rep.get(k) for k in ("ts", "removed", "would", "exhausted", "failed", "skipped_unchecked")},
                 "writers": rep.get("writers") or [], "blockers": (rep.get("blockers") or [])[:10],
-                "escalation": self.escalated}
+                "escalation": self.escalated, "crisis": crisis}
         dc._write_atomic(os.path.join(dc.STATE_DIR, "pressure.json"), json.dumps(data, ensure_ascii=False))
 
 
 def _build_label(cmd, cwd, dc):
     name = cmd.split(" ", 1)[0].rsplit("/", 1)[-1]
     return f"{name} в {dc.short(cwd)}" if cwd else name
+
+
+# --- Режим по сочетанию факторов ------------------------------------------------------------
+# Калибровка по журналу за 8 дней (15 481 минута), доля времени / эпизодов:
+#   < 2 ГБ 0,7% / 26; < 3 ГБ 1,4% / 40; < 5 ГБ 5,2% / 84; < 6 ГБ 7,7% / 98; < 8 ГБ 14,4% / 125.
+#   ETA < 3 мин 0,4% / 35; ETA < 10 мин и < 12 ГБ 2,5% / 176 — это 22 раза в день, поэтому ETA
+#   считается кризисом только ниже 8 ГБ. Порог кризиса поднимается со словами «больше сессий —
+#   раньше», но не выше 7 ГБ: 8 ГБ при 10+ сессиях (обычная картина здесь) держали бы машину
+#   в кризисе седьмую часть времени.
+NORMAL, PRESSURE, CRISIS, EXTREME = "норма", "давление", "кризис", "крайний"
+LOOK_GB = 12                    # выше этого и без падения даже ps не нужен
+CRISIS_EXIT_GB = 10             # этап 5: стоящие сборки продолжаются отсюда
+CALM_ETA = 30 * 60              # с: эпизод закрывается, только когда до нуля дальше этого
+SCENARIO_EVERY = 20             # с между проходами сценария
+SCENARIO_EVERY_SHADOW = 60      # в shadow он только считает и не должен мешать обычному проходу
+
+
+def crisis_mode(dc):
+    return dc.heuristic_mode("pressure_crisis", dc.load_config())
+
+
+def crisis_free_gb(sessions, swap=0):
+    bump = min(1.5, 0.25 * max(0, sessions - 4)) + (0.5 if swap > 6 * GB else 0)
+    return 5 + bump
+
+
+def classify(free, eta_s, builds=0, sessions=0, swap=0):
+    if free < 2 * GB or (free < 3 * GB and sessions >= 10) \
+            or (eta_s is not None and eta_s < 3 * 60 and builds >= 3 and free < 12 * GB):
+        return EXTREME
+    if free < crisis_free_gb(sessions, swap) * GB or (eta_s is not None and eta_s < 10 * 60 and free < 8 * GB):
+        return CRISIS
+    if free < 20 * GB or (eta_s is not None and eta_s < ETA_URGENT):
+        return PRESSURE
+    return NORMAL
+
+
+RANK_NAMES = ("брошенное, мёртвые сессии и законченные задачи", "старые нерабочие сессии", "держит только редактор",
+              "задачи на паузе", "живой владелец, без записи от 30 мин")
+
+
+def rank_of(owner, editor):
+    """Чем меньше, тем раньше. Сначала наименее важное."""
+    if owner == "live":
+        return 4
+    if owner == "paused":
+        return 3
+    if editor:
+        return 2
+    return 0 if owner in ("finished", "dead") else 1
+
+
+CACHE_SWEEPS = {"app_caches", "app_support_caches", "updater_leftovers"}
+WHOLE_KINDS = {"claude_worktree", "codex_worktree"}
+
+
+class Scenario:
+    """Кризисный сценарий: один эпизод от входа в кризис до восстановления. Журнал этапов —
+    diskcare-crisis.jsonl. В shadow решает и пишет, ничего не трогает. Защиты уровня 3 здесь
+    не обсуждаются: реестр их не называет, а перенос проверяют оба ключа движка."""
+
+    def __init__(self, dc, evictor):
+        self.dc = dc
+        self.ev = evictor
+        self.active = False
+        self.level = None
+        self.episode = None
+
+    def _journal(self, stage, **data):
+        dc = self.dc
+        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "stage": stage, "level": self.level,
+               "mode": crisis_mode(dc), **data}
+        if self.episode is not None:
+            self.episode["stages"].append(rec)
+            self.episode["stages"] = self.episode["stages"][-40:]
+        path = dc.CRISIS_LOG
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if os.path.exists(path) and os.path.getsize(path) > MB:
+                os.replace(path, path + ".1")
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def summary(self):
+        if self.episode is None:
+            return None
+        e = self.episode
+        return {"active": self.active, "level": self.level, "since": e["since"], "removed": e["removed"],
+                "would": e["would"], "paused": sorted(e["paused"]), "exhausted": e["exhausted"], "step": e.get("step")}
+
+    def begin(self, level, free, eta_s, builds, sessions, swap):
+        self.active, self.level = True, level
+        self.episode = {"since": int(time.time()), "free_start": free, "free_min": free, "removed": [], "would": [],
+                        "paused": set(), "exhausted": False, "stages": [], "notified": False, "done_once": False}
+        self._journal("вход", free=free, eta_s=int(eta_s) if eta_s is not None else None, builds=builds,
+                      sessions=sessions, swap=swap)
+
+    def raise_to(self, level, free, eta_s):
+        self.level = level
+        self._journal("усиление", free=free, eta_s=int(eta_s) if eta_s is not None else None)
+
+    def note_throttle(self, rep, cmode):
+        e = self.episode
+        if rep.get("action") == "pause":
+            pids = rep.get("targets") or [rep["target"]["pid"]]
+            new = [p for p in pids if p not in e["paused"]]
+            e["paused"].update(pids)
+            if new:
+                self._journal("0: пауза", pids=new, acted=cmode == "on")
+        elif rep.get("action") == "resume":
+            e["paused"].discard(rep["target"]["pid"])
+            self._journal("5: продолжение", pid=rep["target"]["pid"], acted=cmode == "on", free=rep.get("free_bytes"))
+
+    # --- этапы 1–2 ------------------------------------------------------------------------
+
+    def snapshot(self, now, free):
+        """Снимок и ранжирование. (строки, отчёт о мешающих) или (None, причина)."""
+        dc = self.dc
+        cfg = dc.load_config()
+        live = dc.guard_live(fresh=True)
+        if not live.ps_ok or not live.lsof_ok:
+            return None, live.unchecked_reason()
+        builds = dc.spm_builds(live)
+        jobs = dc.load_jobs()
+        declined = dc.load_decisions().get("declined")
+        signals = session_signals(dc, now, live)
+        cmode = crisis_mode(dc)
+        allow_paused = (cmode == "on" and self.level == EXTREME) or \
+            (self.level == CRISIS and cfg.get("evict_paused_job_builds") is True)
+        rows, blocked = [], []
+        deadline = time.monotonic() + PASS_BUDGET
+        for cand in registry(dc, jobs):
+            if time.monotonic() > deadline:
+                blocked.append({"path": cand.root, "reason": "не хватило бюджета снимка"})
+                continue
+            why = declined_reason(dc, cand, declined, now) or busy_reason(dc, live, cand, 0, builds, force_weak=True)
+            if why:
+                blocked.append({"path": cand.root, "reason": why})
+                continue
+            owner, because = owner_of(dc, cand, signals, jobs, now)
+            editor = editor_only(live, cand)
+            scan = scan_activity(dc, cand.paths, now)
+            if not scan.complete and not scan.by_markers:
+                blocked.append({"path": cand.root, "reason": "не успели проверить запись"})
+                continue
+            if scan.newest is None:
+                continue
+            idle = now - scan.newest
+            floor = silence_floor(owner)
+            if editor and owner in ("finished", "dead"):
+                floor = SILENCE_UNOWNED
+            if idle < floor:
+                blocked.append({"path": cand.root, "reason": f"владелец {owner}: тишина {dc.age(idle)} — мало", "waiting": True})
+                continue
+            if owner == "paused" and not allow_paused:
+                blocked.append({"path": cand.root, "reason": "задача на паузе: сейчас не разрешено", "paused_job": True})
+                continue
+            size = sum(dc.du(p, timeout=5) for p in cand.paths)
+            if size < MIN_EVICT:
+                continue
+            rows.append({"cand": cand, "owner": owner, "why": because, "editor": editor, "idle": idle, "bytes": size,
+                         "floor": floor, "rank": rank_of(owner, editor)})
+        # Внутри ранга — крупное и дешёвое в пересборке первым.
+        rows.sort(key=lambda r: (r["rank"], -r["bytes"] / max(1, REBUILD_MINUTES.get(r["cand"].kind, 5))))
+        return rows, blocked
+
+    # --- весь проход ----------------------------------------------------------------------
+
+    def run(self, free, eta_s, now=None):
+        dc = self.dc
+        now = now if now is not None else time.time()
+        cmode = crisis_mode(dc)
+        cfg = dc.load_config()
+        target = target_from(cfg) * GB
+        act = cmode == "on"
+        self.ev.force_weak = True
+        try:
+            if act:
+                self.ev.recover()
+                self.ev.keep_reserve()
+            rows, blocked = self.snapshot(now, free)
+            if rows is None:
+                self._journal("1: снимок", failed=blocked)
+                return {"failed": blocked}
+            self._journal("1–2: снимок и порядок", candidates=len(rows), blocked=len(blocked),
+                          by_rank={RANK_NAMES[i]: sum(r["bytes"] for r in rows if r["rank"] == i)
+                                   for i in range(len(RANK_NAMES)) if any(r["rank"] == i for r in rows)})
+            current = free
+            taken = []
+            for r in rows:
+                current = (dc.free_bytes() or current) if act else current
+                if current >= target:
+                    break
+                cand = r["cand"]
+                if act:
+                    if self._recheck(cand, r, now):
+                        blocked.append({"path": cand.root, "reason": "ожила перед переносом"})
+                        continue
+                    if not self.ev.evict(cand, r["floor"], current, r["bytes"], r["idle"]):
+                        blocked.append({"path": cand.root, "reason": "отложено при проверке после переноса"})
+                        continue
+                    self.episode["removed"].append({"path": cand.root, "bytes": r["bytes"], "rank": r["rank"]})
+                    self.ev.size_cache.pop(cand.root, None)
+                else:
+                    current += r["bytes"]
+                    if not any(w["path"] == cand.root for w in self.episode["would"]):
+                        self.episode["would"].append({"path": cand.root, "bytes": r["bytes"], "rank": r["rank"], "owner": r["owner"]})
+                taken.append({"path": dc.short(cand.root), "bytes": r["bytes"], "rank": r["rank"], "owner": r["owner"],
+                              "idle_s": int(r["idle"])})
+            if taken:
+                self._journal("3: удаление" if act else "3: удалил бы", items=taken, free=current)
+            extra = []
+            if current < target:
+                current, extra = self.stage4(current, target, act, now, cfg)
+                if extra:
+                    self._journal("4: сверх сборок" if act else "4: сделал бы сверх сборок", items=extra, free=current)
+            self.episode["free_min"] = min(self.episode["free_min"], free)
+            waiting = any(b.get("waiting") for b in blocked)
+            self.episode["exhausted"] = current < CRISIS_EXIT_GB * GB and not waiting
+            self.episode["blocked"] = blocked
+            if self.episode["exhausted"]:
+                self.episode["step"] = self.ev._one_step({"blockers": blocked})
+                self.notify(current, exhausted=True)
+            return {"free": current, "taken": taken, "extra": extra, "blocked": blocked}
+        finally:
+            self.ev.force_weak = False
+
+    def _recheck(self, cand, r, now):
+        dc = self.dc
+        live = dc.guard_live(fresh=True)
+        if busy_reason(dc, live, cand, 0, dc.spm_builds(live), force_weak=True):
+            return True
+        scan = scan_activity(dc, cand.paths, time.time(), seconds=3.0)
+        return scan.newest is not None and time.time() - scan.newest < r["floor"]
+
+    # --- этап 4 ---------------------------------------------------------------------------
+
+    def stage4(self, current, target, act, now, cfg):
+        """Симуляторы (стереть, не удалить), кэши закрытых программ, мёртвые воркtree с бэкапом."""
+        dc = self.dc
+        done = []
+        for size, item in self._sim_items():
+            if current >= target:
+                return current, done
+            if act:
+                try:
+                    dc.DRY_RUN = False
+                    item.action()
+                except (dc.Skipped, dc.Refused, OSError) as exc:
+                    done.append({"what": "симулятор пропущен", "why": str(exc)[:120]})
+                    continue
+                current = dc.free_bytes() or current
+            else:
+                current += size
+            done.append({"what": "стереть симулятор", "name": item.meta.get("name"), "bytes": size})
+        for size, sweep in self._cache_items(act):
+            if current >= target:
+                return current, done
+            current = (dc.free_bytes() or current) if act else current + size
+            done.append({"what": "кэши закрытых программ", "bytes": size})
+        for s in self._dead_worktrees():
+            if current >= target:
+                break
+            if act:
+                try:
+                    res = dc.session_action(s["id"], "whole", s["fingerprint"], approve=True, wait=5)
+                except dc.Refused as exc:
+                    done.append({"what": "воркtree пропущен", "why": str(exc)[:120]})
+                    continue
+                if not res.get("ok"):
+                    done.append({"what": "воркtree пропущен", "why": str(res.get("reason"))[:120]})
+                    continue
+                current = dc.free_bytes() or current
+            else:
+                current += s.get("whole_bytes") or 0
+            done.append({"what": "мёртвый воркtree (бэкап и restore)", "name": s.get("name"), "bytes": s.get("whole_bytes")})
+        return current, done
+
+    def _sim_items(self):
+        """Выключенные симуляторы от 1 ГБ, час без запуска. Только если настройка
+        erase_idle_simulators включена: иначе человек такого не разрешал."""
+        dc = self.dc
+        if not dc.ERASE_IDLE_SIMS:
+            return []
+        import types
+        ctx = types.SimpleNamespace(live=dc.guard_live(fresh=True), now=time.time())
+        try:
+            items = [i for i in dc.sweep_sims_ask(ctx)]
+        except OSError:
+            return []
+        return sorted(((i.size, i) for i in items), key=lambda x: -x[0])
+
+    def _cache_items(self, act):
+        """Кэши по белому списку движка; обычная уборка со своей блокировкой и журналом."""
+        dc = self.dc
+        lock = dc.Lock()
+        if not lock.acquire():
+            return []
+        try:
+            if act:
+                _, results, _, _ = dc.run_clean(dc.load_state(), "crisis", "clean", emergency=True, only=CACHE_SWEEPS, budget=60)
+                return [(sum(results.values()), "caches")] if results else []
+            ctx = dc.Ctx("plan", emergency=True, budget=30)
+            return [(sum(i.size for i in dc.collect(ctx, only=CACHE_SWEEPS, quiet=True)), "caches")]
+        finally:
+            lock.release()
+
+    def _dead_worktrees(self):
+        """Мёртвые чистые и запушенные воркtree из инвентаря: только то, что и так можно целиком."""
+        dc = self.dc
+        data = dc._read_json(dc.SESSIONS_FILE, {})
+        rows = []
+        for s in data.get("sessions") or []:
+            checks = s.get("checks") or {}
+            if isinstance(s, dict) and s.get("kind") in WHOLE_KINDS and s.get("can_whole") and s.get("offered") \
+                    and s.get("inactive") and not s.get("pinned") and not s.get("kept") \
+                    and checks.get("clean") == "ok" and checks.get("pushed") == "ok" and checks.get("procs") == "ok":
+                rows.append(s)
+        return sorted(rows, key=lambda s: -(s.get("whole_bytes") or 0))
+
+    # --- этап 6 ---------------------------------------------------------------------------
+
+    def notify(self, free, exhausted=False):
+        """Ровно одно уведомление на эпизод."""
+        dc = self.dc
+        e = self.episode
+        if e["notified"]:
+            return
+        e["notified"] = True
+        removed = sum(r["bytes"] for r in e["removed"]) if crisis_mode(dc) == "on" else sum(w["bytes"] for w in e["would"])
+        verb = "Удалено" if crisis_mode(dc) == "on" else "Удалил бы"
+        text = f"Свободно {dc.fmt(free)}. {verb} {dc.fmt(removed)}. Сборок на паузе: {len(e['paused'])}."
+        if exhausted:
+            text += f" Автоматика исчерпана, не хватает {dc.fmt(max(0, CRISIS_EXIT_GB * GB - free))}. {e.get('step') or ''}"
+        self._journal("6: уведомление", text=text)
+        if crisis_mode(dc) == "on":
+            if dc.config().get("notify", True):
+                dc.notify("Диск: кризис" + (" — нужна помощь" if exhausted else " снят"), text)
+        else:
+            dc.shadow_log("pressure_crisis_notify", time.time(), would="notify", actual="silent", text=text)
+
+    def finish(self, free):
+        self.notify(free)
+        self._journal("конец", free=free, free_min=self.episode["free_min"])
+        self.active = False
+        self.level = None
 
 
 # --- Постоянный процесс --------------------------------------------------------------
@@ -820,6 +1293,8 @@ class Daemon:
         self.prev_free = None
         self.freed_seen = 0
         self.last_status = 0
+        self.scenario = Scenario(dc, self.evictor)
+        self.last_scenario = None
 
     def heavy_due(self, free, eta_s, ladder):
         if required_idle(free, eta_s, ladder) is None:
@@ -865,6 +1340,12 @@ class Daemon:
         cfg = dc.load_config()
         mode = self.evictor.mode()
         action = None
+        level = self.crisis_tick(free, rate, eta_s, now, inline)
+        if level in (CRISIS, EXTREME) and crisis_mode(dc) == "on":   # в shadow обычный проход идёт как шёл
+            if inline or now - self.last_status >= 15:
+                self.last_status = now
+                self.evictor.write_status(free, rate, eta_s, now, self.scenario.summary())
+            return {"free": free, "rate": rate, "eta": eta_s, "level": level, "throttle": None}
         if self.throttle and mode != "off" and not os.environ.get("DISKCARE_NO_THROTTLE"):
             need_look = free < dc.THROTTLE_ETA_GB * GB or dc.load_throttle()
             if need_look:
@@ -885,8 +1366,83 @@ class Daemon:
             self.evictor.escalated = None
         if inline or now - self.last_status >= 60 or (self.mono() - (self.last_heavy or 0)) < TICK * 2:
             self.last_status = now
-            self.evictor.write_status(free, rate, eta_s, now)
-        return {"free": free, "rate": rate, "eta": eta_s, "throttle": action}
+            self.evictor.write_status(free, rate, eta_s, now, self.scenario.summary())
+        return {"free": free, "rate": rate, "eta": eta_s, "level": level, "throttle": action}
+
+    # --- кризисный сценарий -------------------------------------------------------------
+
+    def facts(self):
+        """Сборки, живые сессии, своп: один ps. Дёшево, но только когда места уже мало."""
+        dc = self.dc
+        procs = dc.throttle_procs() or []
+        builds = len(dc.build_roots(procs))
+        agents = sum(1 for p in procs if AGENT_RX.search(p["cmd"]) and p["pid"] != os.getpid())
+        roster = dc.live_job_ids()
+        try:
+            swap = dc.swap_used() or 0
+        except Exception:
+            swap = 0
+        return builds, max(agents, len(roster or ())), swap
+
+    def crisis_tick(self, free, rate, eta_s, now, inline):
+        """Этапы 0 и 5 — прямо в такте, без обхода диска; этапы 1–4 и 6 — в сценарии."""
+        dc = self.dc
+        scn = self.scenario
+        cmode = crisis_mode(dc)
+        if cmode == "off":
+            return None
+        if not scn.active and free >= LOOK_GB * GB and not (eta_s is not None and eta_s < ETA_URGENT):
+            return NORMAL
+        builds, sessions, swap = self.facts()
+        level = classify(free, eta_s, builds, sessions, swap)
+        if level in (CRISIS, EXTREME) and not scn.active:
+            scn.begin(level, free, eta_s, builds, sessions, swap)
+        if not scn.active:
+            return level
+        if level == EXTREME and scn.level != EXTREME:
+            scn.raise_to(EXTREME, free, eta_s)
+        # этап 0 / этап 5
+        if not os.environ.get("DISKCARE_NO_THROTTLE"):
+            want = None
+            if level == EXTREME:
+                want = -1
+            elif level == CRISIS:
+                want = 1
+            # Про паузы говорит итоговое уведомление этапа 6, а не каждая сборка отдельно.
+            quiet = dict(dc.config(), notify=False)
+            rep = dc.throttle_tick(act=cmode == "on", free=free, eta_s=eta_s, now=now, cfg=quiet,
+                                   want_paused=want, resume_at_gb=CRISIS_EXIT_GB)
+            scn.note_throttle(rep, cmode)
+        busy = self.worker is not None and self.worker.is_alive()
+        # Не закрывать эпизод, пока падает: запас снова съедят, а сборки только что продолжены.
+        # Сразу после удаления тренд начат заново и скорости ещё нет: это не покой.
+        calm = rate is not None and (eta_s is None or eta_s >= CALM_ETA)
+        recovered = level not in (CRISIS, EXTREME) and free >= CRISIS_EXIT_GB * GB and calm
+        if recovered:
+            if not busy:
+                scn.finish(free)
+                return level
+            return CRISIS
+        every = SCENARIO_EVERY if cmode == "on" else SCENARIO_EVERY_SHADOW
+        if not busy and (self.last_scenario is None or self.mono() - self.last_scenario >= every):
+            self.last_scenario = self.mono()
+            if inline:
+                self._run_scenario(free, eta_s)
+            else:
+                self.worker = threading.Thread(target=self._run_scenario, args=(free, eta_s), daemon=True)
+                self.worker.start()
+        return CRISIS if level not in (CRISIS, EXTREME) else level
+
+    def _run_scenario(self, free, eta_s):
+        lock = _pass_lock(self.dc)
+        if lock is None:
+            return
+        try:
+            self.scenario.run(free, eta_s)
+        except Exception as exc:
+            print(f"pressure scenario: {exc!r}", file=sys.stderr, flush=True)
+        finally:
+            lock.close()
 
     def running_stale(self, sig, engine_mtime):
         """Настройки или сам движок сменились: защиты считаются при импорте — перезапуск."""
@@ -1011,6 +1567,35 @@ def shadow_report(dc, cutoff_s=14 * 86400):
     return summary
 
 
+def crisis_forecast(dc, args):
+    """Только чтение: что сделал бы сценарий сейчас при заданном режиме. Никогда не действует."""
+    if crisis_mode(dc) == "on":
+        print(json.dumps({"refused": "pressure_crisis=on: прогноз только в shadow"}, ensure_ascii=False))
+        return 1
+    ev = Evictor(dc)
+    scn = Scenario(dc, ev)
+    free = dc.free_bytes()
+    scn.begin(EXTREME, free, None, 0, 0, 0)
+    scn.level = EXTREME
+    ev.force_weak = True
+    rows, blocked = scn.snapshot(time.time(), free)
+    if rows is None:
+        print(json.dumps({"failed": blocked}, ensure_ascii=False))
+        return 1
+    by = {}
+    for r in rows:
+        by.setdefault(RANK_NAMES[r["rank"]], []).append({"path": dc.short(r["cand"].root), "bytes": r["bytes"], "owner": r["owner"],
+                                                         "idle_min": int(r["idle"] // 60), "editor": r["editor"]})
+    sims = [(s, i.meta.get("name")) for s, i in scn._sim_items()]
+    worktrees = [(s.get("whole_bytes") or 0, s.get("name")) for s in scn._dead_worktrees()]
+    out = {"free_bytes": free, "by_rank": {k: {"bytes": sum(x["bytes"] for x in v), "items": v} for k, v in by.items()},
+           "total_builds": sum(r["bytes"] for r in rows), "paused_allowed": crisis_mode(dc) == "on",
+           "sims_bytes": sum(s for s, _ in sims), "sims": sims[:10], "dead_worktrees_bytes": sum(s for s, _ in worktrees),
+           "dead_worktrees_n": len(worktrees), "blocked": blocked}
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+    return 0
+
+
 # --- CLI ------------------------------------------------------------------------------
 
 def cli(dc, args):
@@ -1032,6 +1617,8 @@ def cli(dc, args):
               f"решений «удалил бы»: {rep['would_remove']}, {dc.fmt(rep['would_bytes'])}; "
               f"очередь сборок: {rep['throttle']}; уведомлений: {rep['escalations']}")
         return 0
+    if args.crisis_forecast:
+        return crisis_forecast(dc, args)
     if args.once:
         lock = _pass_lock(dc)
         if lock is None:

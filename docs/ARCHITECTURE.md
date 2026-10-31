@@ -98,6 +98,14 @@ Status: `status.pressure` (from `pressure.json`) has `mode`, `engine_freed_bytes
 
 The build queue (`throttle_tick(eta_s=…)`) pauses the youngest build when under 10 minutes to zero and under 12 GB, as well as under `throttle_pause_gb`. It pauses even the last running build under 1 GB and under 5 minutes to zero, for at most 20 minutes. Every skipped pause has a `skip` reason. While the process is alive in `on` mode the `watch` tick leaves the queue to it.
 
+### Crisis scenario
+
+`config.json → heuristics.pressure_crisis` = `off` / `shadow` (default) / `on`, separate from `pressure_evict`. `classify()` picks a mode from free space, time to zero, running builds, live sessions and swap: crisis under 5 GB, up to 7 GB with many sessions and heavy swap, or under 10 minutes to zero below 8 GB; extreme under 2 GB, under 3 GB with 10+ sessions, or under 3 minutes to zero with 3+ builds below 12 GB.
+
+`Scenario` runs one episode and journals each stage to `~/Library/Logs/diskcare-crisis.jsonl`: (0) pause without walking the disk: the youngest build in a crisis, all but the oldest in extreme; (1) one snapshot with an owner per candidate; (2) rank by importance: finished and dead, old idle sessions, editor-only holders, paused jobs, live owner, then large and cheap to rebuild first; (3) evict, re-measuring `df`, until the target; (4) if short: `simctl erase` idle simulators (only with `erase_idle_simulators`), caches of closed apps from the allow-list, dead clean pushed worktrees through `session_action` with its backup; (5) resume from 10 GB; (6) one notification with the result, and one step only when automation is exhausted.
+
+Owner rules apply in every mode, including the ordinary pass: a live, warm, paused or unknown owner needs 30 minutes without writes, no visible owner 20, a finished job 10. An open file or a build process always means busy; only a pause is possible then. Paused jobs: in extreme only with `pressure_crisis: on`, in a crisis by `evict_paused_job_builds`. Level-3 protections are the same in every mode. `diskcare.py pressure --crisis-forecast --json` is read-only and prints what the scenario would take now.
+
 ## Where the engine lives at runtime
 
 `build_app.sh` copies the engine modules (`diskcare.py`, `cmdclass.py`, `arm.py`, `pressure.py`, `schedule.sh`) into `DiskPulse.app/Contents/Resources/engine/`, and the app and the LaunchAgent run it from there. For development, point the app at your checkout: `DISKPULSE_ENGINE=$PWD/Engine .build/release/DiskPulse`.

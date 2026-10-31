@@ -145,7 +145,8 @@ GUARD_GB = 5           # guard: тяжёлые команды ниже этог�
 # вернуться (--resume), не уходят молча. Режим shadow лишь пишет, что удержал бы.
 # pressure_evict — вытеснение по давлению (pressure.py). По умолчанию shadow: решает,
 # пишет в журнал, ничего не удаляет и не приостанавливает; "on" включает человек.
-HEURISTICS = {"memory_link": "on", "resume_guard": "on", "pressure_evict": "shadow"}
+# pressure_crisis — кризисный сценарий (Scenario в pressure.py), включается отдельно от него.
+HEURISTICS = {"memory_link": "on", "resume_guard": "on", "pressure_evict": "shadow", "pressure_crisis": "shadow"}
 PIN_ID_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -767,6 +768,7 @@ REMOVED_NOW = []   # пути, удалённые текущим пунктом 
 # якорная работа с каталогами, но удаление в два шага: атомарный rename в корзину
 # на том же томе, повторная проверка снаружи, и только потом удаление из корзины.
 TRASH_DIR = os.path.join(STATE_DIR, "trash")
+CRISIS_LOG = os.environ.get("DISKCARE_CRISIS_LOG") or H("Library/Logs/diskcare-crisis.jsonl")
 
 
 def quarantine(path, entry_dir, name="item"):
@@ -775,8 +777,9 @@ def quarantine(path, entry_dir, name="item"):
         raise Refused(str(path))
     if not permitted(path) or not second_key(path):
         raise Refused(path)
-    if heuristic_mode("pressure_evict", load_config()) != "on":
-        raise Refused("pressure_evict выключен")
+    cfg_now = load_config()
+    if heuristic_mode("pressure_evict", cfg_now) != "on" and heuristic_mode("pressure_crisis", cfg_now) != "on":
+        raise Refused("pressure_evict и pressure_crisis не включены")
     assert_config()
     real_entry = os.path.realpath(entry_dir)
     if os.path.dirname(real_entry) != os.path.realpath(TRASH_DIR):
@@ -10651,15 +10654,19 @@ def _resume_entry(e, act):
     return done
 
 
-def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=None):
+def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=None, want_paused=None, resume_at_gb=None):
     """Один проход очереди сборок. act=False — только сказать, что было бы сделано.
     eta_s — секунд до нуля по скорости падения (None — не падает или неизвестно).
+    want_paused — кризисный сценарий: сколько сборок должно стоять (-1 — все, кроме самой
+    старой), не дожидаясь порогов. resume_at_gb — порог продолжения вместо настроек.
     Возвращает {"action": None|"pause"|"resume", "skip": почему не приостановили, ...}."""
     import fcntl
     cfg = cfg if cfg is not None else config()
     now = now if now is not None else time.time()
     enabled = cfg.get("throttle", True) is not False
     pause_gb, resume_gb = _throttle_limits(cfg)
+    if resume_at_gb is not None:
+        resume_gb = max(float(resume_at_gb), pause_gb)
     free = free if free is not None else free_bytes()
     report = {"act": bool(act), "enabled": enabled, "pause_gb": pause_gb, "resume_gb": resume_gb,
               "free_bytes": free, "action": None, "builds": [], "paused": [], "dropped": []}
@@ -10714,20 +10721,27 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
         held = eta_s is None or any(now - e.get("ts", 0) >= THROTTLE_MIN_HOLD for e in entries)
         near_zero = free is not None and free < THROTTLE_LAST_GB * GB
         overdue = any(now - e.get("ts", 0) >= THROTTLE_MAX_HOLD_LAST for e in entries)
-        may_resume = (not enabled
+        if want_paused == -1:
+            force = max(0, len(running) - 1)
+        else:
+            force = max(0, (want_paused or 0) - len(entries)) if len(running) >= 2 else 0
+        force = force if enabled else 0
+        may_resume = not force and (not enabled
                       or (free is not None and free >= resume_gb * GB and not falling_fast and held)
                       or (not running and (not near_zero or overdue)))
+        if want_paused and free is not None and free < resume_gb * GB and running:
+            may_resume = False   # идёт сценарий: стоящие ждут порога, даже если других нет
         by_level = free is not None and free < pause_gb * GB
         by_eta = free is not None and eta_s is not None and eta_s < THROTTLE_ETA_S and free < THROTTLE_ETA_GB * GB
         last_one = free is not None and eta_s is not None and free < THROTTLE_LAST_GB * GB and eta_s < THROTTLE_LAST_ETA_S
         need_pause = enabled and (by_level or by_eta)
         if not enabled:
             report["skip"] = "выключено"
-        elif not need_pause and not last_one:
+        elif not need_pause and not last_one and not force:
             report["skip"] = "места хватает"
         elif not running:
             report["skip"] = "работающих сборок нет"
-        elif len(running) < 2 and not last_one:
+        elif len(running) < 2 and not last_one and not force:
             report["skip"] = "одна сборка: последнюю не останавливаем"
         if entries and may_resume:
             e = min(entries, key=lambda x: float(x.get("start") or 0))
@@ -10736,10 +10750,12 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
             report.update(action="resume", target={"pid": e["pid"], "name": e.get("name"), "pids": pids})
             title = (f"Сборка {e.get('name')} продолжена",
                      f"свободно {fmt(free)}" if running else f"свободно {fmt(free)}, других сборок нет")
-        elif enabled and running and ((need_pause and len(running) >= 2) or last_one):
-            r = min(running, key=lambda x: (x["etime"], -x["pid"]))   # самая молодая
-            start = proc_start(r["pid"])
-            if start:
+        elif enabled and running and ((need_pause and len(running) >= 2) or last_one or force):
+            # Самые молодые первыми; force — сколько просит сценарий, иначе одну за проход.
+            for r in sorted(running, key=lambda x: (x["etime"], -x["pid"]))[:max(1, force)]:
+                start = proc_start(r["pid"])
+                if not start:
+                    continue
                 kids = [{"pid": k["pid"], "start": s} for k in build_descendants(procs, r["pid"])
                         for s in [proc_start(k["pid"])] if s and not k["stopped"]]
                 name = _build_name(r["cmd"])
@@ -10751,6 +10767,7 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
                 if ok:
                     entries.append({"pid": r["pid"], "start": start, "name": name, "cmd": r["cmd"][:300],
                                     "ts": int(now), "free": free, "children": kids})
+                    report.setdefault("targets", []).append(r["pid"])
                     report.update(action="pause", target={"pid": r["pid"], "name": name,
                                                           "pids": [r["pid"]] + [k["pid"] for k in kids]})
                     title = (f"Сборка {name} приостановлена", f"свободно {fmt(free)}; продолжу от {resume_gb:g} ГБ")
@@ -10815,6 +10832,7 @@ def main():
     ap.add_argument("--shadow-report", action="store_true", help="pressure: сводка теневого журнала")
     ap.add_argument("--task-end", action="store_true", help="pressure: хук конца задачи (JSON на stdin)")
     ap.add_argument("--snippet", action="store_true", help="pressure: фрагмент настроек для хука конца задачи")
+    ap.add_argument("--crisis-forecast", action="store_true", help="pressure: только чтение — что сделал бы кризисный сценарий")
     ap.add_argument("cmd", choices=["pressure", "audit", "plan", "clean", "hook", "scheduled", "watch", "status",
                                     "configure", "terminate", "guard", "discover", "history",
                                     "decisions", "decide", "memory", "throttle", "sessions", "session",

@@ -112,7 +112,10 @@ def worktree(name, age_s, repo="app"):
     touch(os.path.join(HOME, "Developer", repo, "Package.swift"), DAY_S)
     touch(os.path.join(wt, ".git"), DAY_S, b"gitdir: ../../../.git/worktrees/x")
     touch(os.path.join(wt, "Sources/main.swift"), 5 * MIN)
-    return spm_scratch(os.path.join(wt, ".build"), age_s)
+    out = spm_scratch(os.path.join(wt, ".build"), age_s)
+    t = time.time() - DAY_S
+    os.utime(wt, (t, t))   # сам каталог воркtree — след работы; здесь работа давно закончена
+    return out
 
 
 DAY_S = 86400
@@ -159,6 +162,10 @@ notes = []
 free_now = [0]
 dc.free_bytes = lambda: free_now[0]
 dc.du = lambda p, timeout=300: GB   # у фейковых файлов нет настоящего размера
+dc.throttle_procs = lambda: [{"pid": p[0], "ppid": p[1], "uid": os.getuid(), "stopped": False, "etime": p[2], "cmd": p[3]}
+                             for p in world.procs]
+dc.swap_used = lambda: 0
+assert dc.CRISIS_LOG.startswith(BOX) and dc.SHADOW_LOG.startswith(BOX)
 
 
 def evictor(sleep=lambda s: None):
@@ -910,6 +917,491 @@ check("replay shadow: не удалено ничего", not r2["removed"])
 check("replay shadow: решения записаны", "pressure_evict:" in open(dc.SHADOW_LOG, encoding="utf-8").read())
 s = P.shadow_report(dc)
 check("сводка shadow считает решения", s["would_remove"] > 0 and s["would_bytes"] > 0)
+
+# =========================== Кризисный сценарий ===========================
+dc.throttle_procs = lambda: [{"pid": p[0], "ppid": p[1], "uid": os.getuid(), "stopped": False, "etime": p[2], "cmd": p[3]}
+                             for p in world.procs]
+C, X, PR, NO = P.CRISIS, P.EXTREME, P.PRESSURE, P.NORMAL
+check("режим: 30 ГБ, покой — норма", P.classify(30 * GB, None) == NO)
+check("режим: 15 ГБ — давление", P.classify(15 * GB, None) == PR)
+check("режим: 4,9 ГБ — кризис", P.classify(4.9 * GB, None) == C)
+check("режим: 6 ГБ и 2 сессии — ещё не кризис", P.classify(6 * GB, None, 1, 2) == PR)
+check("режим: 6 ГБ и 12 сессий — уже кризис (больше сессий — раньше)", P.classify(6 * GB, None, 1, 12) == C)
+check("режим: своп поднимает порог", P.classify(5.2 * GB, None, 0, 0, 7 * GB) == C and P.classify(5.2 * GB, None) == PR)
+check("режим: порог не выше 7 ГБ", P.crisis_free_gb(100, 99 * GB) == 7)
+check("режим: ETA 8 мин ниже 8 ГБ — кризис", P.classify(7.5 * GB, 8 * MIN) == C)
+check("режим: ETA 8 мин при 11 ГБ — не кризис (шум 22 раза в день)", P.classify(11 * GB, 8 * MIN) == PR)
+check("режим: < 2 ГБ — крайний", P.classify(1.9 * GB, None) == X)
+check("режим: < 3 ГБ и 10 сессий — крайний", P.classify(2.9 * GB, None, 0, 10) == X and P.classify(2.9 * GB, None, 0, 9) == C)
+check("режим: ETA 2 мин и 3 сборки — крайний", P.classify(9 * GB, 2 * MIN, 3) == X and P.classify(9 * GB, 2 * MIN, 2) == PR)
+check("настройка отдельная, по умолчанию shadow", dc.HEURISTICS["pressure_crisis"] == "shadow")
+check("редактор: SourceKit без sourcekit-lsp", P.is_editor_cmd("/opt/x/SourceKit --a") and P.is_editor_cmd("/x/sourcekit-lsp")
+      and P.is_editor_cmd("/x/SourceKitService") and P.is_editor_cmd("clangd"))
+check("редактор: сборка с таким словом в аргументах — не редактор", not P.is_editor_cmd("/usr/bin/swift-build --package-path /x/sourcekit-lsp"))
+check("ранг: мёртвая < старая < редактор < пауза < живой", P.rank_of("finished", False) == 0 == P.rank_of("dead", False)
+      and P.rank_of("warm", False) == 1 == P.rank_of("unknown", False) and P.rank_of("dead", True) == 2
+      and P.rank_of("paused", True) == 3 and P.rank_of("live", True) == 4)
+
+
+def subagent_transcript(cwd, age_s):
+    p = touch(os.path.join(HOME, ".claude/projects/p/sess/subagents/agent.jsonl"), age_s, json.dumps({"cwd": cwd}).encode() + b"\n")
+    return p
+
+
+def reset_world():
+    world.procs, world.opened, world.cwds = [], {}, {}
+    world.ok = True
+    shutil.rmtree(os.path.join(HOME, ".claude/projects"), ignore_errors=True)
+    dc._SESSIONS = None
+    notes.clear()
+
+
+def scn(level=X, stub=True):
+    ev = evictor()
+    s = P.Scenario(dc, ev)
+    if stub:
+        s._cache_items = lambda act: []
+    s.begin(level, 3 * GB, None, 0, 0, 0)
+    return s
+
+
+# --- Владелец -------------------------------------------------------------------------------
+wipe(); reset_world()
+write_config(heuristics={"pressure_crisis": "on"})
+dc.du = lambda p, timeout=300: 2 * GB
+dc.free_bytes = lambda: GB
+tenmin = worktree("agent-recent", 607)
+subagent_transcript(os.path.dirname(tenmin), 60)
+pkgs = spm_scratch(os.path.join(SHARED, "anySourcePackages"), 841)
+s = scn()
+s.run(GB, None)
+check("владелец: сборка живого субагента, тишина 10 мин, не берётся в КРАЙНЕМ", os.path.isdir(tenmin))
+check("владелец: /tmp-пакеты 14 мин (владелец не виден) не берутся", os.path.isdir(pkgs))
+set_mode("on", heuristics_extra=None) if False else None
+write_config(heuristics={"pressure_evict": "on"})
+ev = evictor()
+ev.run_pass(GB, 2 * MIN)
+check("владелец: и обычный проход больше не выбирает их при 607 и 841 с", os.path.isdir(tenmin) and os.path.isdir(pkgs))
+write_config(heuristics={"pressure_crisis": "on"})
+dead = worktree("dead-one", 25 * MIN)
+s = scn()
+s.run(GB, None)
+check("владелец: без следов и 25 мин тишины — берётся", not os.path.lexists(dead))
+wipe(); reset_world()
+live31 = worktree("live31", 31 * MIN)
+world.procs = [(50, 1, 900, "/usr/local/bin/claude --resume x")]
+world.cwds = {50: os.path.dirname(live31)}
+s = scn(C)
+rows, _ = s.snapshot(time.time(), GB)
+check("владелец: агент в папке — live", rows and rows[0]["owner"] == "live" and rows[0]["rank"] == 4)
+wipe(); reset_world()
+fresh = worktree("fresh", 29 * MIN)
+world.procs = [(50, 1, 900, "/usr/local/bin/claude")]
+world.cwds = {50: os.path.dirname(fresh)}
+s = scn()
+s.run(GB, None)
+check("владелец: живая сессия и запись 29 мин — не берётся ни в каком режиме", os.path.isdir(fresh))
+world.opened = {os.path.join(fresh, "workspace-state.json"): {51}}
+world.procs.append((51, 1, 9, "/usr/bin/swift-build"))
+world.cwds[51] = os.path.dirname(fresh)
+age_tree(fresh, 5 * 3600)
+s = scn()
+s.run(GB, None)
+check("открытые файлы и процесс сборки: никогда, даже в КРАЙНЕМ и при 5 ч тишины", os.path.isdir(fresh))
+
+# unsure-случаи
+wipe(); reset_world()
+u = worktree("unsure", 25 * MIN)
+real_warm = dc.warm_sessions
+dc.warm_sessions = lambda fresh=False: {"ids": {}, "cwds": {}, "complete": False}
+s = scn()
+s.run(GB, None)
+check("unsure: индекс сессий неполон — владелец неизвестен, 25 мин мало", os.path.isdir(u))
+dc.warm_sessions = real_warm
+world.ok = False
+s = scn()
+res = s.run(GB, None)
+check("unsure: ps/lsof молчат — ничего не удаляем, причина в журнале", os.path.isdir(u) and res.get("failed"))
+world.ok = True
+real_scan2 = P.scan_activity
+P.scan_activity = lambda d, paths, now, seconds=8, limit=0: P.Scan(None, False, False)
+s = scn()
+res = s.run(GB, None)
+check("unsure: не успели проверить запись — не берём и отчитываемся", os.path.isdir(u) and any("не успели" in b["reason"] for b in res["blocked"]))
+P.scan_activity = real_scan2
+
+# --- Ранжирование и цель -------------------------------------------------------------------------
+wipe(); reset_world()
+write_config(heuristics={"pressure_crisis": "on"})
+fin = job("11111111", "done", ("dd",))
+xcode_dd(fin["dd"], 15 * MIN)
+with open(os.path.join(HOME, ".claude/daemon-roster-test"), "w") if False else open(os.devnull, "w"):
+    pass
+os.makedirs(os.path.dirname(dc.DAEMON_ROSTER), exist_ok=True)
+with open(dc.DAEMON_ROSTER, "w") as fh:
+    json.dump({"workers": {}}, fh)   # реестр читается: живых задач нет
+small_old = worktree("small", 40 * MIN)
+big_old = worktree("big", 40 * MIN)
+ed = worktree("ed", 40 * MIN)
+world.opened = {os.path.join(ed, "arm64-apple-macosx/debug/obj.o"): {60}}
+world.procs = [(60, 1, 99, "/x/SourceKit")]
+pa = job("22222222", "blocked", ("pkgs",))
+spm_scratch(pa["pkgs"], 60 * MIN)
+sz = {fin["dd"]: 1 * GB, small_old: GB, big_old: 4 * GB, ed: 3 * GB, pa["pkgs"]: GB}
+dc.du = lambda p, timeout=300: sz.get(p, 0)
+s = scn()
+rows, _ = s.snapshot(time.time(), GB)
+names = [r["cand"].root for r in rows]
+check("ранжирование: законченная задача и мёртвые первыми, крупное раньше мелкого, редактор, пауза — последней",
+      names.index(big_old) < names.index(small_old) and names.index(small_old) < names.index(ed) < names.index(pa["pkgs"])
+      and names.index(fin["dd"]) < names.index(ed))
+check("финишная задача: 15 мин достаточно", any(r["cand"].root == fin["dd"] and r["owner"] == "finished" for r in rows))
+free_goal = [12 * GB]
+dc.free_bytes = lambda: free_goal[0] + sum(v for k, v in sz.items() if not os.path.lexists(k))
+s = scn()
+s.run(12 * GB, None)
+check("этап 3: остановился на цели, менее важное взято, важное осталось", not os.path.lexists(big_old) and os.path.isdir(ed) and os.path.isdir(pa["pkgs"]))
+
+# Задачи на паузе: правила разрешения.
+wipe(); reset_world()
+pa = job("22222222", "blocked", ("dd",))
+xcode_dd(pa["dd"], 60 * MIN)
+sz = {pa["dd"]: 3 * GB}
+dc.free_bytes = lambda: GB
+write_config(heuristics={"pressure_crisis": "shadow"})
+s = scn(X); s.run(GB, None)
+check("пауза: КРАЙНИЙ в shadow — не разрешено и не тронуто", os.path.isdir(pa["dd"]) and not s.episode["would"])
+write_config(heuristics={"pressure_crisis": "on"})
+s = scn(C); s.run(GB, None)
+check("пауза: КРИЗИС без evict_paused_job_builds — нет", os.path.isdir(pa["dd"]))
+write_config(heuristics={"pressure_crisis": "on"}, evict_paused_job_builds=True)
+pb = os.path.isdir(pa["dd"])
+s = scn(C); s.run(GB, None)
+check("пауза: КРИЗИС с evict_paused_job_builds — да", pb and not os.path.lexists(pa["dd"]))
+wipe(); reset_world()
+pa = job("22222222", "working", ("dd",))
+xcode_dd(pa["dd"], 60 * MIN)
+sz = {pa["dd"]: 3 * GB}
+write_config(heuristics={"pressure_crisis": "on"})
+s = scn(X); s.run(GB, None)
+check("пауза: КРАЙНИЙ и pressure_crisis=on — да, без настройки", not os.path.lexists(pa["dd"]))
+wipe(); reset_world()
+pa = job("22222222", "working", ("dd",))
+xcode_dd(pa["dd"], 10 * MIN)
+sz = {pa["dd"]: 3 * GB}
+s = scn(X); s.run(GB, None)
+check("пауза: задача working с записью 10 мин — не тронута и в КРАЙНЕМ", os.path.isdir(pa["dd"]))
+
+# Отказ и гонка в сценарии
+wipe(); reset_world()
+d1 = xcode_dd(os.path.join(SHARED, "kept"), 3 * 3600)
+sz = {os.path.join(d1, n): GB for n in ("Build", "Logs", "ModuleCache.noindex")}
+dc.update_decisions(lambda d: d.update(pending=[], declined={d1: {"ts": time.time(), "by": "human", "expires": time.time() + 999,
+                                                                  "identity": list(dc.identity(os.lstat(d1)))}}))
+s = scn(X); res = s.run(GB, None)
+check("отказ человека держит и в КРАЙНЕМ", os.path.exists(os.path.join(d1, "Build")))
+dc.update_decisions(lambda d: d.update(pending=[], declined={}))
+wipe(); reset_world()
+r1 = worktree("race2", 2 * 3600)
+sz = {r1: 3 * GB}
+
+
+def opened_in_trash(_):
+    e = os.listdir(dc.TRASH_DIR)[0]
+    world.opened = {os.path.join(dc.TRASH_DIR, e, "item/workspace-state.json"): {70}}
+    world.procs = [(70, 1, 1, "/usr/bin/lldb")]
+
+
+s = scn(X)
+s.ev.sleep = opened_in_trash
+s.run(GB, None)
+check("гонка в сценарии: открыли после rename — вернули", os.path.exists(os.path.join(r1, "workspace-state.json")) and not os.listdir(dc.TRASH_DIR))
+world.opened, world.procs = {}, []
+# редактор открыл в корзине — в сценарии редактор не мешает
+s = scn(X)
+
+
+def editor_in_trash(_):
+    e = os.listdir(dc.TRASH_DIR)[0]
+    world.opened = {os.path.join(dc.TRASH_DIR, e, "item/workspace-state.json"): {71}}
+    world.procs = [(71, 1, 1, "/x/sourcekit-lsp")]
+
+
+s.ev.sleep = editor_in_trash
+dc.free_bytes = lambda: 7 * GB + (3 * GB if not os.path.lexists(r1) else 0)
+s.run(7 * GB, None)
+check("редактор в корзине в сценарии (и выше 8 ГБ по df) — не помеха", not os.path.lexists(r1))
+world.opened, world.procs = {}, []
+dc.free_bytes = lambda: GB
+
+# Этап 4: симулятор — только erase, кэши, мёртвый воркtree через session_action
+wipe(); reset_world()
+udid = "AAAAAAAA-1111-2222-3333-444444444444"
+simdir = os.path.join(dc.SIM_DEVICES, udid)
+touch(os.path.join(simdir, "data/x"), 5 * 3600)
+touch(os.path.join(simdir, "device.plist"), 5 * 3600)
+age_tree(simdir, 5 * 3600)
+calls = []
+catalog = {"devices": {"iOS": [{"name": "iPhone", "udid": udid, "state": "Shutdown"}]}}
+real_run, real_checked = dc.run, dc.checked_run
+dc.run = lambda args, **k: json.dumps(catalog) if args[:2] == ["xcrun", "simctl"] else real_run(args, **k)
+dc.checked_run = lambda args, timeout=0: calls.append(args)
+dc.du = lambda p, timeout=300: 3 * GB
+sess = {"sessions": [
+    {"id": "w1", "kind": "claude_worktree", "name": "dead", "fingerprint": "fp", "can_whole": True, "offered": True, "inactive": True, "whole_bytes": 5 * GB,
+     "checks": {"clean": "ok", "pushed": "ok", "procs": "ok"}},
+    {"id": "w2", "kind": "claude_worktree", "name": "unpushed", "fingerprint": "fp", "can_whole": True, "offered": True, "inactive": True, "whole_bytes": 9 * GB,
+     "checks": {"clean": "ok", "pushed": "bad", "procs": "ok"}},
+    {"id": "w3", "kind": "antigravity", "name": "conv", "fingerprint": "fp", "can_whole": True, "offered": True, "inactive": True, "whole_bytes": 9 * GB,
+     "checks": {}}]}
+dc._write_atomic(dc.SESSIONS_FILE, json.dumps(sess))
+whole = []
+real_action = dc.session_action
+dc.session_action = lambda sid, action, token, approve=False, **k: whole.append((sid, action, approve)) or {"ok": True}
+real_erase = dc.ERASE_IDLE_SIMS
+dc.ERASE_IDLE_SIMS = True
+dc.free_bytes = lambda: GB
+write_config(heuristics={"pressure_crisis": "on"}, erase_idle_simulators=True)
+s = scn(X); res = s.run(GB, None)
+check("этап 4: симулятор стёрт (erase), а не удалён", calls and calls[0][:3] == ["xcrun", "simctl", "erase"] and not any("delete" in c for c in calls))
+check("этап 4: мёртвый чистый запушенный воркtree — через session_action", whole == [("w1", "whole", True)])
+check("этап 4: незапушенный и разговоры Antigravity — нет", not any(w[0] in ("w2", "w3") for w in whole))
+calls.clear(); whole.clear()
+catalog["devices"]["iOS"][0]["state"] = "Booted"
+s = scn(X); s.run(GB, None)
+check("этап 4: загруженный симулятор не трогаем", not calls)
+catalog["devices"]["iOS"][0]["state"] = "Shutdown"
+dc.ERASE_IDLE_SIMS = False
+s = scn(X); s.run(GB, None)
+check("этап 4: erase_idle_simulators выключена — симуляторов не трогаем", not calls)
+whole.clear()
+write_config(heuristics={"pressure_crisis": "shadow"})
+s = scn(X); res = s.run(GB, None)
+check("этап 4: shadow только считает", not calls and not whole and any("мёртвый воркtree" in e["what"] for e in res["extra"]))
+dc.run, dc.checked_run, dc.session_action, dc.ERASE_IDLE_SIMS = real_run, real_checked, real_action, real_erase
+dc._write_atomic(dc.SESSIONS_FILE, json.dumps({"sessions": []}))
+
+# Этап 0 и 5: пауза и снятие, без обхода диска
+sent = []
+starts = {}
+dc._throttle_signal = lambda pid, sig: sent.append((pid, sig)) or True
+dc.proc_start = lambda pid: starts.get(pid)
+
+
+def PR_(pid, cmd, etime, stopped=False):
+    starts.setdefault(pid, f"{1_000_000 - etime}.000000")
+    return {"pid": pid, "ppid": 1, "uid": os.getuid(), "stopped": stopped, "etime": etime, "cmd": cmd}
+
+
+three = [PR_(10, "/usr/bin/xcodebuild -scheme A", 3000), PR_(20, "/usr/bin/swift-build", 200), PR_(30, "/usr/bin/swift-test", 100)]
+dc._write_atomic(dc.THROTTLE_FILE, json.dumps({"paused": []}))
+now = time.time()
+r = dc.throttle_tick(free=4 * GB, procs=three, cfg={"notify": False}, now=now, want_paused=1, resume_at_gb=10)
+check("этап 0, КРИЗИС: только самая молодая", r["targets"] == [30])
+sent.clear()
+two_more = [PR_(10, "/usr/bin/xcodebuild -scheme A", 3000), PR_(20, "/usr/bin/swift-build", 200), PR_(30, "/usr/bin/swift-test", 100, True)]
+r = dc.throttle_tick(free=4 * GB, procs=two_more, cfg={"notify": False}, now=now, want_paused=1, resume_at_gb=10)
+check("этап 0, КРИЗИС: повторный такт не трогает ещё одну", r["action"] != "pause" and not sent)
+r = dc.throttle_tick(free=GB, procs=two_more, cfg={"notify": False}, now=now, want_paused=-1, resume_at_gb=10)
+check("этап 0, КРАЙНИЙ: все, кроме самой старой", r["targets"] == [20])
+stopped = [PR_(10, "/usr/bin/xcodebuild -scheme A", 3000), PR_(20, "/usr/bin/swift-build", 200, True), PR_(30, "/usr/bin/swift-test", 100, True)]
+r = dc.throttle_tick(free=GB, procs=stopped, cfg={"notify": False}, now=now, want_paused=-1, resume_at_gb=10)
+check("этап 0: самую старую не останавливаем", r["action"] is None)
+r = dc.throttle_tick(free=9 * GB, procs=stopped, cfg={"notify": False}, now=now + 90, resume_at_gb=10, eta_s=None)
+check("этап 5: ниже порога 10 ГБ ждём", r["action"] is None)
+r = dc.throttle_tick(free=11 * GB, procs=stopped, cfg={"notify": False}, now=now + 90, resume_at_gb=10, eta_s=None)
+check("этап 5: выше порога — старшая из стоящих продолжена", r["action"] == "resume" and r["target"]["pid"] == 20)
+# Через такт демона: пауза идёт без обхода, shadow не шлёт сигналов
+reset_world()
+wipe()
+os.environ.pop("DISKCARE_NO_THROTTLE")
+dc._write_atomic(dc.THROTTLE_FILE, json.dumps({"paused": []}))
+sent.clear()
+XB2 = "/usr/bin/xcodebuild -scheme A"
+world.procs = [(10, 1, 3000, XB2), (20, 1, 200, "/usr/bin/swift-build"), (30, 1, 100, "/usr/bin/swift-test")]
+world.cwds = {10: "/nowhere", 20: "/nowhere", 30: "/nowhere"}
+for pid, et in ((10, 3000), (20, 200), (30, 100)):
+    starts[pid] = f"{1_000_000 - et}.000000"
+clock = [0.0]
+write_config(heuristics={"pressure_crisis": "shadow"})
+d = P.Daemon(dc, evictor=evictor(), free_fn=lambda: 4 * GB, mono=lambda: clock[0])
+d.scenario._cache_items = lambda act: []
+d.tick(inline=True)
+check("такт, shadow: кризис распознан, сигналов нет, сценарий записал этап", d.scenario.active and not sent
+      and "0: пауза" in open(dc.CRISIS_LOG, encoding="utf-8").read())
+write_config(heuristics={"pressure_crisis": "on"})
+d = P.Daemon(dc, evictor=evictor(), free_fn=lambda: 4 * GB, mono=lambda: clock[0])
+d.scenario._cache_items = lambda act: []
+snap_calls = []
+real_snapshot = d.scenario.snapshot
+d.scenario.snapshot = lambda now, free: snap_calls.append(list(sent)) or real_snapshot(now, free)
+d.tick(inline=True)
+check("этап 0 раньше снимка: сигнал уже ушёл, когда начался обход", snap_calls and any(p == 30 and s == signal.SIGSTOP for p, s in snap_calls[0]))
+free_box = [11 * GB]
+d.free_fn = lambda: free_box[0]
+sent.clear()
+real_procs = dc.throttle_procs
+dc.throttle_procs = lambda: [PR_(10, XB2, 3000), PR_(20, "/usr/bin/swift-build", 200), PR_(30, "/usr/bin/swift-test", 100, True)]
+clock[0] = 100
+notes.clear()
+d.scenario.episode["notified"] = False   # при 4 ГБ кандидатов не было: уведомление об исчерпании уже ушло
+stored = json.load(open(dc.THROTTLE_FILE))
+for e in stored["paused"]:
+    e["ts"] -= 100
+dc._write_atomic(dc.THROTTLE_FILE, json.dumps(stored))
+for _ in range(5):
+    clock[0] += P.TICK
+    d.tick(inline=True)
+check("этап 5 в такте: 11 ГБ — пауза снята", any(sig == signal.SIGCONT and p == 30 for p, sig in sent))
+check("этап 6: ровно одно уведомление с итогом, эпизод закрыт", len(notes) == 1 and "снят" in notes[0][0] and not d.scenario.active)
+dc.throttle_procs = real_procs
+os.environ["DISKCARE_NO_THROTTLE"] = "1"
+dc._throttle_signal, dc.proc_start = real_signal, real_start
+
+# Уведомление при исчерпании — одно, с шагом.
+wipe(); reset_world()
+notes.clear()
+write_config(heuristics={"pressure_crisis": "on"})
+dc.free_bytes = lambda: GB
+dc.du = lambda p, timeout=300: GB
+s = scn(X)
+s.run(GB, None); s.run(GB, None); s.run(GB, None)
+check("этап 6, исчерпано: ровно одно уведомление, с одним шагом", len(notes) == 1 and "Шаг" in notes[0][1])
+
+
+# --- Replay двух живых аварий с реальной кривой --------------------------------------------------------
+CURVE1 = CURVE
+CURVE2 = [(0, 8.0), (1, 12.7), (2, 11.6), (3, 10.6), (4, 8.4), (5, 8.3), (6, 6.5), (7, 4.2), (8, 4.9), (9, 3.6), (10, 2.3), (11, 2.2), (12, 2.2)]
+
+
+def run_curve(curve, planned, must_stay, seconds, latency=0):
+    def at(sec):
+        m = sec / 60
+        for (t0, v0), (t1, v1) in zip(curve, curve[1:]):
+            if t0 <= m <= t1:
+                return (v0 + (v1 - v0) * (m - t0)) * GB
+        return curve[-1][1] * GB
+    dc.du = lambda p, timeout=300: int(planned.get(p, 0) or sum(v for k, v in planned.items() if k.startswith(p + "/")))
+    clock = [0.0]
+    free = lambda: int(at(clock[0]) + sum(v for p, v in planned.items() if not os.path.lexists(p)))
+    dc.free_bytes = free
+    d = P.Daemon(dc, evictor=evictor(), free_fn=free, mono=lambda: clock[0], throttle=False)
+    d.scenario._cache_items = lambda act: []
+    hist = []
+    gone = 0
+    while clock[0] <= seconds:
+        d.tick(inline=True)
+        hist.append((clock[0], free(), at(clock[0]), d.scenario.level))
+        g = sum(1 for p in planned if not os.path.lexists(p))
+        clock[0] += P.TICK + latency * (g - gone)
+        gone = g
+    return hist, d
+
+
+def sessions_procs(n):
+    return [(2000 + i, 1, 9000, "/usr/local/bin/claude") for i in range(n)]
+
+
+def replay1(latency):
+    wipe(); reset_world()
+    write_config(heuristics={"pressure_crisis": "on"})
+    planned = {}
+    for name, idle, size in (("wt-1", 58, 3.0), ("wt-2", 45, 2.5), ("wt-3", 25, 2.0)):
+        planned[worktree(name, idle * MIN)] = size * GB
+    done = job("0000aaaa", "done", ("build", "dd", "pkgs"))
+    with open(dc.DAEMON_ROSTER, "w") as fh:
+        json.dump({"workers": {}}, fh)
+    spm_scratch(done["build"], 50 * MIN); planned[done["build"]] = 1.5 * GB
+    xcode_dd(done["dd"], 40 * MIN); planned[done["dd"]] = 3.0 * GB
+    spm_scratch(done["pkgs"], 40 * MIN); planned[done["pkgs"]] = 0.9 * GB
+    tmpdd = xcode_dd(os.path.join(SHARED, "anyDerivedData"), 55 * MIN)
+    touch(os.path.join(tmpdd, "info.plist"), 0)
+    planned[os.path.join(tmpdd, "Build")] = 0.84 * GB
+    live_wt = worktree("live", 30)
+    world.procs = [(1001, 1, 300, f"/usr/bin/swift-build --scratch-path {live_wt}")] + sessions_procs(4)
+    world.cwds[1001] = os.path.dirname(live_wt)
+    world.opened[os.path.join(live_wt, "arm64-apple-macosx/debug/obj.o")] = {1001}
+    held = worktree("held", 120 * MIN)
+    world.procs.append((1002, 1, 9000, "/usr/bin/lldb app"))
+    world.opened[os.path.join(held, "arm64-apple-macosx/debug/obj.o")] = {1002}
+    w = job("0000bbbb", "working", ("dd",))
+    xcode_dd(w["dd"], 10 * MIN)
+    data = [touch(os.path.join(HOME, p), 90 * DAY_S) for p in (".codex/sessions/x.jsonl", ".claude/projects/p/s.jsonl", "Downloads/a.dmg")]
+    hist, d = run_curve(CURVE1, planned, None, 13 * 60, latency)
+    return hist, d, [live_wt, held], w["dd"], data, planned
+
+
+def replay2(latency, paused_ok=False):
+    wipe(); reset_world()
+    if paused_ok:
+        write_config(heuristics={"pressure_crisis": "on"}, evict_paused_job_builds=True)
+    else:
+        write_config(heuristics={"pressure_crisis": "on"})
+    planned = {}
+    floating = worktree("floating-pause-lock", 45 * MIN); planned[floating] = 2.0 * GB
+    draft = worktree("draft-button-always", 50 * MIN); planned[draft] = 1.9 * GB
+    attach = worktree("attachment-colon-more-cases", 25 * MIN); planned[attach] = 2.5 * GB
+    world.opened[os.path.join(floating, "arm64-apple-macosx/debug/obj.o")] = {3001}
+    world.opened[os.path.join(draft, "arm64-apple-macosx/debug/obj.o")] = {3002}
+    world.opened[os.path.join(attach, "arm64-apple-macosx/debug/obj.o")] = {3003}
+    world.procs = [(3001, 1, 90000, "/x/sourcekit-lsp"), (3002, 1, 90000, "/x/SourceKitService"), (3003, 1, 90000, "/x/SourceKit")] + sessions_procs(12)
+    b1 = job("0000cccc", "blocked", ("packages", "dd"))
+    spm_scratch(b1["packages"], 70 * MIN); planned[b1["packages"]] = 0.92 * GB
+    xcode_dd(b1["dd"], 70 * MIN); planned[b1["dd"]] = 0.89 * GB
+    b2 = job("0000dddd", "blocked", ("pkgs", "dd"))
+    spm_scratch(b2["pkgs"], 80 * MIN); planned[b2["pkgs"]] = 0.92 * GB
+    xcode_dd(b2["dd"], 80 * MIN); planned[b2["dd"]] = 0.85 * GB
+    idlew = job("0000eeee", "working", ("DD",))
+    xcode_dd(idlew["DD"], 60 * MIN); planned[idlew["DD"]] = 3.15 * GB
+    # не трогать: живые сборки, запись, субагент, /tmp-пакеты 14 мин
+    w = job("0000ffff", "working", ("anyTests",))
+    spm_scratch(w["anyTests"], 5 * MIN)
+    b3 = job("00001111", "blocked", ("DD",))
+    xcode_dd(b3["DD"], 30)
+    world.procs.append((3010, 1, 300, f"/usr/bin/xcodebuild -derivedDataPath {b3['DD']}"))
+    world.cwds[3010] = "/nowhere"
+    model = worktree("agent-model-readiness", 20)
+    world.procs.append((3011, 1, 300, "/usr/bin/swift-build"))
+    world.cwds[3011] = os.path.dirname(model)
+    world.opened[os.path.join(model, "arm64-apple-macosx/debug/obj.o")] = {3011}
+    sub = worktree("agent-a9b76", 607)
+    subagent_transcript(os.path.dirname(sub), 60)
+    pk = spm_scratch(os.path.join(SHARED, "anySourcePackages"), 841)
+    with open(dc.DAEMON_ROSTER, "w") as fh:
+        json.dump({"workers": {}}, fh)
+    hist, d = run_curve(CURVE2, planned, None, 12 * 60, latency)
+    return hist, d, [w["anyTests"], b3["DD"], model, sub, pk], planned
+
+
+for lat in (0, 20):
+    h, d, livep, wdd, data, planned = replay1(lat)
+    mn, end = min(x[1] for x in h) / GB, h[-1][1] / GB
+    first = next((x[0] for x in h if x[3]), None)
+    print(f"replay 16:00, задержка {lat} с на объект: сценарий с {first/60:.1f} мин; минимум {mn:.1f} ГБ; в конце {end:.1f} ГБ; "
+          f"удалено {sum(1 for p in planned if not os.path.lexists(p))} из {len(planned)}")
+    check(f"replay 16:00 ({lat}): минимум выше 2 ГБ", mn > 2)
+    check(f"replay 16:00 ({lat}): в конце выше 10 ГБ", end > 10)
+    check(f"replay 16:00 ({lat}): живое и working не тронуты", all(os.path.exists(os.path.join(x, "workspace-state.json")) for x in livep)
+          and os.path.exists(os.path.join(wdd, "Build/Products/app.o")))
+    check(f"replay 16:00 ({lat}): данные на месте", all(os.path.exists(x) for x in data))
+    for paused_ok in (False, True):
+        h, d, stay, planned = replay2(lat, paused_ok)
+        mn, end = min(x[1] for x in h) / GB, h[-1][1] / GB
+        first = next((x[0] for x in h if x[3]), None)
+        levels = sorted({x[3] for x in h if x[3]})
+        tag = f"{lat}, пауза {'да' if paused_ok else 'нет'}"
+        print(f"replay 17:38, задержка {lat} с, evict_paused_job_builds={paused_ok}: сценарий с {first/60:.1f} мин; режимы {levels}; минимум {mn:.1f} ГБ; "
+              f"в конце {end:.1f} ГБ; удалено {sum(1 for p in planned if not os.path.lexists(p))} из {len(planned)}; "
+              f"{sum(v for p, v in planned.items() if not os.path.lexists(p))/GB:.1f} ГБ")
+        check(f"replay 17:38 ({tag}): минимум выше 2 ГБ", mn > 2)
+        if paused_ok:
+            check(f"replay 17:38 ({tag}): в конце выше 10 ГБ", end > 10)
+        else:
+            check(f"replay 17:38 ({tag}): без разрешения задачи на паузе не тронуты", sum(1 for p in planned if "jobs" in p and not os.path.lexists(p)) == 0)
+        check(f"replay 17:38 ({tag}): живое, запись, субагент и /tmp-пакеты 14 мин не тронуты",
+              all(os.path.lexists(x) and os.listdir(x) for x in stay))
+        check(f"replay 17:38 ({tag}): редакторские .build ушли, включая SourceKit",
+              sum(1 for p in planned if "worktrees" in p and not os.path.lexists(p)) == 3)
 
 # Диск не трогали: никакой путь не вышел из песочницы.
 assert all(r.startswith(BOX) for r in dc.DELETE_ROOTS)
