@@ -21,6 +21,7 @@ DiskPulse has three layers. The split exists so that the look of the app can cha
 │ Engine/diskcare.py   decides and deletes (allow-list, protection, live checks)    │
 │ Engine/arm.py        Agent Resource Manager: admission control, never deletes     │
 │ Engine/cmdclass.py   command parser shared by guard and ARM                       │
+│ Engine/pressure.py   always-on watcher: evicts rebuildable builds under pressure  │
 │ Engine/schedule.sh   installs/removes the 5-minute LaunchAgent                    │
 └───────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -81,9 +82,25 @@ Optional config: `<state dir>/arm.json`. A broken file means defaults; it never 
 
 The cleanup engine reads `arm.active_paths()` in `Live` (`Live.busy`, `arm_busy`): a path inside or above the folder of a live ARM task or registered session counts as busy. Adding ARM can only make the engine keep more.
 
+## Pressure eviction
+
+`Engine/pressure.py` is a small always-on process (`schedule.sh pressure install`, label `local.diskpulse.pressure`, `KeepAlive`, not Background QoS): one `statvfs` every 12 s, the fall rate over the last 3 minutes, and time to zero. It restarts itself when `config.json` or the engine file changes, because protections are computed at import. The 5-minute `watch` tick stays for memory, discovery and routine cleanup.
+
+Mode: `config.json → heuristics.pressure_evict` = `off` / `shadow` (default) / `on`. In `shadow` it decides and writes `pressure_evict:*` lines to `diskcare-shadow.jsonl`; `diskcare.py pressure --shadow-report` sums them up. Nothing is renamed, deleted or paused, and `quarantine()` itself refuses unless the mode is `on`.
+
+A pass under pressure: `registry()` names every rebuildable object (worktree and checkout `.build`, job-tmp builds and package stores, `/private/tmp` builds and package stores, DerivedData projects, Codex artifact builds, old Remotion bundles, Instruments traces). Every path also goes through `permitted()` and `second_key()`. Activity is the newest write to files (not directories, not `info.plist`, `CACHEDIR.TAG`, `Session.modulevalidation`), with future mtimes ignored. The ladder gives the silence needed: under 20 GB 6 h, under 12 GB 1 h, under 8 GB or under 15 minutes to zero 20 min, under 5 GB 10 min. The oldest goes first until 15 GB (20 GB for what has been silent 6+ h), plus what the current fall will take in 3 minutes.
+
+Risk levels: (1) rebuildable outside live processes is automatic and journaled in `diskcare-removed.jsonl` (`sweep: pressure_*`). (2) Builds of `working` / `blocked` jobs without writes or processes need `evict_paused_job_builds` (off by default), then only under 5 GB, oldest first. (3) Everything else is not in the registry at all. A live build, a cwd, an argument or an open file always means busy; a lone `sourcekit-lsp` / `SourceKitService` does not, under 8 GB.
+
+Removal is two steps: `quarantine()` renames into `<state dir>/trash/<id>/item` on the same volume, the holders and writes are checked again, and then `purge_quarantined()` deletes with a time budget. If anyone opened or wrote to it, it goes back. `recover()` handles a crash at any step. A decline records who said it and until when (`decide --by human|agent`; human 30 days, agent 2 hours, old entries without a source 1 day). In `on` mode the engine stops asking about `derived_ask` and `tmp_builds_ask`, and `jobs_cache_ask` when level 2 is on.
+
+Status: `status.pressure` (from `pressure.json`) has `mode`, `engine_freed_bytes`, `returned_itself_bytes`, `writers[]`, `blockers[]` (only paths that still exist), `escalation`, `stale`. `last_clean` gained `freed_engine` and `returned_itself`; `freed_df` stays the raw `df` difference. When the reserve is under 10 GB and automation is out of options, one local notification names what is missing and one step, once per episode.
+
+The build queue (`throttle_tick(eta_s=…)`) pauses the youngest build when under 10 minutes to zero and under 12 GB, as well as under `throttle_pause_gb`. It pauses even the last running build under 1 GB and under 5 minutes to zero, for at most 20 minutes. Every skipped pause has a `skip` reason. While the process is alive in `on` mode the `watch` tick leaves the queue to it.
+
 ## Where the engine lives at runtime
 
-`build_app.sh` copies the engine modules (`diskcare.py`, `cmdclass.py`, `arm.py`, `schedule.sh`) into `DiskPulse.app/Contents/Resources/engine/`, and the app and the LaunchAgent run it from there. For development, point the app at your checkout: `DISKPULSE_ENGINE=$PWD/Engine .build/release/DiskPulse`.
+`build_app.sh` copies the engine modules (`diskcare.py`, `cmdclass.py`, `arm.py`, `pressure.py`, `schedule.sh`) into `DiskPulse.app/Contents/Resources/engine/`, and the app and the LaunchAgent run it from there. For development, point the app at your checkout: `DISKPULSE_ENGINE=$PWD/Engine .build/release/DiskPulse`.
 
 ## Snapshot mode
 

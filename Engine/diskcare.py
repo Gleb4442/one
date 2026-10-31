@@ -16,6 +16,9 @@
     diskcare.py scheduled                      старый ежечасный режим launchd (оставлен для совместимости)
     diskcare.py watch                          тик launchd раз в 5 мин: замер, тренд, чистка по необходимости
     diskcare.py status [--json]                статус и короткий отчёт (их же читает DiskPulse)
+    diskcare.py pressure [--daemon|--once|--shadow-report|--task-end|--snippet] [--json]
+                                               вытеснение по давлению (см. pressure.py): постоянный процесс,
+                                               один проход, сводка shadow, хук конца задачи
     diskcare.py memory [--json] [--act]        оперативная память: уровень, прогноз, кто ест;
                                                --act — завершить строгих сирот и спросить о прочем
     diskcare.py sessions [--json] [--scan] [--dry-run] [--all]
@@ -90,6 +93,8 @@ def run(args, timeout=60, env=None, any_code=False):
 
 
 def user_tmpdir():
+    if os.environ.get("DISKCARE_TMPDIR"):   # только для тестов
+        return os.path.realpath(os.environ["DISKCARE_TMPDIR"])
     out = run(["getconf", "DARWIN_USER_TEMP_DIR"], timeout=10)
     return os.path.realpath((out or os.environ.get("TMPDIR") or "/tmp").strip())
 
@@ -138,7 +143,9 @@ GUARD_GB = 5           # guard: тяжёлые команды ниже этог�
 # так она и задокументирована в SAFETY.md.
 # resume_guard — защитная (только удерживает): файлы сессий, к которым можно
 # вернуться (--resume), не уходят молча. Режим shadow лишь пишет, что удержал бы.
-HEURISTICS = {"memory_link": "on", "resume_guard": "on"}
+# pressure_evict — вытеснение по давлению (pressure.py). По умолчанию shadow: решает,
+# пишет в журнал, ничего не удаляет и не приостанавливает; "on" включает человек.
+HEURISTICS = {"memory_link": "on", "resume_guard": "on", "pressure_evict": "shadow"}
 PIN_ID_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -178,6 +185,10 @@ def load_config():
       throttle_resume_gb      число продолжать от стольких ГБ свободного (8)
       heuristics              {имя: "off"|"shadow"|"on"} режим эвристик (memory_link: on, resume_guard: on);
                                     shadow — только пишет в diskcare-shadow.jsonl, что сделала бы
+      evict_paused_job_builds bool  вытеснитель может брать сборки задач working/blocked без
+                                    записи и процессов: только ниже 5 ГБ, самые старые первыми (false)
+      pressure_target_gb      число до скольких ГБ свободного вытеснять (15)
+      pressure_ladder         [[ГБ, минуты], …] лесенка: ниже стольких ГБ брать тишину от стольких минут
       session_idle_hours      число сессия агента неактивна после стольких часов без активности (24)
       session_scan_hours      число watch ищет неактивные сессии раз в столько часов (6)
       backup_days             число сколько дней хранить бэкапы перед удалением сессий (14)
@@ -191,7 +202,8 @@ def load_config():
             data = json.load(fh)
         if not isinstance(data, dict):
             raise ValueError("config must be an object")
-        for key in ("notify", "auto_deep", "emergency_deep", "erase_idle_simulators"):
+        for key in ("notify", "auto_deep", "emergency_deep", "erase_idle_simulators",
+                    "evict_paused_job_builds"):
             if key in data and not isinstance(data[key], bool):
                 raise ValueError("invalid boolean")
         for key in ("protect", "orphan_patterns"):
@@ -394,7 +406,10 @@ ALLOWED = [_glob_re(p) for p in [
     H(".lmstudio/models/*/*"), H(".cache/lm-studio/models/*/*"),          # модели — с согласия
     H(".cache/prisma/master/*"),                                           # движки prisma
 ] + ([SIGN_CLONES + "/*.code_sign_clone/code_sign_clone.*"] if SIGN_CLONES else [])
-  + ([CLANG_MODULE_CACHE + "/*"] if CLANG_MODULE_CACHE else [])]
+  + ([CLANG_MODULE_CACHE + "/*"] if CLANG_MODULE_CACHE else [])
+  # Остатки рендеров Remotion и трассы Instruments в $TMPDIR: только эти имена,
+  # только верхний уровень. Берёт их одно вытеснение по давлению (pressure.py).
+  + [TMPDIR + "/remotion-webpack-bundle-*", TMPDIR + "/remotion-v*-assets*", TMPDIR + "/instruments*.ktrace"]]
 
 # Контекст сессий и чужие данные. Префиксы: сам путь и всё под ним.
 PROTECTED = [p for p in [
@@ -665,15 +680,22 @@ def _open_directory(path):
         raise
 
 
-def _remove_at(parent, name, expected, device, empty_only=False, nested_git_ok=False, top=True):
+def _remove_at(parent, name, expected, device, empty_only=False, nested_git_ok=False, top=True,
+               recent=None, deadline=None):
     """nested_git_ok — корень удаления сам пересоздаваемый кэш (disposable_cache):
     служебные git-чекауты ГЛУБЖЕ корня (SwiftPM .build/checkouts/*/.git) уходят
     вместе с ним. Прямо в корне .git не допускается никогда — это отсекает и
-    second_key, и проверка ниже на первом уровне."""
+    second_key, и проверка ниже на первом уровне.
+    recent — окно «свежей записи» (по умолчанию RECENT_WRITE; False — не проверять:
+    докачка карантина, где каталоги свежи от самого удаления). deadline — time.monotonic:
+    вышли за него — Skipped, остаток лежит до следующего раза."""
+    window = RECENT_WRITE if recent is None else recent
+    if deadline is not None and time.monotonic() > deadline:
+        raise Skipped("Вышел бюджет времени удаления")
     current = os.stat(name, dir_fd=parent, follow_symlinks=False)
     if identity(current) != expected or current.st_dev != device:
         raise Skipped("Объект заменён или находится на другом томе")
-    if current.st_uid != os.getuid() or write_time(current) > time.time() - RECENT_WRITE:
+    if current.st_uid != os.getuid() or (window is not False and write_time(current) > time.time() - window):
         raise Skipped("Владелец изменился или появилась свежая запись")
     if stat.S_ISDIR(current.st_mode):
         if empty_only:
@@ -691,9 +713,10 @@ def _remove_at(parent, name, expected, device, empty_only=False, nested_git_ok=F
                 if st.st_uid != os.getuid():
                     raise Skipped("Объект принадлежит другому пользователю")
                 # A writer resumed after last_look; retain the remaining tree.
-                if write_time(st) > time.time() - RECENT_WRITE:
+                if window is not False and write_time(st) > time.time() - window:
                     raise Skipped("Во время удаления появилась свежая запись")
-                _remove_at(fd, child, identity(st), device, nested_git_ok=nested_git_ok, top=False)
+                _remove_at(fd, child, identity(st), device, nested_git_ok=nested_git_ok, top=False,
+                           recent=recent, deadline=deadline)
         finally:
             os.close(fd)
         if identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != expected:
@@ -737,6 +760,69 @@ def remove(path, empty_only=False):
 
 
 REMOVED_NOW = []   # пути, удалённые текущим пунктом плана, — для журнала
+
+
+# --- Карантин вытеснителя (pressure.py) ----------------------------------------
+# Второй и последний путь к удалению, кроме remove(). Те же два ключа, та же
+# якорная работа с каталогами, но удаление в два шага: атомарный rename в корзину
+# на том же томе, повторная проверка снаружи, и только потом удаление из корзины.
+TRASH_DIR = os.path.join(STATE_DIR, "trash")
+
+
+def quarantine(path, entry_dir, name="item"):
+    """rename path → entry_dir/name. Только при pressure_evict=on. Возвращает identity."""
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise Refused(str(path))
+    if not permitted(path) or not second_key(path):
+        raise Refused(path)
+    if heuristic_mode("pressure_evict", load_config()) != "on":
+        raise Refused("pressure_evict выключен")
+    assert_config()
+    real_entry = os.path.realpath(entry_dir)
+    if os.path.dirname(real_entry) != os.path.realpath(TRASH_DIR):
+        raise Refused(entry_dir)
+    path = canonical(path)
+    before = os.lstat(path)
+    if before.st_uid != os.getuid():
+        raise Skipped("Объект принадлежит другому пользователю")
+    src = _open_directory(os.path.dirname(path))
+    try:
+        dst = _open_directory(real_entry)
+        try:
+            device = os.fstat(src).st_dev
+            if device != before.st_dev or os.fstat(dst).st_dev != before.st_dev:
+                raise Skipped("Корзина на другом томе — не переносим")
+            current = os.stat(os.path.basename(path), dir_fd=src, follow_symlinks=False)
+            if identity(current) != identity(before):
+                raise Skipped("Объект заменён")
+            os.rename(os.path.basename(path), name, src_dir_fd=src, dst_dir_fd=dst)
+        finally:
+            os.close(dst)
+    finally:
+        os.close(src)
+    return identity(before)
+
+
+def restore_quarantined(entry_dir, original, name="item"):
+    """Вернуть из корзины на прежнее место. False — там уже что-то есть: остаётся в корзине."""
+    if os.path.lexists(original):
+        return False
+    os.rename(os.path.join(entry_dir, name), original)
+    return True
+
+
+def purge_quarantined(entry_dir, expected, name="item", recent=None, deadline=None):
+    """Удалить из корзины. Только внутри TRASH_DIR, только объект с записанной identity."""
+    real = os.path.realpath(entry_dir)
+    if os.path.dirname(real) != os.path.realpath(TRASH_DIR):
+        raise Refused(entry_dir)
+    assert_config()
+    fd = _open_directory(real)
+    try:
+        _remove_at(fd, name, tuple(expected), os.fstat(fd).st_dev, nested_git_ok=True,
+                   recent=recent, deadline=deadline)
+    finally:
+        os.close(fd)
 
 
 def remove_each(ctx, paths):
@@ -1470,7 +1556,7 @@ class Live:
         # держат корень каждого воркtree сутками и работой не являются.
         watchers = {p[0] for p in self.procs if WATCHER_RX.search(p[3])}
         out, self.lsof_ok, self.lsof_error = snapshot_open_files()
-        names = set()
+        names = {}
         pid = None
         for line in (out or "").splitlines():
             if line.startswith("p"):
@@ -1479,8 +1565,9 @@ class Live:
                 except ValueError:
                     pid = None
             elif line.startswith("n/") and pid not in watchers:
-                names.add(line[1:])
-        self.open_set = names
+                names.setdefault(line[1:], set()).add(pid)
+        self.open_pids = names
+        self.open_set = set(names)
         self.open_sorted = sorted(names)
         self._deleted = None
         # Задачи ARM (arm run, хук сборки) и зарегистрированные сессии агентов:
@@ -1507,15 +1594,30 @@ class Live:
         i = bisect.bisect_left(self.open_sorted, prefix)
         return i < len(self.open_sorted) and self.open_sorted[i].startswith(prefix)
 
-    def cmd_mentions(self, needle):
-        if not self.ps_ok:
-            return True
+    def holders(self, path):
+        """pid тех, кто держит этот путь или что-то под ним (наблюдатели не в счёт)."""
+        p = os.path.realpath(path)
+        found = set(self.open_pids.get(p, ()))
+        prefix = p + "/"
+        i = bisect.bisect_left(self.open_sorted, prefix)
+        while i < len(self.open_sorted) and self.open_sorted[i].startswith(prefix):
+            found |= self.open_pids.get(self.open_sorted[i], set())
+            i += 1
+        return found
+
+    def mentioning(self, needle):
+        """pid процессов, в чьей команде есть этот путь (кроме своего вызова)."""
         # Команды пишут /tmp/… и /var/folders/…, а пути у нас раскрыты в /private/….
         needles = [needle] + [alias + needle[len(real):] for real, alias in
                               (("/private/tmp/", "/tmp/"), ("/private/var/", "/var/"))
                               if needle.startswith(real)]
         own = getattr(self, "own", ())
-        return any(n in p[3] for p in self.procs if p[0] not in own for n in needles)
+        return {p[0] for p in self.procs if p[0] not in own and any(n in p[3] for n in needles)}
+
+    def cmd_mentions(self, needle):
+        if not self.ps_ok:
+            return True
+        return bool(self.mentioning(needle))
 
     def cmd_matches(self, pattern):
         if not self.ps_ok:
@@ -5172,7 +5274,8 @@ def _block(ctx, item, reason):
     if not isinstance(getattr(ctx, "blocked", None), list):
         ctx.blocked = []
     ctx.blocked.append({"sweep": item.sweep, "tier": item.tier, "description": item.desc,
-                        "bytes": int(item.size or 0), "reason": str(reason)[:200]})
+                        "bytes": int(item.size or 0), "reason": str(reason)[:200],
+                        "path": item.key if isinstance(item.key, str) and item.key.startswith("/") else None})
 
 
 def apply_items(ctx, items, quiet=False):
@@ -6100,7 +6203,7 @@ def eta_to_low_h(free, rate):
 # Эвристика в режиме shadow не действует, а пишет сюда «я бы сделала X, а на деле Y».
 # По журналу видно, права ли она; режим меняет человек: config.json → heuristics.
 
-SHADOW_LOG = H("Library/Logs/diskcare-shadow.jsonl")
+SHADOW_LOG = os.environ.get("DISKCARE_SHADOW_LOG") or H("Library/Logs/diskcare-shadow.jsonl")
 SHADOW_MAX = 512 * 1024
 SHADOW_REPEAT = 30 * 60   # то же событие чаще раза в 30 минут не пишем
 
@@ -6291,11 +6394,32 @@ def blocked_summary(last, now=None):
     last = last or {}
     if now - last.get("ts_epoch", 0) > REFILL_WINDOW or (last.get("blocked_bytes") or 0) < USELESS_FREED:
         return None
+    # Пункт о пути, которого уже нет, ничего не блокирует: статус не ссылается на удалённое.
+    items = [b for b in last.get("blocked") or [] if not b.get("path") or path_state(b["path"]) != "missing"]
+    gone = len(items) != len(last.get("blocked") or [])
+    total = sum(b.get("bytes") or 0 for b in items) if gone else last["blocked_bytes"]
+    if total < USELESS_FREED:
+        return None
     reasons = {}
-    for b in last.get("blocked") or []:
+    for b in items:
         reasons[b.get("reason", "?")] = reasons.get(b.get("reason", "?"), 0) + (b.get("bytes") or 0)
-    return {"bytes": last["blocked_bytes"], "items": (last.get("blocked") or [])[:10],
+    return {"bytes": total, "items": items[:10],
             "reasons": sorted(reasons.items(), key=lambda kv: -kv[1])}
+
+
+def live_discovery(disc):
+    """Находка discover без путей, которых уже нет (нет прав / неясно — оставляем)."""
+    if not disc or not disc.get("items"):
+        return disc
+    items = [i for i in disc["items"] if path_state(i.get("path")) != "missing"]
+    if len(items) == len(disc["items"]):
+        return disc
+    gone = [i for i in disc["items"] if i not in items]
+    out = dict(disc, items=items)
+    for key, kind in (("ask_bytes", "ask"), ("unknown_bytes", "unknown")):
+        if isinstance(out.get(key), int):
+            out[key] = max(0, out[key] - sum(i.get("bytes") or 0 for i in gone if i.get("kind") == kind))
+    return out
 
 
 def advice(level, act, rate, disc=None, blocked=None, offers=None, mem=None):
@@ -6445,7 +6569,7 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None, 
     except OSError:
         total = None
     agent = os.path.exists(AGENT_PLIST)
-    disc = state.get("discovery")
+    disc = live_discovery(state.get("discovery"))
     last = state.get("last_clean")
     blocked = blocked_summary(last, now)
     head = headline(level, free, rate, act, auto=agent, disc=disc, blocked=blocked)
@@ -6481,6 +6605,7 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None, 
         "unaccounted": disc if disc and time.time() - disc.get("ts", 0) <= 12 * HOUR else None,
         "memory": mem,
         "throttle": _throttle_status(cfg),
+        "pressure": pressure_section(now),
         "attribution": current_attribution(state, now),
         "pins": {"paths": [short(p) for p in PIN_PATHS], "jobs": sorted(PIN_JOBS)},
         "files": {"status": short(STATUS), "report": short(REPORT), "log": short(LOG),
@@ -6490,6 +6615,18 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None, 
         _write_atomic(STATUS, json.dumps(status, ensure_ascii=False, indent=1))
         _write_atomic(REPORT, render_report(status))
     return status
+
+
+def pressure_section(now=None):
+    """Что пишет постоянный процесс pressure.py: только существующие пути, с отметкой «устарело»."""
+    data = _read_json(os.path.join(STATE_DIR, "pressure.json"), {})
+    if not isinstance(data, dict) or not data:
+        return None
+    now = now if now is not None else time.time()
+    data["stale"] = now - (data.get("updated_epoch") or 0) > 120
+    data["blockers"] = [b for b in data.get("blockers") or []
+                        if isinstance(b, dict) and path_state(b.get("path")) != "missing"]
+    return data
 
 
 def _throttle_status(cfg):
@@ -6529,6 +6666,9 @@ def render_report(s):
         what = ", ".join(f"{SWEEP_LABELS.get(k, k)} {fmt(v)}" for k, v in top) or "мусора не нашлось"
         lines.append(f"- последняя чистка {lc['ts']} ({lc['trigger']}, {lc['tier']}): "
                      f"{fmt(lc.get('free_before'))} → {fmt(lc.get('free_after'))}; {what}")
+        if (lc.get("returned_itself") or 0) >= USELESS_FREED:
+            lines.append(f"  - движок освободил {fmt(lc.get('freed_engine') or 0)}; "
+                         f"{fmt(lc['returned_itself'])} вернулось само (не его заслуга)")
         if lc.get("killed"):
             lines.append(f"- завершены осиротевшие процессы: {len(lc['killed'])}")
     bl = s.get("blocked")
@@ -6545,6 +6685,17 @@ def render_report(s):
         lines.append(f"- решение: {s['note']}")
     for t in s["advice"]:
         lines.append(f"- надо: {t}")
+    pr = s.get("pressure")
+    if pr:
+        lines.append(f"- вытеснитель: режим {pr.get('mode')}, освободил {fmt(pr.get('engine_freed_bytes') or 0)}, "
+                     f"вернулось само {fmt(pr.get('returned_itself_bytes') or 0)}"
+                     + (" (данные устарели)" if pr.get("stale") else ""))
+        for w in (pr.get("writers") or [])[:3]:
+            lines.append(f"  - пишет: {w}")
+        for b in (pr.get("blockers") or [])[:3]:
+            lines.append(f"  - мешает: {short(b.get('path'))} — {b.get('reason')}")
+        if pr.get("escalation"):
+            lines.append(f"  - нужен человек: {pr['escalation'].get('text')}")
     lines.append(f"- автоуборка: {'включена, раз в 5 мин' if s['auto']['installed'] else 'ВЫКЛЮЧЕНА (schedule.sh install)'}")
     return "\n".join(lines) + "\n"
 
@@ -6582,6 +6733,11 @@ def record_clean(state, ctx, results, free_after, trigger, killed):
         "free_after": free_after,
         "freed_df": (free_after - ctx.free_before) if (free_after is not None and ctx.free_before is not None) else None,
         "freed_estimate": est,
+        # freed_df — разница df, а не работа движка: 31.10 при sweeps {} он показал
+        # +4,6 ГБ от чужой ручной чистки. Прирост сверх удалённого — «вернулось само».
+        "freed_engine": est,
+        "returned_itself": max(0, (free_after - ctx.free_before) - est)
+        if (free_after is not None and ctx.free_before is not None) else None,
         "by_sweep": results,
         "killed": killed,
         "useless": useless,
@@ -6611,7 +6767,7 @@ def refresh_status(state, note=None, running=None, procs=None, jobs=None, persis
     level, eta_h = assess(state, free, rate, now)
     procs = procs if procs is not None else ps_procs()
     act = activity_snapshot(procs, jobs if jobs is not None else load_jobs())
-    head = headline(level, free, rate, act, disc=state.get("discovery"),
+    head = headline(level, free, rate, act, disc=live_discovery(state.get("discovery")),
                     blocked=blocked_summary(state.get("last_clean"), now))
     if persist:
         tip = attribution_tip(state, now) if level in ("low", "refilling", "critical") else None
@@ -6722,7 +6878,9 @@ DECISION_MAX = 3
 DECISION_FREE_GB = 30          # спрашивать, когда свободно меньше…
 DECISION_BIG = 5 * GB          # …или кандидат очень крупный
 DECLINE_REGROW = GB
-DECLINE_FORGET = 30 * DAY
+DECLINE_FORGET = 30 * DAY        # отказ человека действует столько
+DECLINE_AGENT_TTL = 2 * HOUR     # отказ агента: не блокирует надолго
+DECLINE_UNKNOWN_TTL = DAY        # старая запись без источника: кто сказал, не записано
 
 
 def load_decisions():
@@ -6732,6 +6890,28 @@ def load_decisions():
     if not isinstance(d.get("declined"), dict):
         d["declined"] = {}
     return d
+
+
+def decline_source(explicit=None):
+    """Кто отказал: human / agent. Без явного --by: окружение агента — agent, иначе human
+    (приложение и терминал человека этих переменных не задают)."""
+    if explicit in ("human", "agent"):
+        return explicit
+    env = os.environ
+    return "agent" if any(env.get(k) for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_JOB_DIR",
+                                               "CODEX_HOME", "CODEX_SANDBOX", "CODEX_THREAD_ID")) else "human"
+
+
+def decline_active(entry, now=None):
+    """Действует ли отказ. Источник и срок записаны в самой записи; у старых записей
+    (без by) срок короткий: отказ неизвестно от кого не держит место месяц."""
+    now = now if now is not None else time.time()
+    if not isinstance(entry, dict):
+        return False
+    if isinstance(entry.get("expires"), (int, float)):
+        return now < entry["expires"]
+    ttl = {"human": DECLINE_FORGET, "agent": DECLINE_AGENT_TTL}.get(entry.get("by"), DECLINE_UNKNOWN_TTL)
+    return now - entry.get("ts", 0) < ttl
 
 
 def _decision_text(item, idle):
@@ -6801,10 +6981,19 @@ def scan_decisions(free, now=None, ctx=None):
     MEASURED_IDENTITIES.clear()
     items = [i for i in collect(ctx, only=ASK_SWEEPS, quiet=True) if i.tier == "ask" and i.target]
     d = load_decisions()
-    declined = {p: v for p, v in d["declined"].items() if now - v.get("ts", 0) < DECLINE_FORGET}
+    declined = {p: v for p, v in d["declined"].items() if decline_active(v, now)}
     old = {x["path"]: x for x in d["pending"] if x.get("expires", 0) > now and not is_memory_decision(x)}
+    # Вытеснитель включён: пересобираемое уходит само, человека о нём не спрашиваем.
+    # Сборки задач на паузе — только если разрешены; воркtree и симуляторы — как раньше.
+    auto = set()
+    if heuristic_mode("pressure_evict", config()) == "on":
+        auto = {"derived_ask", "tmp_builds_ask"}
+        if config().get("evict_paused_job_builds") is True:
+            auto.add("jobs_cache_ask")
     pending, new = [], []
     for it in sorted(items, key=lambda i: -i.size):
+        if it.sweep in auto:
+            continue
         path = canonical(it.target)
         ident = MEASURED_IDENTITIES.get(path)
         if ident is None:
@@ -6836,8 +7025,7 @@ def scan_decisions(free, now=None, ctx=None):
         # Поиск шёл до минуты: вопросы о памяти и ответы, пришедшие за это время, не стирать.
         mem = [x for x in fresh["pending"] if is_memory_decision(x) and x.get("expires", 0) > now]
         fresh["pending"] = mem + pending
-        fresh["declined"] = {p: v for p, v in fresh["declined"].items()
-                             if now - v.get("ts", 0) < DECLINE_FORGET}
+        fresh["declined"] = {p: v for p, v in fresh["declined"].items() if decline_active(v, now)}
     update_decisions(merge)
     return new
 
@@ -6869,8 +7057,9 @@ def decisions_ui_alive():
         return False
 
 
-def answer_decision(decision_id, approve, wait=90):
-    """Ответ человека. Возвращает словарь для DiskPulse."""
+def answer_decision(decision_id, approve, wait=90, by=None):
+    """Ответ на вопрос. by — кто отказал (human / agent; см. decline_source).
+    Возвращает словарь для DiskPulse."""
     d = load_decisions()
     x = next((p for p in d["pending"] if p.get("id") == decision_id), None)
     if x is None:
@@ -6882,11 +7071,15 @@ def answer_decision(decision_id, approve, wait=90):
     def forget(fresh):
         fresh["pending"] = [p for p in fresh["pending"] if p.get("id") != decision_id]
         if not approve:
-            fresh["declined"][x["path"]] = {"ts": int(now), "bytes": x["bytes"], "identity": x["identity"]}
+            ttl = DECLINE_AGENT_TTL if who == "agent" else DECLINE_FORGET
+            fresh["declined"][x["path"]] = {"ts": int(now), "bytes": x["bytes"], "identity": x["identity"],
+                                            "by": who, "expires": int(now + ttl)}
+    who = decline_source(by)
     if not approve:
         update_decisions(forget)
-        journal_note(x, "оставлено по решению человека")
-        return {"ok": True, "kept": x["short"]}
+        journal_note(x, "оставлено по решению человека" if who == "human"
+                     else f"оставлено по ответу агента на {DECLINE_AGENT_TTL // HOUR} ч")
+        return {"ok": True, "kept": x["short"], "by": who}
     if now > x.get("expires", 0):
         update_decisions(forget)
         raise Refused("Решение устарело — движок проверит и спросит заново")
@@ -6918,6 +7111,42 @@ def answer_decision(decision_id, approve, wait=90):
         return out
     why = next((s.split(": ", 1)[-1] for s in ctx.skipped + ctx.failed), None)
     return {"ok": False, "reason": why or "объект изменился или занят — не удалён", "path": x["short"]}
+
+
+def journal_pressure(event, meta, why):
+    """Что сделал вытеснитель: строка в журнал удалённого (что, откуда, сколько, почему, кем)."""
+    if event not in ("removed", "restored", "held"):
+        return
+    os.makedirs(os.path.dirname(REMOVED_LOG), exist_ok=True)
+    rec = {"ts": dt.datetime.now().isoformat(timespec="seconds"), "trigger": "pressure",
+           "sweep": "pressure_" + str(meta.get("kind")), "tier": "auto", "event": event, "why": why,
+           "bytes": meta.get("bytes"), "approved": False, "n_paths": 1, "paths": [short(meta.get("orig"))],
+           "idle_s": meta.get("idle_s"), "task_tier": meta.get("tier"), "job": meta.get("job"),
+           "free_before": meta.get("free_before")}
+    with open(REMOVED_LOG, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def record_pressure(report):
+    """Крупное вытеснение попадает в историю статуса под своим именем, а не как чистка."""
+    def change(state):
+        hist = state.get("history", [])
+        total = sum(r.get("bytes") or 0 for r in report.get("removed") or [])
+        hist.append({"ts": dt.datetime.now().isoformat(timespec="seconds"), "trigger": "pressure", "tier": "auto",
+                     "free_before": report.get("free_before"), "free_after": report.get("free_after"),
+                     "freed_estimate": total, "freed_df": None, "completed_items": len(report.get("removed") or []),
+                     "blocked_bytes": 0, "skipped": [], "failed": []})
+        state["history"] = hist[-30:]
+    lock = Lock()
+    if not lock.acquire():
+        return False   # идёт большая чистка: история подождёт, журнал удалённого уже записан
+    try:
+        state = load_state()
+        change(state)
+        save_state(state)
+        return True
+    finally:
+        lock.release()
 
 
 def journal_note(x, why):
@@ -10273,7 +10502,18 @@ THROTTLE_RESUME_GB = 8
 # Корень сборки — по первому слову команды (путь к инструменту), а не по любому
 # упоминанию: «zsh -c 'xcodebuild …'» корнем не считается, его потомок xcodebuild — да.
 THROTTLE_ROOT_RX = re.compile(
-    r"^(?:/Applications/[^/]+\.app/\S*/|[^\s]*/)?(?:(xcodebuild|swift-build|swift-test)(?:\s|$)|(cargo)\s+(?:build|test)\b)")
+    r"^(?:/Applications/[^/]+\.app/\S*/|[^\s]*/)?(?:(xcodebuild|swift-build|swift-test)(?:\s|$)"
+    r"|(cargo)\s+(?:build|test)\b|(swift)\s+(?:build|test)(?:\s|$))")
+# По прогнозу: до нуля меньше 10 мин при запасе ниже 12 ГБ — не ждать порога 4 ГБ.
+THROTTLE_ETA_S = 10 * 60
+THROTTLE_ETA_GB = 12
+THROTTLE_RESUME_ETA_S = 30 * 60    # продолжать, только если при падении до нуля дальше этого
+THROTTLE_MIN_HOLD = 60             # с: меньше не держим — иначе пауза и продолжение дёргаются
+# Последнюю работающую сборку — только у самого нуля: остановка лучше ENOSPC посреди
+# сборки. Держим не дольше THROTTLE_MAX_HOLD_LAST: дальше решает сам человек.
+THROTTLE_LAST_GB = 1
+THROTTLE_LAST_ETA_S = 5 * 60
+THROTTLE_MAX_HOLD_LAST = 20 * 60
 _APP_RX = re.compile(r"\.app/Contents/MacOS/")
 
 
@@ -10333,7 +10573,7 @@ def _throttle_signal(pid, sig):
 
 def _build_name(cmd):
     m = THROTTLE_ROOT_RX.match(cmd)
-    tool = (m.group(1) or "cargo") if m else cmd.split()[0].rsplit("/", 1)[-1]
+    tool = (m.group(1) or m.group(2) or "swift") if m else cmd.split()[0].rsplit("/", 1)[-1]
     sch = re.search(r"\s-scheme\s+(\"[^\"]+\"|'[^']+'|\S+)", cmd)
     return tool + (" " + sch.group(1).strip("\"'") if sch else "")
 
@@ -10411,9 +10651,10 @@ def _resume_entry(e, act):
     return done
 
 
-def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None):
+def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=None):
     """Один проход очереди сборок. act=False — только сказать, что было бы сделано.
-    Возвращает {"action": None|"pause"|"resume", ...}."""
+    eta_s — секунд до нуля по скорости падения (None — не падает или неизвестно).
+    Возвращает {"action": None|"pause"|"resume", "skip": почему не приостановили, ...}."""
     import fcntl
     cfg = cfg if cfg is not None else config()
     now = now if now is not None else time.time()
@@ -10441,6 +10682,7 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None):
                 time.sleep(0.05)
         entries = load_throttle()
         if not enabled and not entries:
+            report["skip"] = "выключено"
             return report
         procs = procs if procs is not None else throttle_procs()
         if procs is None:
@@ -10467,14 +10709,34 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None):
         report["builds"] = [{"pid": r["pid"], "name": _build_name(r["cmd"]), "etime": r["etime"],
                              "stopped": r["stopped"], "queued": r["pid"] in mine} for r in roots]
         title = None
-        if entries and (not enabled or (free is not None and free >= resume_gb * GB) or not running):
+        falling_fast = eta_s is not None and eta_s < THROTTLE_RESUME_ETA_S
+        # Минимальная выдержка — только в режиме прогноза (постоянный процесс, частые проходы).
+        held = eta_s is None or any(now - e.get("ts", 0) >= THROTTLE_MIN_HOLD for e in entries)
+        near_zero = free is not None and free < THROTTLE_LAST_GB * GB
+        overdue = any(now - e.get("ts", 0) >= THROTTLE_MAX_HOLD_LAST for e in entries)
+        may_resume = (not enabled
+                      or (free is not None and free >= resume_gb * GB and not falling_fast and held)
+                      or (not running and (not near_zero or overdue)))
+        by_level = free is not None and free < pause_gb * GB
+        by_eta = free is not None and eta_s is not None and eta_s < THROTTLE_ETA_S and free < THROTTLE_ETA_GB * GB
+        last_one = free is not None and eta_s is not None and free < THROTTLE_LAST_GB * GB and eta_s < THROTTLE_LAST_ETA_S
+        need_pause = enabled and (by_level or by_eta)
+        if not enabled:
+            report["skip"] = "выключено"
+        elif not need_pause and not last_one:
+            report["skip"] = "места хватает"
+        elif not running:
+            report["skip"] = "работающих сборок нет"
+        elif len(running) < 2 and not last_one:
+            report["skip"] = "одна сборка: последнюю не останавливаем"
+        if entries and may_resume:
             e = min(entries, key=lambda x: float(x.get("start") or 0))
             pids = _resume_entry(e, act)
             entries = [x for x in entries if x is not e]
             report.update(action="resume", target={"pid": e["pid"], "name": e.get("name"), "pids": pids})
             title = (f"Сборка {e.get('name')} продолжена",
                      f"свободно {fmt(free)}" if running else f"свободно {fmt(free)}, других сборок нет")
-        elif enabled and free is not None and free < pause_gb * GB and len(running) >= 2:
+        elif enabled and running and ((need_pause and len(running) >= 2) or last_one):
             r = min(running, key=lambda x: (x["etime"], -x["pid"]))   # самая молодая
             start = proc_start(r["pid"])
             if start:
@@ -10511,6 +10773,11 @@ def throttle_safe():
     (DISKCARE_NO_THROTTLE) живым сборкам сигналов не шлют."""
     if os.environ.get("DISKCARE_NO_THROTTLE"):
         return None
+    # Постоянный процесс жив и действует сам: у него есть прогноз, у этого тика нет —
+    # иначе тик раз в 5 мин продолжал бы то, что процесс приостановил по прогнозу.
+    p = pressure_section()
+    if p and not p.get("stale") and p.get("mode") == "on":
+        return None
     try:
         return throttle_tick(act=True)
     except Exception:
@@ -10542,7 +10809,13 @@ def throttle_lines(rep):
 def main():
     global DRY_RUN, ASK_PATHS
     ap = argparse.ArgumentParser(description="Аудит и безопасная чистка диска.")
-    ap.add_argument("cmd", choices=["audit", "plan", "clean", "hook", "scheduled", "watch", "status",
+    ap.add_argument("--by", choices=["human", "agent"], help="decide: кто отвечает (иначе по окружению)")
+    ap.add_argument("--daemon", action="store_true", help="pressure: постоянный процесс (его запускает launchd)")
+    ap.add_argument("--once", action="store_true", help="pressure: один проход решений и выход")
+    ap.add_argument("--shadow-report", action="store_true", help="pressure: сводка теневого журнала")
+    ap.add_argument("--task-end", action="store_true", help="pressure: хук конца задачи (JSON на stdin)")
+    ap.add_argument("--snippet", action="store_true", help="pressure: фрагмент настроек для хука конца задачи")
+    ap.add_argument("cmd", choices=["pressure", "audit", "plan", "clean", "hook", "scheduled", "watch", "status",
                                     "configure", "terminate", "guard", "discover", "history",
                                     "decisions", "decide", "memory", "throttle", "sessions", "session",
                                     "restore"])
@@ -10656,11 +10929,14 @@ def main():
             if not pending:
                 print("решений не ждёт ничего")
         return
+    if args.cmd == "pressure":
+        import pressure as _pressure
+        sys.exit(_pressure.cli(sys.modules[__name__], args))
     if args.cmd == "decide":
         if not args.id or args.approve == args.decline:
             ap.error("decide needs --id and exactly one of --approve / --decline")
         try:
-            result = answer_decision(args.id, args.approve)
+            result = answer_decision(args.id, args.approve, by=args.by)
         except Refused as exc:
             result = {"ok": False, "reason": str(exc)}
         print(json.dumps(result, ensure_ascii=False))

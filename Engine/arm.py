@@ -1844,6 +1844,7 @@ USAGE = """usage: arm.py <command> [options]
   cancel ID              cancel a queued task, or SIGTERM a running managed task
   session register --agent NAME [--cwd D] [--pid P] [--ttl S] [--path P]... | heartbeat ID | end ID
   hook                   Claude Code / Codex hook handler (JSON on stdin)
+  task-end-snippet       print a settings fragment: drop a worktree's build when its task ends
   mcp                    MCP server on stdio
   integrate claude|codex [--print|--apply|--disconnect]
   agents [--json]        is each agent connected, working, or (Codex) waiting for approval
@@ -1941,6 +1942,14 @@ def main(argv=None):
             session_end(rest[0])
             return 0
         raise SystemExit("session register|heartbeat ID|end ID")
+    if cmd == "task-end-snippet":
+        # Фрагмент для настроек агента: уборка своей сборки в конце задачи (pressure.py).
+        # ARM сам настройки здесь не меняет: фрагмент вставляет человек.
+        import json as _json
+        command = f"/usr/bin/python3 {_shellquote(os.path.join(_HERE, 'diskcare.py'))} pressure --task-end"
+        entry = [{"hooks": [{"type": "command", "command": command, "timeout": 90}]}]
+        print(_json.dumps({"hooks": {"SessionEnd": entry, "SubagentStop": entry}}, indent=2))
+        return 0
     if cmd == "hook":
         try:
             code, out, err = hook(sys.stdin.read())
