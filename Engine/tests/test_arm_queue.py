@@ -264,6 +264,20 @@ with open(arm.CONFIG_FILE, "w") as fh:
     json.dump(dict(c2, guard_gb=5), fh)
 code, _, err = arm.hook(hook_in("s3"), sleep=lambda s: None)
 check("on: вместо мгновенного отказа — ожидание и понятный красный", code == 2 and "красный" in err)
+check("on + вытеснение в shadow: красный не обещает, что место расчищается",
+      "расчищается" not in err and "сам движок место не освобождает" in err)
+with open(arm.ENGINE_CONFIG, "w") as fh:
+    json.dump({"heuristics": {"arm_disk_queue": "on", "pressure_evict": "on"}}, fh)
+check("pressure_evict=on: красный говорит, что движок освобождает место",
+      "движок освобождает место" in arm.red_text({"label": "swift build"}, {"position": 1, "reason": "мало"}, 5))
+with open(arm.ENGINE_CONFIG, "w") as fh:
+    json.dump({"heuristics": {"arm_disk_queue": "on", "pressure_crisis": "on"}}, fh)
+check("pressure_crisis=on: тоже освобождает", "движок освобождает место" in arm.red_text({}, {}, 5))
+with open(arm.ENGINE_CONFIG, "w") as fh:
+    json.dump({"heuristics": {"arm_disk_queue": "on", "ask_live_builds": "off"}}, fh)
+t = arm.red_text({}, {}, 5)
+check("всё в shadow и вопросы выключены: про вопрос человеку не говорит",
+      "не освобождает" in t and "вопрос" not in t and "расчищается" not in t)
 reset("off", free=3)
 with open(arm.CONFIG_FILE, "w") as fh:
     json.dump(dict(c2, guard_gb=0), fh)

@@ -1517,9 +1517,33 @@ def park_ticket(ticket, gate, cfg, now=None):
     return data
 
 
-def red_text(ticket, gate, wait_s):
+def engine_modes():
+    """Режимы движка, от которых зависит, освобождает ли кто-то место, пока агент ждёт."""
+    defaults = {"pressure_evict": "shadow", "pressure_crisis": "shadow", "ask_live_builds": "on"}
+    try:
+        with open(ENGINE_CONFIG, encoding="utf-8") as fh:
+            h = (json.load(fh) or {}).get("heuristics") or {}
+    except (OSError, ValueError, AttributeError):
+        h = {}
+    return {k: (h.get(k) if h.get(k) in ("off", "shadow", "on") else v) for k, v in defaults.items()}
+
+
+def clearing_text(modes=None):
+    """Что на самом деле происходит с местом, пока агент ждёт. В shadow движок ничего не удаляет —
+    так и говорим, а не «место расчищается»."""
+    m = modes or engine_modes()
+    if "on" in (m["pressure_evict"], m["pressure_crisis"]):
+        return "движок освобождает место от простаивающих сборок"
+    if m["ask_live_builds"] == "on":
+        return ("сам движок место не освобождает (режим наблюдения); место появится, когда закончатся"
+                " другие сборки или человек разрешит удалить простаивающие сборки — вопрос ему задаётся")
+    return ("сам движок место не освобождает (режим наблюдения); место появится, когда закончатся"
+            " другие сборки или его освободит человек")
+
+
+def red_text(ticket, gate, wait_s, modes=None):
     return (f"ARM: красный свет, «{ticket.get('label')}» не запущена. Вы {gate.get('position')}-й в очереди на диск. "
-            f"Причина: {gate.get('reason')}. Подождали {wait_s:.0f} с, место расчищается. Ничего делать не нужно: "
+            f"Причина: {gate.get('reason')}. Подождали {wait_s:.0f} с; {clearing_text(modes)}. Ничего делать не нужно: "
             f"повторите эту же команду, номер сохранён на {int(max(0, ticket.get('parked_for', 900)) // 60)} мин. "
             f"Уборку сами не запускайте и в цикле df не ждите. Подробно: arm.py why {ticket.get('queue_id') or ticket.get('id')}")
 
