@@ -82,6 +82,27 @@ public struct DiskCareStatus: Decodable, Sendable {
     public let updated_epoch: Double
     /// Оперативная память (`diskcare.py memory`); в status.json старых версий её нет.
     public var memory: MemoryStatus? = nil
+    /// Сводка кризиса места (heuristics.crisis_explain): есть, только пока места мало и оно тает.
+    public var crisis_explain: CrisisExplain? = nil
+    /// Очередь сборок: что стоит на паузе, почему и когда продолжится.
+    public var throttle: ThrottleStatus? = nil
+}
+
+/// Секция `crisis_explain` в status.json: текст движка по-русски, по строке на факт.
+public struct CrisisExplain: Decodable, Sendable {
+    public let headline: String
+    public let lines: [String]
+}
+
+/// Секция `throttle` в status.json (только то, что показывает DiskPulse).
+public struct ThrottleStatus: Decodable, Sendable {
+    public struct Paused: Decodable, Sendable, Identifiable {
+        public var id: Int { pid }
+        public let pid: Int
+        public var name: String? = nil
+        public var text: String? = nil
+    }
+    public var paused: [Paused]? = nil
 }
 
 /// Секция `memory` в status.json: уровень, своп, прогноз, кто ест память.
@@ -138,6 +159,9 @@ public struct DiskDecision: Decodable, Sendable, Identifiable, Equatable {
 
     /// Вопрос о памяти: согласие закрывает программу или выключает устройство, а не удаляет файлы.
     public var isMemory: Bool { sweep.hasPrefix("mem_") }
+
+    /// Пауза или продолжение сборки: согласие шлёт SIGSTOP/SIGCONT через очередь движка, файлы не трогаются.
+    public var isBuild: Bool { sweep.hasPrefix("build_") }
 
     public var isFresh: Bool { expires > Date().timeIntervalSince1970 }
 }

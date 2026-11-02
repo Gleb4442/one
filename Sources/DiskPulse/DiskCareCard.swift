@@ -16,6 +16,7 @@ struct DiskCareCard: View {
                     .foregroundColor(.dpSignal)
             } else {
                 header
+                crisisBlock
                 memoryLine
                 adviceList
                 orphanList
@@ -58,6 +59,44 @@ struct DiskCareCard: View {
             .toggleStyle(PulseSwitchStyle(compact: true))
             .labelsHidden()
             .help(L("Фоновая уборка раз в 5 минут через launchd — работает и при закрытом DiskPulse, без токенов"))
+        }
+    }
+
+    /// Место кончается: сводка движка (сколько, как быстро, кто пишет, своп, что уже сделано)
+    /// и что стоит на паузе. Кнопки паузы приходят панелью решений; здесь только объяснение.
+    /// Текст движка — по-русски.
+    @ViewBuilder
+    private var crisisBlock: some View {
+        let crisis = care.status?.crisis_explain
+        let paused = (care.status?.throttle?.paused ?? []).compactMap(\.text)
+        if crisis != nil || !paused.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L("МЕСТО КОНЧАЕТСЯ"))
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .tracking(0.6)
+                    .foregroundColor(.dpSignal)
+                if let crisis {
+                    ForEach(Array(crisis.lines.enumerated()), id: \.offset) { index, line in
+                        Text(line)
+                            .font(.system(size: index == 0 ? 11 : 10.5, weight: index == 0 ? .semibold : .regular))
+                            .foregroundColor(index == 0 ? .primary : .secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    ForEach(Array(paused.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .textSelection(.enabled)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.dpRaised.opacity(0.6))
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
     }
 

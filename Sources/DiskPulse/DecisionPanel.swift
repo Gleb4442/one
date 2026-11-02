@@ -14,6 +14,10 @@ import Combine
 // Вопросы о памяти (sweep mem_*) идут той же панелью: «Закрыть» программу как ⌘Q,
 // «Выключить» симулятор, «Остановить» Docker. Движок перепроверяет, что это тот же
 // процесс (время старта) или то же устройство, и только тогда действует.
+//
+// Вопросы о сборках (sweep build_*) — когда место кончается: «Поставить на паузу» /
+// «Продолжить». Движок шлёт SIGSTOP/SIGCONT дереву процессов той же сборки (pid +
+// время старта + команда); ничего не удаляется и не завершается.
 
 enum DecisionState: Equatable {
     case ask
@@ -121,6 +125,8 @@ struct DecisionCard: View {
         case "mem_quit": return "memorychip"
         case "mem_sim": return "iphone"
         case "mem_docker": return "shippingbox.circle"
+        case "build_pause": return "pause.circle"
+        case "build_resume": return "play.circle"
         default: return "folder.badge.questionmark"
         }
     }
@@ -133,6 +139,8 @@ struct DecisionCard: View {
         case "mem_quit": return L("Закрыть «\(d.short)»?", language: language)
         case "mem_sim": return L("Выключить симулятор «\(d.short)»?", language: language)
         case "mem_docker": return L("Остановить Docker?", language: language)
+        case "build_pause": return L("Поставить сборку на паузу?", language: language)
+        case "build_resume": return L("Продолжить сборку?", language: language)
         case "tmp_ask": return L("Удалить временную папку?", language: language)
         case "caches_ask": return L("Удалить кэш приложения?", language: language)
         case "derived_ask": return L("Удалить сборку Xcode?", language: language)
@@ -147,6 +155,7 @@ struct DecisionCard: View {
     static func explain(_ d: DiskDecision, language: InterfaceLanguage = .current) -> String {
         if language == .russian { return d.explain }
         if d.isMemory { return L("Занимает ≈\(size(d.bytes, language: language)) памяти.", language: language) }
+        if d.isBuild { return L("На диске почти не осталось места, а сборка продолжает писать.", language: language) }
         let days = max(1, d.idle_s / 86_400)
         return d.idle_s >= 86_400
             ? L("Занимает \(size(d.bytes, language: language)), не использовалось \(days) дн.", language: language)
@@ -155,6 +164,9 @@ struct DecisionCard: View {
 
     static func safe(_ d: DiskDecision, language: InterfaceLanguage = .current) -> String {
         if language == .russian { return d.safe }
+        if d.isBuild {
+            return L("Процессы сборки замрут: ничего не удаляется и не завершается. DiskPulse продолжит её сам, когда место освободится.", language: language)
+        }
         return d.isMemory
             ? L("Перед действием DiskPulse проверит, что это та же программа; иначе ничего не тронет.", language: language)
             : L("Перед удалением DiskPulse всё перепроверит; если объект изменился, ничего не тронет. Удаляется навсегда.", language: language)
@@ -176,15 +188,15 @@ struct DecisionCard: View {
         switch state {
         case .ask:
             HStack(spacing: 8) {
-                Button(L("Оставить"), action: onKeep)
+                Button(decision.isBuild ? L("Не трогать") : L("Оставить"), action: onKeep)
                     .buttonStyle(PulseButtonStyle(prominent: false, height: 32))
-                Button(Self.verb(decision) + " · " + Self.size(decision.bytes), action: onDelete)
+                Button(Self.verb(decision) + (decision.isBuild ? "" : " · " + Self.size(decision.bytes)), action: onDelete)
                     .buttonStyle(PulseButtonStyle(prominent: true, height: 32))
             }
         case .working:
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text(decision.isMemory ? L("Проверяю ещё раз…") : L("Проверяю ещё раз и удаляю…"))
+                Text(decision.isMemory || decision.isBuild ? L("Проверяю ещё раз…") : L("Проверяю ещё раз и удаляю…"))
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
             }
@@ -343,7 +355,16 @@ final class DecisionPresenter {
         render()
         care.answer(decision, delete: true) { [weak self] reply in
             guard let self, self.current?.id == decision.id else { return }
-            if reply.ok, decision.isMemory {
+            if reply.ok, decision.isBuild {
+                self.state = .done(InterfaceLanguage.current == .russian ? (reply.reason ?? L("Готово")) : L("Готово"))
+                self.render()
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    guard let self, self.current?.id == decision.id else { return }
+                    self.hide()
+                    self.update(self.care.decisions)
+                }
+            } else if reply.ok, decision.isMemory {
                 self.state = .done(reply.reason.map(localizedDiagnostic)
                                    ?? L("Готово — вернётся ≈\(DecisionCard.size(reply.freed ?? decision.bytes)) памяти"))
                 self.render()
@@ -364,7 +385,7 @@ final class DecisionPresenter {
                 }
             } else {
                 let why = reply.reason.map(localizedDiagnostic) ?? L("движок отказал")
-                self.state = .failed(decision.isMemory ? L("Не сделано: \(why). Ничего не тронуто.")
+                self.state = .failed(decision.isMemory || decision.isBuild ? L("Не сделано: \(why). Ничего не тронуто.")
                                                        : L("Не удалено: \(why). Ничего не тронуто."))
                 self.render()
             }
