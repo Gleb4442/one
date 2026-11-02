@@ -4,54 +4,74 @@ import AppKit
 /// Overview is for decisions; preferences live on their own page.
 struct ManagementView: View {
     @ObservedObject var monitor: DiskMonitor
+    /// 0 — обзор, 2 — очистка (та же панель, встроенная), 1 — настройки.
     @State private var selectedPage = 0
-    @State private var showQuickActions = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var scheme
+    @State private var confirmShown = false
 
     var body: some View {
         LocalizedRoot {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack {
-                    Text(L("Управление диском"))
-                        .font(.system(size: 24, weight: .semibold))
-                    Spacer()
-                    Button {
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
-                            selectedPage = 0
-                            showQuickActions.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text(L("Быстрые действия"))
-                            Image(systemName: showQuickActions ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 10, weight: .semibold))
+            content
+                .blur(radius: confirmShown && !reduceTransparency ? 18 : 0)
+                .onPreferenceChange(ConfirmShownKey.self) { confirmShown = $0 }
+                .overlayPreferenceValue(ConfirmOverlayKey.self) { item in
+                    ZStack {
+                        if let item {
+                            ConfirmBackdrop(onDismiss: item.dismiss) { item.content }
                         }
                     }
-                    .buttonStyle(PulseButtonStyle(prominent: showQuickActions, height: 36, expand: false))
-                    .accessibilityValue(showQuickActions ? L("Быстрые действия") : L("Обзор диска"))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: item)
                 }
-                pageNavigation
+        }
+    }
 
-                if showQuickActions {
-                    ScrollView {
-                        ContentView(monitor: monitor, onClose: { showQuickActions = false }, isEmbedded: true)
-                            .frame(maxWidth: .infinity)
-                    }
-                } else {
-                    ScrollView {
-                        if selectedPage == 0 {
-                            overview
-                        } else {
-                            SettingsView(care: monitor.care)
-                                .frame(maxWidth: .infinity)
-                        }
-                    }
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .center, spacing: 16) {
+                Text(L("Управление диском"))
+                    .font(.system(size: 22, weight: .semibold))
+                Spacer(minLength: 12)
+                PulseSegmented(items: [
+                    .init(id: 0, title: L("Обзор диска")),
+                    .init(id: 2, title: L("Очистка")),
+                    .init(id: 1, title: L("Настройки")),
+                ], selection: $selectedPage, height: 30, fontSize: 12.5)
+                .frame(width: 360)
+            }
+
+            ScrollView {
+                switch selectedPage {
+                case 2:
+                    ContentView(monitor: monitor, onClose: { selectedPage = 0 }, isEmbedded: true)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .pulseSurface(radius: 18)
+                case 1:
+                    SettingsView(care: monitor.care, standalone: false)
+                        .frame(maxWidth: .infinity)
+                default:
+                    overview
                 }
             }
-            .padding(24)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(Color.dpWindow.ignoresSafeArea())
-            .background(ManagementWindowAppearance())
+            .scrollIndicators(.never)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(windowGlass.ignoresSafeArea())
+        .background(ManagementWindowAppearance())
+    }
+
+    /// Окно как панель: стекло рабочего стола под лёгким оттенком.
+    private var windowGlass: some View {
+        ZStack {
+            if !reduceTransparency && ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] == nil {
+                VisualEffectView(material: .underWindowBackground, blendingMode: .behindWindow)
+                Color.dpWindow.opacity(scheme == .dark ? 0.55 : 0.5)
+            } else {
+                Color.dpWindow
+            }
         }
     }
 
@@ -92,7 +112,7 @@ struct ManagementView: View {
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Button(L("Перейти к очистке")) {
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { showQuickActions = true }
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { selectedPage = 2 }
                     }
                     .buttonStyle(PulseButtonStyle(prominent: true, height: 30, expand: false))
                 }
@@ -151,35 +171,6 @@ struct ManagementView: View {
         .padding(.bottom, 4)
     }
 
-    private var pageNavigation: some View {
-        HStack(spacing: 24) {
-            pageTab("Обзор диска", page: 0)
-            pageTab("Настройки", page: 1)
-            Spacer(minLength: 0)
-        }
-        .overlay(alignment: .bottom) { Rectangle().fill(.primary.opacity(0.08)).frame(height: 1) }
-    }
-
-    private func pageTab(_ title: PulseString, page: Int) -> some View {
-        let selected = selectedPage == page
-        return Button {
-            selectedPage = page
-            showQuickActions = false
-        } label: {
-            VStack(spacing: 12) {
-                Text(L(title))
-                    .font(.system(size: 14, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? Color.primary : .secondary)
-                    .padding(.horizontal, 3)
-                Capsule().fill(selected ? Color.dpInk : .clear).frame(height: 3)
-            }
-            .padding(.top, 6)
-            .fixedSize(horizontal: true, vertical: false)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? [.isSelected] : [])
-    }
 }
 
 /// Keep macOS window controls and title-bar dragging, with the app's own surface
@@ -196,7 +187,9 @@ private struct ManagementWindowAppearance: NSViewRepresentable {
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
-            window.backgroundColor = NSColor(Color.dpWindow)
+            // Стекло под окном: фон рисует ManagementView (или сплошной цвет при «Уменьшить прозрачность»).
+            window.isOpaque = false
+            window.backgroundColor = .clear
         }
     }
 }

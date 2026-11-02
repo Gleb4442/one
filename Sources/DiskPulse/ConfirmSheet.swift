@@ -11,6 +11,8 @@ struct ConfirmSheet: View {
     var onShowPlan: () -> Void = {}
     var onCancel: () -> Void
     var onConfirm: () -> Void
+    /// false — без листа: текст лежит прямо на размытом затемнении (ConfirmBackdrop).
+    var framed = true
 
     @Environment(\.colorScheme) private var scheme
 
@@ -19,16 +21,6 @@ struct ConfirmSheet: View {
             header
 
             if action.requiresPlan {
-                if isPlanning {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(plan == nil ? L("Проверяем кандидатов…") : L("Перепроверяем план…"))
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 6)
-                }
                 if let planError {
                     Text(planError)
                         .font(.system(size: 11))
@@ -152,27 +144,32 @@ struct ConfirmSheet: View {
                 Button(L("Отмена"), action: onCancel)
                     .buttonStyle(PulseButtonStyle(prominent: false, height: 32, expand: true))
                     .keyboardShortcut(.cancelAction)
-                Button(confirmTitle, action: onConfirm)
-                    .buttonStyle(PulseButtonStyle(prominent: true, height: 32, expand: true))
+                // Пока план составляется, работу показывает сама кнопка — других значков нет.
+                Button(isPlanning ? planningTitle : confirmTitle, action: onConfirm)
+                    .buttonStyle(PulseButtonStyle(prominent: true, height: 32, expand: true, busy: isPlanning))
                     .keyboardShortcut(.defaultAction)
                     .disabled(action.requiresPlan && (isPlanning || plan?.isFresh != true || plan?.items.isEmpty != false || planError != nil))
             }
             .padding(.top, 2)
             }
         }
-        .padding(20)
-        .frame(width: 360)
+        .padding(framed ? 20 : 0)
+        .frame(width: framed ? 360 : 340)
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(Color.dpSheet)
+                .fill(framed ? Color.dpSheet : Color.clear)
         )
-        .shadow(color: Color.black.opacity(scheme == .dark ? 0.35 : 0.12), radius: 14, y: 4)
+        .shadow(color: Color.black.opacity(framed ? (scheme == .dark ? 0.35 : 0.12) : 0), radius: 14, y: 4)
 
     }
 
     /// План готов и пуст: всё, что можно удалить без вопросов, уже удалено.
     private var planIsEmpty: Bool {
         action.requiresPlan && !isPlanning && planError == nil && plan?.items.isEmpty == true
+    }
+
+    private var planningTitle: String {
+        plan == nil ? L("Проверяем кандидатов…") : L("Перепроверяем план…")
     }
 
     /// «Почистить · ≈2,1 ГБ» — сумма прямо на кнопке, как в вопросе «Удалить · 2,1 ГБ».
@@ -219,10 +216,6 @@ struct ConfirmSheet: View {
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-            }
-            if isPlanning {
-                Spacer(minLength: 0)
-                PulseActivityIndicator(size: 18)
             }
             Spacer(minLength: 0)
         }
@@ -273,4 +266,53 @@ struct ConfirmSheet: View {
         guard !parts.isEmpty else { return nil }
         return L("Сейчас работают: ") + parts.joined(separator: ", ") + L(" — их файлы заняты, уборка их обойдёт.")
     }
+}
+
+
+/// Подложка под окном подтверждения: без листа и рамки — всё за ним размыто и затемнено.
+/// Клик мимо закрывает окно.
+struct ConfirmBackdrop<Content: View>: View {
+    var onDismiss: () -> Void
+    @ViewBuilder var content: Content
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        ZStack {
+            // Само содержимое за окном размывает тот, кто его показывает (.blur) —
+            // системная подложка внутри окна SwiftUI-вид не размывает.
+            ZStack {
+                Color.dpSheet.opacity(scheme == .dark ? 0.42 : 0.5)
+                Color.black.opacity(scheme == .dark ? 0.22 : 0.03)
+            }
+            .ignoresSafeArea()
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onDismiss)
+            .transition(.opacity)
+
+            content
+                .transition(.opacity.combined(with: .scale(scale: 0.98)))
+        }
+    }
+}
+
+/// Окно подтверждения из встроенного вида поднимается наверх, чтобы размыть всё окно приложения,
+/// а не только прокручиваемую страницу.
+struct ConfirmOverlayItem: Equatable {
+    let id: String
+    let content: AnyView
+    let dismiss: () -> Void
+    static func == (a: Self, b: Self) -> Bool { a.id == b.id }
+}
+
+struct ConfirmOverlayKey: PreferenceKey {
+    static var defaultValue: ConfirmOverlayItem? { nil }
+    static func reduce(value: inout ConfirmOverlayItem?, nextValue: () -> ConfirmOverlayItem?) {
+        value = value ?? nextValue()
+    }
+}
+
+/// Открыто ли окно подтверждения во встроенном виде — окно приложения размывает всё под ним.
+struct ConfirmShownKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
 }

@@ -148,6 +148,8 @@ public struct ContentView: View {
     @State private var pickedTab: Int? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pendingAction: DestructiveAction? = nil
+    /// Какая кнопка запустила очистку: блик бежит по ней, а не по соседней.
+    @State private var deepRunning = false
     @Environment(\.colorScheme) private var scheme
     
     public init(monitor: DiskMonitor, onClose: @escaping () -> Void = {}, initialTab: Int? = nil, isEmbedded: Bool = false) {
@@ -180,7 +182,7 @@ public struct ContentView: View {
                     .padding(.horizontal, 20)
                     .padding(.top, isEmbedded ? 4 : 10)
 
-                DiskCareCard(care: care, onAction: triggerAction, showsActivity: pendingAction == nil,
+                DiskCareCard(care: care, onAction: triggerAction, deepRunning: deepRunning,
                              onShowDiskSections: {
                                  withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
                                      pickedTab = autoTab == 1 ? 2 : autoTab
@@ -195,17 +197,20 @@ public struct ContentView: View {
                     .padding(.top, 18)
 
                 sectionTabs
-                    .padding(.horizontal, 20)
-                    .padding(.top, 12)
-                    .padding(.bottom, 6)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    .padding(.bottom, 8)
 
                 // Встроенный вид делит прокрутку со страницей; у панели — свой список
                 // фиксированной высоты (окно панели подстраивается под содержимое).
+                // У сессий выбор агента и сводка закреплены сверху — прокручиваются только строки.
                 if isEmbedded {
                     resourceRows
+                } else if selectedTab == 3 {
+                    SessionsList(care: care, pinnedHeight: Self.listHeight)
                 } else {
                     ScrollView(.vertical, showsIndicators: false) { resourceRows }
-                        .frame(height: 236)
+                        .frame(height: Self.listHeight)
                 }
 
                 if let msg = monitor.statusMessage ?? care.lastMessage {
@@ -228,6 +233,9 @@ public struct ContentView: View {
                     .padding(.top, 8)
                     .padding(.bottom, isEmbedded ? 4 : 12)
             }
+            // Окно подтверждения без листа: всё за ним размыто.
+            .blur(radius: pendingAction != nil && !isEmbedded && !reduceTransparency ? 18 : 0)
+            .allowsHitTesting(pendingAction == nil || isEmbedded)
             .frame(width: isEmbedded ? nil : 440)
             .frame(maxWidth: isEmbedded ? .infinity : nil)
             .background(
@@ -235,38 +243,26 @@ public struct ContentView: View {
                     if !isEmbedded && ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] == nil {
                         VisualEffectView(material: .popover, blendingMode: .behindWindow)
                     }
-                    (isEmbedded ? Color.dpWindow : Color.dpSheet.opacity(scheme == .dark ? 0.9 : 0.82))
+                    (isEmbedded ? Color.clear : Color.dpSheet.opacity(scheme == .dark ? 0.9 : 0.82))
                 }
             )
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
             // MARK: - Всплывающее окно подтверждения (In-Window Confirmation Modal)
             if let action = pendingAction, !isEmbedded {
-                ZStack {
-                    VisualEffectView(material: .popover, blendingMode: .withinWindow)
-                        .overlay(Color.black.opacity(scheme == .dark ? 0.38 : 0.16))
+                ConfirmBackdrop(onDismiss: dismissAction) {
+                    confirmationSheet(action)
                 }
-                .edgesIgnoringSafeArea(.all)
-                .transition(.opacity)
-                .onTapGesture {
-                    withAnimation(sheetAnimation) {
-                        pendingAction = nil
-                    }
-                }
-                
-                confirmationSheet(action)
-                .transition(reduceMotion ? .opacity : .scale(scale: 0.95).combined(with: .opacity))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
         }
-        .sheet(isPresented: Binding(
-            get: { isEmbedded && pendingAction != nil },
-            set: { if !$0 { pendingAction = nil } }
-        )) {
-            if let action = pendingAction {
-                confirmationSheet(action)
-                    .padding(24)
-                    .background(Color.dpWindow)
-            }
+        // Во встроенном виде окно подтверждения показывает окно приложения — поверх всей страницы.
+        .preference(key: ConfirmOverlayKey.self, value: isEmbedded ? pendingAction.map { action in
+            ConfirmOverlayItem(id: action.id, content: AnyView(confirmationSheet(action)), dismiss: dismissAction)
+        } : nil)
+        .preference(key: ConfirmShownKey.self, value: isEmbedded && pendingAction != nil)
+        .onChange(of: care.isBusy) { _, busy in
+            if !busy { deepRunning = false }
         }
         // Меню приложения «Неактивные сессии» открывает панель сразу на этом разделе.
         .onChange(of: care.sessionsOpen) { _, open in
@@ -292,6 +288,14 @@ public struct ContentView: View {
         }
     }
     
+    static let listHeight: CGFloat = 268
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private func dismissAction() {
+        withAnimation(sheetAnimation) { pendingAction = nil }
+    }
+
     private func confirmationSheet(_ action: DestructiveAction) -> some View {
         ConfirmSheet(
                     action: action,
@@ -311,7 +315,8 @@ public struct ContentView: View {
                             pendingAction = nil
                         }
                         executeAction(toRun)
-                    }
+                    },
+                    framed: false
                 )
     }
 
@@ -335,8 +340,10 @@ public struct ContentView: View {
         case .cleanDev(let dev):
             monitor.cleanDevCache(item: dev)
         case .cleanAll:
+            deepRunning = false
             monitor.cleanAllSafe()
         case .cleanDeep:
+            deepRunning = true
             monitor.cleanAllSafe(deep: true)
         case .killOrphan(let o):
             care.terminate(o)
@@ -468,43 +475,13 @@ public struct ContentView: View {
 
     // MARK: - 3. Разделы: просто слова, выбранное — чернилами
     private var sectionTabs: some View {
-        HStack(spacing: 18) {
-            // Сначала то, что занимает диск; память (приложения, вкладки) — после.
-            sectionTab(3, L("Сессии"), care.sessions?.offered.count ?? 0)
-            sectionTab(2, L("Сборки"), monitor.devCaches.count)
-            sectionTab(1, L("Приложения"), monitor.apps.count)
-            sectionTab(0, L("Вкладки"), monitor.webTabs.count)
-            Spacer(minLength: 0)
-        }
-    }
-
-    private func sectionTab(_ tag: Int, _ title: String, _ count: Int) -> some View {
-        let on = selectedTab == tag
-        return Button {
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) { pickedTab = tag }
-        } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(title)
-                    .font(.system(size: 12.5, weight: on ? .semibold : .regular))
-                    .foregroundColor(on ? .primary : .secondary)
-                    .lineLimit(1)
-                if count > 0 {
-                    Text("\(count)")
-                        .font(.system(size: 10.5, weight: .regular, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundColor(.secondary.opacity(on ? 1 : 0.7))
-                        .fixedSize()
-                        .accessibilityHidden(true)
-                }
-            }
-            .fixedSize()
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(sectionExplanation(tag))
-        .accessibilityLabel(title + ", " + String(count))
-        .accessibilityAddTraits(on ? .isSelected : [])
+        // Сначала то, что занимает диск; память (приложения, вкладки) — после.
+        PulseSegmented(items: [
+            .init(id: 3, title: L("Сессии"), count: care.sessions?.offered.count ?? 0, help: sectionExplanation(3)),
+            .init(id: 2, title: L("Сборки"), count: monitor.devCaches.count, help: sectionExplanation(2)),
+            .init(id: 1, title: L("Приложения"), count: monitor.apps.count, help: sectionExplanation(1)),
+            .init(id: 0, title: L("Вкладки"), count: monitor.webTabs.count, help: sectionExplanation(0)),
+        ], selection: Binding(get: { selectedTab }, set: { pickedTab = $0 }))
     }
 
     private func sectionExplanation(_ tag: Int) -> String {
@@ -534,10 +511,10 @@ public struct ContentView: View {
         VStack(spacing: 2) {
             if monitor.isScanning && monitor.webTabs.isEmpty {
                 VStack(spacing: 8) {
-                    if !care.isBusy { PulseActivityIndicator(size: 24) }
                     Text(L("Сканирование открытых вкладок..."))
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
+                        .pulseShimmer(true)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 56)
@@ -610,10 +587,10 @@ public struct ContentView: View {
         VStack(spacing: 2) {
             if monitor.isScanning && monitor.apps.isEmpty {
                 VStack(spacing: 8) {
-                    if !care.isBusy { PulseActivityIndicator(size: 24) }
                     Text(L("Сканирование запущенных программ..."))
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
+                        .pulseShimmer(true)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 56)
@@ -833,15 +810,11 @@ public struct ContentView: View {
                 // У сессий своя кнопка «проверить заново» над списком.
                 EmptyView()
             } else if monitor.isScanning {
-                HStack(spacing: 5) {
-                    if !care.isBusy && !((selectedTab == 0 && monitor.webTabs.isEmpty)
-                        || (selectedTab == 1 && monitor.apps.isEmpty)) {
-                        PulseActivityIndicator(size: 12)
-                    }
-                    Text(L("Обновление…"))
-                }
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
+                Text(L("Обновление…"))
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .pulseShimmer(!((selectedTab == 0 && monitor.webTabs.isEmpty)
+                        || (selectedTab == 1 && monitor.apps.isEmpty)))
             } else {
                 Button {
                     monitor.refreshFullScan()

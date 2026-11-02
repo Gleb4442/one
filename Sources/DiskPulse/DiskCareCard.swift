@@ -6,7 +6,8 @@ import AppKit
 struct DiskCareCard: View {
     @ObservedObject var care: DiskCareBridge
     var onAction: (DestructiveAction) -> Void
-    var showsActivity = true
+    /// Очистку запустила «Глубже…» — блик бежит по ней, иначе по «Почистить».
+    var deepRunning = false
     /// Открыть разделы панели, где видно, что занимает диск (сессии, сборки).
     var onShowDiskSections: (() -> Void)? = nil
     @State private var showDetails = false
@@ -32,10 +33,6 @@ struct DiskCareCard: View {
     /// Под кнопками — одна тихая строка: чем кончилась прошлая чистка; если фон выключен — как включить.
     private var caption: some View {
         HStack(spacing: 6) {
-            if care.isBusy && showsActivity {
-                PulseActivityIndicator(size: 13)
-                    .transition(.opacity)
-            }
             Text(lastCleanLine)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -53,7 +50,6 @@ struct DiskCareCard: View {
 
     /// «Последняя: 12:38, авто — ничего не найдено».
     private var lastCleanLine: String {
-        if care.isBusy { return L("Идёт очистка…") }
         guard let s = care.status else {
             return L("Статуса ещё нет — нажми «Почистить» или подожди тика")
         }
@@ -179,15 +175,15 @@ struct DiskCareCard: View {
             Button {
                 onAction(.cleanAll)
             } label: {
-                Text(care.isBusy ? L("Чищу…") : L("Почистить"))
+                Text(care.isBusy && !deepRunning ? L("Чищу…") : L("Почистить"))
                     .frame(minWidth: 84)
             }
-            .buttonStyle(PulseButtonStyle(prominent: true, height: 32, expand: false))
+            .buttonStyle(PulseButtonStyle(prominent: true, height: 32, expand: false, busy: care.isBusy && !deepRunning))
             .disabled(care.isBusy)
             .help(L("Только мусор по белому списку — пересоздаётся сам"))
 
-            Button(L("Глубже…")) { onAction(.cleanDeep) }
-                .buttonStyle(PulseButtonStyle(prominent: false, height: 32, expand: false))
+            Button(care.isBusy && deepRunning ? L("Чищу…") : L("Глубже…")) { onAction(.cleanDeep) }
+                .buttonStyle(PulseButtonStyle(prominent: false, height: 32, expand: false, busy: care.isBusy && deepRunning))
                 .disabled(care.isBusy)
                 .help(L("Ещё сборки неактивных воркtree и симуляторы завершённых задач"))
 
