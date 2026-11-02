@@ -80,7 +80,7 @@ struct ConfirmSheet: View {
                         }
                     }
                     .padding(10)
-                    .background(Color.dpRaised.opacity(0.55))
+                    .background(Color.primary.opacity(0.035))
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                     if plan.items.count > 3 {
@@ -113,7 +113,7 @@ struct ConfirmSheet: View {
                     section(L("Не тронется"), icon: "lock.fill", rows: action.keeps)
                 }
                 .padding(10)
-                .background(Color.dpRaised.opacity(0.55))
+                .background(Color.primary.opacity(0.035))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 if let live = liveLine {
@@ -130,7 +130,7 @@ struct ConfirmSheet: View {
                     .padding(.horizontal, 9)
                     .padding(.vertical, 7)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.dpRaised.opacity(0.4))
+                    .background(Color.primary.opacity(0.03))
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 if let note = action.note {
@@ -160,11 +160,11 @@ struct ConfirmSheet: View {
             .padding(.top, 2)
             }
         }
-        .padding(18)
+        .padding(20)
         .frame(width: 360)
         .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color.dpSurface)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(Color.dpSheet)
         )
         .shadow(color: Color.black.opacity(scheme == .dark ? 0.35 : 0.12), radius: 14, y: 4)
 
@@ -203,28 +203,13 @@ struct ConfirmSheet: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.dpRaised.opacity(0.55))
+        .background(Color.primary.opacity(0.035))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private var header: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.dpRaised)
-                    .frame(width: 34, height: 34)
-                if isPlanning {
-                    PulseActivityIndicator(size: 22)
-                } else if action.iconName == "sparkles" {
-                    PulseSparkles(size: 16)
-                        .foregroundColor(.primary)
-                } else {
-                    Image(systemName: action.iconName)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.primary)
-                }
-            }
-            VStack(alignment: .leading, spacing: 2) {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(action.title)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(.primary)
@@ -234,6 +219,10 @@ struct ConfirmSheet: View {
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+            if isPlanning {
+                Spacer(minLength: 0)
+                PulseActivityIndicator(size: 18)
             }
             Spacer(minLength: 0)
         }

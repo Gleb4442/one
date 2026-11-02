@@ -19,45 +19,36 @@ struct DiskCareCard: View {
                     .font(.system(size: 11))
                     .foregroundColor(.dpSignal)
             } else {
-                header
-                notice
                 buttons
-                backgroundToggle
+                caption
+                notice
             }
         }
-        .padding(14)
-        .pulseSurface()
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - Части
 
-    private var header: some View {
-        HStack(alignment: .center, spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.dpRaised)
-                    .frame(width: 28, height: 28)
-                if care.isBusy && showsActivity {
-                    PulseActivityIndicator(size: 22)
-                        .transition(.opacity)
-                } else {
-                    PulseSparkles(size: 17)
-                        .foregroundColor(.primary)
-                }
+    /// Под кнопками — одна тихая строка: чем кончилась прошлая чистка; если фон выключен — как включить.
+    private var caption: some View {
+        HStack(spacing: 6) {
+            if care.isBusy && showsActivity {
+                PulseActivityIndicator(size: 13)
+                    .transition(.opacity)
             }
-            .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(L("Очистка"))
-                    .font(.system(size: 13, weight: .semibold))
-                Text(lastCleanLine)
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
+            Text(lastCleanLine)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            if care.status != nil, care.status?.auto.installed == false, !care.isBusy {
+                Text("·")
+                Button(L("Убирать в фоне")) { care.setAuto(true) }
+                    .buttonStyle(PulseLinkStyle())
+                    .help(L("Фоновая уборка раз в 5 минут через launchd — работает и при закрытом DiskPulse, без токенов"))
             }
-            .accessibilityElement(children: .combine)
-            Spacer(minLength: 4)
         }
+        .font(.system(size: 11))
+        .foregroundColor(.secondary)
+        .accessibilityElement(children: .combine)
     }
 
     /// «Последняя: 12:38, авто — ничего не найдено».
@@ -68,24 +59,6 @@ struct DiskCareCard: View {
         }
         guard let c = s.last_clean else { return L("Ещё не запускалась") }
         return L("Последняя: \(Self.time(c.ts)), \(Self.trigger(c.trigger))") + " — " + EnginePresentation.cleanResult(c)
-    }
-
-    private var backgroundToggle: some View {
-        Toggle(isOn: Binding(
-                get: { care.status?.auto.installed ?? false },
-                set: { care.setAuto($0) }
-        )) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(L("Убирать в фоне"))
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.primary.opacity(0.85))
-                Text(L("Раз в 5 минут, даже когда DiskPulse закрыт"))
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.secondary)
-            }
-        }
-        .toggleStyle(PulseSwitchStyle())
-        .help(L("Фоновая уборка раз в 5 минут через launchd — работает и при закрытом DiskPulse, без токенов"))
     }
 
     /// «Память: …» — уровень, своп и кто ест больше всех. Вопросы о закрытии
@@ -99,7 +72,7 @@ struct DiskCareCard: View {
                     .foregroundColor(m.needsAttention ? .dpSignal : .secondary)
                     .accessibilityHidden(true)
                 Text(EnginePresentation.memoryHeadline(m))
-                    .font(.system(size: 12))
+                    .font(.system(size: 11.5))
                     .foregroundColor(m.needsAttention ? .primary : .secondary)
                     .lineLimit(2)
             }
@@ -148,18 +121,14 @@ struct DiskCareCard: View {
                     noticeText(text)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.dpRaised.opacity(0.6))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
 
     private func noticeText(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 11))
-            .foregroundColor(.primary.opacity(0.85))
+            .font(.system(size: 11.5))
+            .foregroundColor(.primary.opacity(0.75))
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -172,9 +141,7 @@ struct DiskCareCard: View {
                     .accessibilityHidden(true)
             }
         }
-        .buttonStyle(.plain)
-        .font(.system(size: 11, weight: .semibold))
-        .foregroundColor(.dpInk)
+        .buttonStyle(PulseLinkStyle())
         .fixedSize()
     }
 
@@ -212,27 +179,30 @@ struct DiskCareCard: View {
             Button {
                 onAction(.cleanAll)
             } label: {
-                Text(care.isBusy ? L("Чищу…") : L("Почистить безопасно"))
+                Text(care.isBusy ? L("Чищу…") : L("Почистить"))
+                    .frame(minWidth: 84)
             }
-            .buttonStyle(PulseButtonStyle(prominent: true, height: 34, expand: true))
+            .buttonStyle(PulseButtonStyle(prominent: true, height: 32, expand: false))
             .disabled(care.isBusy)
             .help(L("Только мусор по белому списку — пересоздаётся сам"))
 
             Button(L("Глубже…")) { onAction(.cleanDeep) }
-                .buttonStyle(PulseButtonStyle(prominent: false, height: 34, expand: false))
+                .buttonStyle(PulseButtonStyle(prominent: false, height: 32, expand: false))
                 .disabled(care.isBusy)
                 .help(L("Ещё сборки неактивных воркtree и симуляторы завершённых задач"))
+
+            Spacer(minLength: 0)
 
             Button {
                 showDetails.toggle()
             } label: {
                 Image(systemName: "clock.arrow.circlepath")
             }
-            .buttonStyle(PulseIconButtonStyle(size: 34))
+            .buttonStyle(PulseIconButtonStyle(size: 30))
             .pulseHelp(L("История чисток и фоновые процессы"))
             .popover(isPresented: $showDetails, arrowEdge: .bottom) {
                 details
-                    .frame(width: 420, height: 480)
+                    .frame(width: 400, height: 460)
             }
         }
     }

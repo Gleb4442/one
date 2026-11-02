@@ -7,6 +7,8 @@ import AppKit
 extension Color {
     static let dpWindow  = dynamic(light: 0xF2F2F5, dark: 0x1A1A1C)
     static let dpSurface = dynamic(light: 0xFFFFFF, dark: 0x262629)
+    /// Лист панели: один светлый слой вместо серого окна с плитами.
+    static let dpSheet   = dynamic(light: 0xFCFCFD, dark: 0x1E1E20)
     static let dpRaised  = dynamic(light: 0xEAEAEF, dark: 0x343438)
     static let dpInk     = dynamic(light: 0x1A1A1C, dark: 0xF4F4F6)
     static let dpOnInk   = dynamic(light: 0xFFFFFF, dark: 0x1A1A1C)
@@ -65,29 +67,26 @@ struct PulseBadge: View {
     }
 }
 
-/// Статус без радуги: нейтральная капсула, внимание — только тёплая точка.
+/// Статус без радуги и без плашки: точка и слово. Внимание — тёплая точка.
 struct StatusChip: View {
     let text: String
     var attention = false
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             Circle()
-                .fill(attention ? Color.dpSignal : Color.secondary.opacity(0.45))
-                .frame(width: 5, height: 5)
+                .fill(attention ? Color.dpSignal : Color.secondary.opacity(0.4))
+                .frame(width: 6, height: 6)
             Text(text)
-                .font(.system(size: 10, weight: .medium))
+                .font(.system(size: 11.5, weight: .medium))
                 .foregroundColor(attention ? .primary : .secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3.5)
-        .background(Capsule().fill(Color.dpRaised))
     }
 }
 
-/// Плоская кнопка без рамки: главная — цветом акцента, второстепенная — на подложке.
+/// Капсульная кнопка без рамки: главная — цветом чернил, второстепенная — лёгкой подложкой.
 struct PulseButtonStyle: ButtonStyle {
     var prominent: Bool
     var height: CGFloat = 30
@@ -104,41 +103,85 @@ struct PulseButtonStyle: ButtonStyle {
         let expand: Bool
         @Environment(\.isEnabled) private var isEnabled
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @State private var hover = false
 
         var body: some View {
             configuration.label
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: height < 26 ? 11 : 12, weight: .medium))
                 .lineLimit(1)
                 .minimumScaleFactor(0.82)
-                .foregroundColor(prominent ? .dpOnInk : .primary.opacity(0.88))
-                .padding(.horizontal, 12)
+                .foregroundColor(prominent ? .dpOnInk : .primary.opacity(0.85))
+                .padding(.horizontal, height < 26 ? 10 : 14)
                 .frame(maxWidth: expand ? .infinity : nil)
                 .frame(height: height)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(prominent ? Color.dpInk : Color.dpRaised)
+                    Capsule(style: .continuous)
+                        .fill(prominent ? Color.dpInk : Color.primary.opacity(hover ? 0.11 : 0.07))
                 )
-                .opacity(!isEnabled ? 0.45 : configuration.isPressed ? 0.78 : 1)
-                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
-                .contentShape(Rectangle())
+                .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.75 : (prominent && hover ? 0.9 : 1))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hover)
+                .contentShape(Capsule())
+                .onHover { hover = $0 && isEnabled }
         }
     }
 }
 
-/// Кнопка-значок без рамки на подложке.
+/// Кнопка-значок: без подложки, лёгкий круг только при наведении.
 struct PulseIconButtonStyle: ButtonStyle {
     var size: CGFloat = 26
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: size * 0.44, weight: .semibold))
-            .foregroundColor(.secondary)
-            .frame(width: size, height: size)
+        IconBody(configuration: configuration, size: size)
+    }
+
+    private struct IconBody: View {
+        let configuration: Configuration
+        let size: CGFloat
+        @Environment(\.isEnabled) private var isEnabled
+        @State private var hover = false
+
+        var body: some View {
+            configuration.label
+                .font(.system(size: min(13, size * 0.48), weight: .medium))
+                .foregroundColor(hover ? .primary : .secondary)
+                .frame(width: size, height: size)
+                .background(Circle().fill(Color.primary.opacity(hover || configuration.isPressed ? 0.08 : 0)))
+                .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.6 : 1)
+                .contentShape(Circle())
+                .onHover { hover = $0 && isEnabled }
+        }
+    }
+}
+
+/// Строка списка без плиты: воздух вокруг, мягкая подсветка при наведении.
+struct PulseRowModifier: ViewModifier {
+    var selected = false
+    @State private var hover = false
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
             .background(
-                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                    .fill(Color.dpRaised)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.primary.opacity(selected ? 0.04 : hover ? 0.05 : 0))
             )
+            .contentShape(Rectangle())
+            .onHover { hover = $0 }
+    }
+}
+
+extension View {
+    func pulseRow(selected: Bool = false) -> some View { modifier(PulseRowModifier(selected: selected)) }
+}
+
+/// Текстовая ссылка-действие: «Что занимает ›», «Включить».
+struct PulseLinkStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundColor(.primary)
+            .underline(configuration.isPressed)
             .opacity(configuration.isPressed ? 0.6 : 1)
             .contentShape(Rectangle())
     }

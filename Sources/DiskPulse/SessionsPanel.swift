@@ -288,7 +288,7 @@ struct SessionRow: View {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(m.title)
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .medium))
                             .lineLimit(2)
                             .truncationMode(.tail)
                         Group {
@@ -298,15 +298,16 @@ struct SessionRow: View {
                                 Text(m.subtitle)
                             }
                         }
-                        .font(.system(size: 10))
+                        .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                     }
                     Spacer(minLength: 8)
                     // Сколько освободится; нечего (вид, открытый разговор) — сколько занимает.
                     Text(DecisionCard.size(!session.isViewOnly && (session.freeable ?? 0) > 0 ? (session.freeable ?? 0) : session.size))
-                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                        .foregroundColor(.primary)
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundColor(.primary.opacity(0.85))
+                        .monospacedDigit()
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundColor(.secondary.opacity(0.7))
@@ -320,13 +321,11 @@ struct SessionRow: View {
 
             if expanded && !isDone {
                 details(m)
-                    .padding(.leading, 38)
+                    .padding(.leading, 2)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .pulseSurface(radius: 8)
+        .pulseRow(selected: expanded && !isDone)
         .opacity(isDone ? 0.55 : 1)
     }
 
@@ -492,18 +491,18 @@ struct SessionsList: View {
     private let spring = Animation.spring(response: 0.32, dampingFraction: 0.86)
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 2) {
             if listed.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "rectangle.stack")
-                        .font(.system(size: 22))
-                        .foregroundColor(.secondary.opacity(0.5))
+                        .font(.system(size: 18, weight: .light))
+                        .foregroundColor(.secondary.opacity(0.45))
                     Text(care.isScanningSessions ? L("Проверяю сессии…") : L("Неактивных сессий нет"))
                         .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
+                .padding(.vertical, 56)
             } else {
                 if groups.count > 1 { agentSwitcher }
                 summary
@@ -543,8 +542,8 @@ struct SessionsList: View {
                     .foregroundColor(on ? .primary : .secondary)
                     .padding(.horizontal, 8)
                     .frame(height: 22)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(on ? Color.dpRaised : Color.clear))
+                    .background(Capsule(style: .continuous)
+                        .fill(on ? Color.dpRaised.opacity(0.8) : Color.clear))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -555,7 +554,8 @@ struct SessionsList: View {
             row
             ScrollView(.horizontal, showsIndicators: false) { row }
         }
-        .padding(.horizontal, 2)
+        .padding(.horizontal, 4)
+        .padding(.bottom, 2)
     }
 
     private var summary: some View {
@@ -601,8 +601,8 @@ struct SessionsList: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(.horizontal, 2)
-        .padding(.bottom, 2)
+        .padding(.horizontal, 8)
+        .padding(.bottom, 6)
     }
 
     private func cleanAllButton(_ text: String) -> some View {

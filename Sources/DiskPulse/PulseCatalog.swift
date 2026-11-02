@@ -1,6 +1,7 @@
 // Interface translations. Russian templates are the stable lookup keys.
 enum PulseCatalog {
     static let entries: [String: [String: String]] = [
+        "свободно из {0}": ["en": "free of {0}", "es": "libres de {0}", "fr": "libres sur {0}", "de": "frei von {0}", "zh-Hans": "可用，共 {0}", "hi": "{0} में से खाली", "ar": "متاح من {0}"],
         "свободно": ["en": "free", "es": "libre", "fr": "libre", "de": "frei", "zh-Hans": "可用", "hi": "खाली", "ar": "متاح"],
         "Занято {0} из {1}": ["en": "{0} of {1} used", "es": "{0} de {1} en uso", "fr": "{0} sur {1} utilisés", "de": "{0} von {1} belegt", "zh-Hans": "已用 {0}，共 {1}", "hi": "{1} में से {0} उपयोग में", "ar": "مستخدم {0} من {1}"],
         "Очищаемое место: macOS освобождает его сама, когда место нужно": ["en": "Purgeable space: macOS frees it on its own when space is needed", "es": "Espacio purgable: macOS lo libera solo cuando hace falta", "fr": "Espace purgeable : macOS le libère seul quand il en a besoin", "de": "Löschbarer Speicher: macOS gibt ihn selbst frei, wenn Platz gebraucht wird", "zh-Hans": "可清除空间：需要时 macOS 会自行释放", "hi": "पर्जेबल जगह: ज़रूरत पड़ने पर macOS इसे ख़ुद खाली करता है", "ar": "مساحة قابلة للإزالة: يحررها macOS بنفسه عند الحاجة"],
