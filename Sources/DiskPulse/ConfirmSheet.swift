@@ -21,6 +21,7 @@ struct ConfirmSheet: View {
             if action.requiresPlan {
                 if isPlanning {
                     HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
                         Text(plan == nil ? L("Проверяем кандидатов…") : L("Перепроверяем план…"))
                             .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
@@ -33,7 +34,9 @@ struct ConfirmSheet: View {
                         .font(.system(size: 11))
                         .foregroundColor(.red)
                 }
-                if let plan {
+                if let plan, planIsEmpty {
+                    nothingToClean(plan)
+                } else if let plan {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text("≈" + DiskCareBridge.bytes(plan.safe_bytes + plan.deep_bytes))
                             .font(.system(size: 22, weight: .semibold, design: .rounded))
@@ -55,7 +58,8 @@ struct ConfirmSheet: View {
                                     Text(localizedDiagnostic(item.rebuild))
                                         .font(.system(size: 10))
                                         .foregroundColor(.secondary)
-                                        .lineLimit(1)
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                                 Spacer(minLength: 4)
                                 Text("≈" + DiskCareBridge.bytes(item.bytes))
@@ -69,7 +73,8 @@ struct ConfirmSheet: View {
                                     .font(.system(size: 10))
                                 Text(L("Пропущено: \(reason)"))
                                     .font(.system(size: 10.5))
-                                    .lineLimit(1)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                             .foregroundColor(.secondary)
                         }
@@ -94,12 +99,6 @@ struct ConfirmSheet: View {
                             .foregroundColor(.secondary)
                     }
 
-                    if plan.items.isEmpty && !isPlanning {
-                        Text(L("Сейчас убирать нечего: всё, что можно удалить без вопросов, уже удалено. Место занимает то, чем сейчас пользуются."))
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
                 }
             } else if action.removes.isEmpty {
                 Text(action.message)
@@ -142,16 +141,24 @@ struct ConfirmSheet: View {
                 }
             }
 
+            if planIsEmpty {
+                // Удалять нечего — одна кнопка закрыть, без неактивной «Почистить».
+                Button(L("Понятно"), action: onCancel)
+                    .buttonStyle(PulseButtonStyle(prominent: true, height: 32, expand: true))
+                    .keyboardShortcut(.defaultAction)
+                    .padding(.top, 2)
+            } else {
             HStack(spacing: 10) {
                 Button(L("Отмена"), action: onCancel)
                     .buttonStyle(PulseButtonStyle(prominent: false, height: 32, expand: true))
                     .keyboardShortcut(.cancelAction)
-                Button(action.confirmButtonText, action: onConfirm)
+                Button(confirmTitle, action: onConfirm)
                     .buttonStyle(PulseButtonStyle(prominent: true, height: 32, expand: true))
                     .keyboardShortcut(.defaultAction)
                     .disabled(action.requiresPlan && (isPlanning || plan?.isFresh != true || plan?.items.isEmpty != false || planError != nil))
             }
             .padding(.top, 2)
+            }
         }
         .padding(18)
         .frame(width: 360)
@@ -161,6 +168,43 @@ struct ConfirmSheet: View {
         )
         .shadow(color: Color.black.opacity(scheme == .dark ? 0.35 : 0.12), radius: 14, y: 4)
 
+    }
+
+    /// План готов и пуст: всё, что можно удалить без вопросов, уже удалено.
+    private var planIsEmpty: Bool {
+        action.requiresPlan && !isPlanning && planError == nil && plan?.items.isEmpty == true
+    }
+
+    /// «Почистить · ≈2,1 ГБ» — сумма прямо на кнопке, как в вопросе «Удалить · 2,1 ГБ».
+    private var confirmTitle: String {
+        guard action.requiresPlan, let plan, plan.isFresh, !plan.items.isEmpty else { return action.confirmButtonText }
+        return action.confirmButtonText + " · ≈" + DiskCareBridge.bytes(plan.safe_bytes + plan.deep_bytes)
+    }
+
+    private func nothingToClean(_ plan: CleanupPlan) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L("Сейчас убирать нечего: всё, что можно удалить без вопросов, уже удалено. Место занимает то, чем сейчас пользуются."))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(.primary.opacity(0.9))
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(Array((plan.skipped + plan.failed).prefix(3).enumerated()), id: \.offset) { _, reason in
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Image(systemName: "info.circle").font(.system(size: 10))
+                    Text(L("Пропущено: \(reason)"))
+                        .font(.system(size: 10.5))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundColor(.secondary)
+            }
+            Text(L("Что именно занимает место — в разделах «Сессии» и «Сборки» панели."))
+                .font(.system(size: 11.5))
+                .foregroundColor(.primary.opacity(0.85))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.dpRaised.opacity(0.55))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private var header: some View {

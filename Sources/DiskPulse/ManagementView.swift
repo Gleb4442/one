@@ -60,24 +60,41 @@ struct ManagementView: View {
             UpdateBanner()
             HStack(alignment: .top, spacing: 20) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(L("Свободно"))
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
+                    HStack {
+                        Text(L("Свободно"))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        let state = EnginePresentation.diskState(monitor.care.status, freeGB: monitor.health.freeGB)
+                        StatusChip(text: state.title, attention: state.tone == .attention)
+                    }
                     Text(monitor.diskInfo.freeFormatted)
                         .font(.system(size: 36, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                     ProgressView(value: monitor.diskInfo.usedPercentage)
                         .tint(.dpInk)
-                    Text(L("\(monitor.diskInfo.usedFormatted) из \(monitor.diskInfo.totalFormatted)"))
+                    Text(L("Занято \(monitor.diskInfo.usedFormatted) из \(monitor.diskInfo.totalFormatted)"))
                         .font(.system(size: 12)).foregroundStyle(.secondary)
+                    if let trend = EnginePresentation.trend(monitor.care.status) {
+                        Text(trend).font(.system(size: 12)).foregroundStyle(.secondary).monospacedDigit()
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 VStack(alignment: .leading, spacing: 12) {
                     Label { Text(L("Очистка")) } icon: { PulseSparkles(size: 18) }
                         .font(.system(size: 14, weight: .semibold))
+                    if let reason = EnginePresentation.reason(monitor.care.status) {
+                        Text(reason)
+                            .font(.system(size: 12.5))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     Text(L("Сначала покажем план. Удаление — после подтверждения."))
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    Button(L("Перейти к очистке")) {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { showQuickActions = true }
+                    }
+                    .buttonStyle(PulseButtonStyle(prominent: true, height: 30, expand: false))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -101,15 +118,24 @@ struct ManagementView: View {
                 if let history = monitor.care.status?.history, !history.isEmpty {
                     ForEach(Array(history.suffix(5).reversed().enumerated()), id: \.offset) { index, clean in
                         if index > 0 { Divider().opacity(0.4) }
-                        HStack(alignment: .top, spacing: 16) {
+                        HStack(alignment: .firstTextBaseline, spacing: 16) {
                             Text(DiskCareCard.time(clean.ts))
-                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                .font(.system(size: 12, weight: .medium))
+                                .monospacedDigit()
                                 .foregroundStyle(.secondary)
                                 .frame(width: 80, alignment: .leading)
-                            Text(DiskCareBridge.summary(clean))
+                            Text(DiskCareCard.trigger(clean.trigger))
                                 .font(.system(size: 12))
-                                .fixedSize(horizontal: false, vertical: true)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 90, alignment: .leading)
+                            Text(EnginePresentation.cleanResult(clean))
+                                .font(.system(size: 12, weight: (clean.freed_estimate ?? 0) > 0 ? .semibold : .regular))
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                            if let free = clean.free_after {
+                                Text(L("Свободно") + " " + DiskCareBridge.bytes(free))
+                                    .font(.system(size: 12)).monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 } else {

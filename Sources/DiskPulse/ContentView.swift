@@ -143,16 +143,19 @@ public struct ContentView: View {
     var onClose: () -> Void = {}
     var isEmbedded = false
     
-    @State private var selectedTab: Int = 0 // 0: Вкладки, 1: Приложения, 2: Кэши сборок, 3: Сессии агентов
+    /// 0: Вкладки, 1: Приложения, 2: Кэши сборок, 3: Сессии агентов. nil — человек ещё не выбирал:
+    /// открываем первый раздел, где есть что освободить на диске.
+    @State private var pickedTab: Int? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pendingAction: DestructiveAction? = nil
     @Environment(\.colorScheme) private var scheme
     
-    public init(monitor: DiskMonitor, onClose: @escaping () -> Void = {}, initialTab: Int = 0, isEmbedded: Bool = false) {
+    public init(monitor: DiskMonitor, onClose: @escaping () -> Void = {}, initialTab: Int? = nil, isEmbedded: Bool = false) {
         self.monitor = monitor
         self.care = monitor.care
         self.onClose = onClose
         self.isEmbedded = isEmbedded
-        self._selectedTab = State(initialValue: initialTab)
+        self._pickedTab = State(initialValue: initialTab)
     }
     
     public var body: some View {
@@ -179,7 +182,12 @@ public struct ContentView: View {
                     .padding(.horizontal, 16)
                 
                 // 3. Автоуборка (движок diskcare.py)
-                DiskCareCard(care: care, onAction: triggerAction, showsActivity: pendingAction == nil)
+                DiskCareCard(care: care, onAction: triggerAction, showsActivity: pendingAction == nil,
+                             onShowDiskSections: {
+                                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
+                                     pickedTab = autoTab == 1 ? 2 : autoTab
+                                 }
+                             })
                     .padding(.horizontal, 16)
                 
                 if isEmbedded {
@@ -202,6 +210,7 @@ public struct ContentView: View {
                 if isEmbedded {
                     resourceRows
                 } else {
+                    // Окно панели подстраивается под содержимое, поэтому высота списка задана явно.
                     ScrollView(.vertical, showsIndicators: false) { resourceRows }
                         .frame(height: 220)
                 }
@@ -251,13 +260,13 @@ public struct ContentView: View {
                 .edgesIgnoringSafeArea(.all)
                 .transition(.opacity)
                 .onTapGesture {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                    withAnimation(sheetAnimation) {
                         pendingAction = nil
                     }
                 }
                 
                 confirmationSheet(action)
-                .transition(.scale(scale: 0.95).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.95).combined(with: .opacity))
             }
         }
         .sheet(isPresented: Binding(
@@ -273,19 +282,19 @@ public struct ContentView: View {
         // Меню приложения «Неактивные сессии» открывает панель сразу на этом разделе.
         .onChange(of: care.sessionsOpen) { _, open in
             guard open else { return }
-            withAnimation(.easeOut(duration: 0.12)) { selectedTab = 3 }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) { pickedTab = 3 }
             care.sessionsOpen = false
         }
         .onAppear {
             if isEmbedded { monitor.refreshFullScan() }
-            if care.sessionsOpen { selectedTab = 3; care.sessionsOpen = false }
+            if care.sessionsOpen { pickedTab = 3; care.sessionsOpen = false }
         }
         .onReceive(Timer.publish(every: 10, on: .main, in: .common).autoconnect()) { _ in
             if pendingAction?.requiresPlan == true { care.refreshPlanIfStale() }
         }
         .onExitCommand {
             if pendingAction != nil {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                withAnimation(sheetAnimation) {
                     pendingAction = nil
                 }
             } else {
@@ -303,13 +312,13 @@ public struct ContentView: View {
                     planError: care.planError,
                     onShowPlan: { care.openPlan() },
                     onCancel: {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        withAnimation(sheetAnimation) {
                             pendingAction = nil
                         }
                     },
                     onConfirm: {
                         let toRun = action
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        withAnimation(sheetAnimation) {
                             pendingAction = nil
                         }
                         executeAction(toRun)
@@ -362,7 +371,7 @@ public struct ContentView: View {
         default: break
         }
         // Cleanup and process termination always require explicit confirmation.
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { pendingAction = action }
+        withAnimation(sheetAnimation) { pendingAction = action }
     }
 
     private var resourceRows: some View {
@@ -396,70 +405,86 @@ public struct ContentView: View {
                 Image(systemName: "xmark")
             }
             .buttonStyle(PulseIconButtonStyle(size: 22))
-            .help(L("Закрыть окно (Esc или клик снаружи)"))
+            .pulseHelp(L("Закрыть окно (Esc или клик снаружи)"))
         }
     }
     
-    private var healthText: String {
-        let free = monitor.health.freeGB
-        return free >= 30 ? L("Места достаточно") : free >= 15 ? L("Места мало") : L("Критически мало места")
+    private var diskState: EnginePresentation.DiskState {
+        EnginePresentation.diskState(care.status, freeGB: monitor.health.freeGB)
     }
-    
-    // MARK: - 2. Цельная карточка памяти
+
+    // MARK: - 2. Состояние диска: сколько свободно, насколько это плохо и почему
     private var storageHeroCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(monitor.diskInfo.freeFormatted)
-                        .font(.system(size: 26, weight: .semibold, design: .rounded))
-                        .foregroundColor(.primary)
-                    Text(L("Свободно"))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.secondary)
-                }
-                
-                Spacer()
-                
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(L("\(monitor.diskInfo.usedFormatted) из \(monitor.diskInfo.totalFormatted)"))
-                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                        .foregroundColor(.primary.opacity(0.85))
-                    StatusChip(text: healthText, attention: monitor.health.freeGB < 15)
-                }
+        let state = diskState
+        let reason = EnginePresentation.reason(care.status)
+        let trend = EnginePresentation.trend(care.status)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(monitor.diskInfo.freeFormatted)
+                    .font(.system(size: 28, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundColor(.primary)
+                Text(L("свободно"))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(.secondary)
+                Spacer(minLength: 8)
+                StatusChip(text: state.title, attention: state.tone == .attention)
             }
-            
+            .accessibilityElement(children: .combine)
+
             GeometryReader { geo in
                 let used = CGFloat(min(1.0, max(0.0, monitor.diskInfo.usedPercentage)))
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(Color.dpRaised)
                     Capsule()
-                        .fill(Color.dpInk)
+                        .fill(Color.dpInk) // цвет в теме — только точка у статуса
                         .frame(width: max(8, geo.size.width * used))
                 }
             }
-            .frame(height: 5)
-            
+            .frame(height: 6)
+            .accessibilityHidden(true)
+
+            HStack(alignment: .firstTextBaseline) {
+                Text(L("Занято \(monitor.diskInfo.usedFormatted) из \(monitor.diskInfo.totalFormatted)"))
+                Spacer(minLength: 8)
+                if let trend { Text(trend) }
+            }
+            .font(.system(size: 11))
+            .foregroundColor(.secondary)
+            .monospacedDigit()
+
+            if let reason {
+                Text(reason)
+                    .font(.system(size: 12))
+                    .foregroundColor(.primary.opacity(0.88))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 2)
+            }
+
             if monitor.diskInfo.purgeableBytes > 0 {
-                HStack(spacing: 3) {
+                HStack(spacing: 4) {
                     PulseSparkles(size: 9)
                     Text(L("+\(monitor.diskInfo.purgeableFormatted) может освободить macOS"))
-                        .font(.system(size: 10))
+                        .font(.system(size: 10.5))
                 }
                 .foregroundColor(.secondary)
+                .help(L("Очищаемое место: macOS освобождает его сама, когда место нужно"))
             }
         }
-        .padding(12)
+        .padding(14)
         .pulseSurface()
     }
     
     // MARK: - 3. Переключатель разделов
     private var sectionTabs: some View {
         HStack(spacing: 4) {
-            sectionTab(0, L("Вкладки"), monitor.webTabs.count)
-            sectionTab(1, L("Приложения"), monitor.apps.count)
-            sectionTab(2, L("Сборки"), monitor.devCaches.count)
+            // Сначала то, что занимает диск; память (приложения, вкладки) — после.
             sectionTab(3, L("Сессии"), care.sessions?.offered.count ?? 0)
+            sectionTab(2, L("Сборки"), monitor.devCaches.count)
+            sectionTab(1, L("Приложения"), monitor.apps.count)
+            sectionTab(0, L("Вкладки"), monitor.webTabs.count)
         }
         .padding(3)
         .background(
@@ -471,7 +496,7 @@ public struct ContentView: View {
     private func sectionTab(_ tag: Int, _ title: String, _ count: Int) -> some View {
         let on = selectedTab == tag
         return Button {
-            withAnimation(.easeOut(duration: 0.12)) { selectedTab = tag }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) { pickedTab = tag }
         } label: {
             tabLabel(title: title, count: count, on: on)
             .padding(.horizontal, 6)
@@ -513,7 +538,7 @@ public struct ContentView: View {
                 .font(.system(size: 11.5, weight: on ? .semibold : .medium))
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
-            if on { Text("\(count)")
+            if count > 0 { Text("\(count)")
                 .font(.system(size: 9.5, weight: on ? .bold : .medium, design: .rounded))
                 .monospacedDigit()
                 .lineLimit(1)
@@ -522,8 +547,22 @@ public struct ContentView: View {
                 .padding(.vertical, 1)
                 .background(Capsule().fill(on ? Color.dpRaised.opacity(0.9) : Color.clear))
                 .foregroundColor(.secondary)
+                .accessibilityHidden(true)
             }
         }
+    }
+
+    private var selectedTab: Int { pickedTab ?? autoTab }
+
+    private var sheetAnimation: Animation? {
+        reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)
+    }
+
+    /// Раздел по умолчанию: где сейчас можно освободить место на диске.
+    private var autoTab: Int {
+        if (care.sessions?.offered.count ?? 0) > 0 { return 3 }
+        if !monitor.devCaches.isEmpty { return 2 }
+        return 1
     }
 
     // MARK: - 4. Список Вкладок
@@ -595,7 +634,7 @@ public struct ContentView: View {
                             Image(systemName: "xmark")
                         }
                         .buttonStyle(PulseIconButtonStyle(size: 24))
-                        .help(L("Закрыть вкладку"))
+                        .pulseHelp(L("Закрыть вкладку"))
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
@@ -685,7 +724,7 @@ public struct ContentView: View {
                                     Image(systemName: "magnifyingglass")
                                 }
                                 .buttonStyle(PulseIconButtonStyle(size: 24))
-                                .help(L("Показать в Finder"))
+                                .pulseHelp(L("Показать в Finder"))
                                 
                                 if app.cacheBytes > 5_000_000 && !monitor.supportedCachePaths(app.cachePaths).isEmpty {
                                     Button {
@@ -694,7 +733,7 @@ public struct ContentView: View {
                                         Image(systemName: "trash")
                                     }
                                     .buttonStyle(PulseIconButtonStyle(size: 24))
-                                    .help(L("Очистить кэш"))
+                                    .pulseHelp(L("Очистить кэш"))
                                 }
                             }
                         }
@@ -746,7 +785,7 @@ public struct ContentView: View {
                                 Image(systemName: "magnifyingglass")
                             }
                             .buttonStyle(PulseIconButtonStyle(size: 24))
-                            .help(L("Показать в Finder"))
+                            .pulseHelp(L("Показать в Finder"))
                             
                             if item.isProtected {
                                 Image(systemName: "lock.fill")
@@ -762,7 +801,7 @@ public struct ContentView: View {
                                 }
                                 .buttonStyle(PulseIconButtonStyle(size: 24))
                                 .disabled(item.cleanedByEngine && care.isBusy)
-                                .help(item.cleanedByEngine ? L("Убрать мусор сборок через автоуборку") : L("Очистить кэш"))
+                                .pulseHelp(item.cleanedByEngine ? L("Убрать мусор сборок через автоуборку") : L("Очистить кэш"))
                             }
                         }
                     }

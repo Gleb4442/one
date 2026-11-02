@@ -34,6 +34,13 @@ extension View {
     }
 }
 
+/// Подсказка при наведении и то же имя для VoiceOver: у кнопок-значков нет текста.
+extension View {
+    func pulseHelp(_ text: String) -> some View {
+        help(text).accessibilityLabel(text)
+    }
+}
+
 /// Значок как у иконки приложения: белый знак на тёмной подложке.
 struct PulseBadge: View {
     let systemName: String
@@ -96,6 +103,7 @@ struct PulseButtonStyle: ButtonStyle {
         let height: CGFloat
         let expand: Bool
         @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
         var body: some View {
             configuration.label
@@ -111,8 +119,8 @@ struct PulseButtonStyle: ButtonStyle {
                         .fill(prominent ? Color.dpInk : Color.dpRaised)
                 )
                 .opacity(!isEnabled ? 0.45 : configuration.isPressed ? 0.78 : 1)
-                .scaleEffect(configuration.isPressed ? 0.98 : 1)
-                .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
                 .contentShape(Rectangle())
         }
     }

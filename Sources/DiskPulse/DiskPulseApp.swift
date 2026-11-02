@@ -306,10 +306,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                          path.replacingOccurrences(of: ".png", with: "-panel-tab\(tab)" + suffix))
                 }
                 // Окно подтверждения поверх затемнённой панели.
-                for (name, action) in [("all", DestructiveAction.cleanAll), ("deep", .cleanDeep)] {
+                // «empty» — план готов, но убирать нечего: одна кнопка «Понятно».
+                for (name, action) in [("all", DestructiveAction.cleanAll), ("deep", .cleanDeep), ("empty", .cleanAll)] {
                     let samplePlan = CleanupPlan(id: "snapshot", updated_epoch: Date().timeIntervalSince1970,
-                        deep: name == "deep", safe_bytes: 2 * 1024 * 1024 * 1024, deep_bytes: 0,
-                        items: [CleanupPlan.Item(sweep: "derived_orphans", tier: "safe",
+                        deep: name == "deep", safe_bytes: name == "empty" ? 0 : 2 * 1024 * 1024 * 1024, deep_bytes: 0,
+                        items: name == "empty" ? [] : [CleanupPlan.Item(sweep: "derived_orphans", tier: "safe",
                             description: "Сборки удалённого проекта Example", bytes: 2 * 1024 * 1024 * 1024,
                             approximate: true, rebuild: "При возвращении к проекту потребуется пересборка")],
                         skipped: ["Chrome запущен — его кэш подождёт, пока программа закрыта"], failed: [])

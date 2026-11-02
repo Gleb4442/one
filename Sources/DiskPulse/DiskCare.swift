@@ -733,7 +733,11 @@ public final class DiskCareBridge: ObservableObject {
     }
 
     nonisolated public static func bytes(_ b: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: b, countStyle: .file)
+        // Без «Zero KB»: английское слово посреди русского интерфейса.
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        f.allowsNonnumericFormatting = false
+        return f.string(fromByteCount: b)
     }
 
     // MARK: - Процессы
