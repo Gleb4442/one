@@ -150,8 +150,10 @@ GUARD_GB = 5           # guard: тяжёлые команды ниже этог�
 # live_build_ask). По умолчанию on: спрашивать не значит удалять, удаляет только «да».
 # crisis_explain — сводка человеку при нехватке места, вопросы «поставить сборку на паузу» и
 # уведомление о каждой паузе очереди. По умолчанию on: только говорит и спрашивает.
+# space_checklist — одно окно «что удалить прямо сейчас» (space-options / space-apply). По умолчанию
+# on: окно само показывается при кризисе, но только предлагает — удаляет лишь отмеченное человеком.
 HEURISTICS = {"memory_link": "on", "resume_guard": "on", "pressure_evict": "shadow", "pressure_crisis": "shadow",
-              "arm_disk_queue": "shadow", "ask_live_builds": "on", "crisis_explain": "on"}
+              "arm_disk_queue": "shadow", "ask_live_builds": "on", "crisis_explain": "on", "space_checklist": "on"}
 PIN_ID_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -189,7 +191,8 @@ def load_config():
                                     (SIGSTOP) лишние параллельные сборки (true)
       throttle_pause_gb       число приостанавливать ниже стольких ГБ свободного (4)
       throttle_resume_gb      число продолжать от стольких ГБ свободного (8)
-      heuristics              {имя: "off"|"shadow"|"on"} режим эвристик (memory_link: on, resume_guard: on, crisis_explain: on);
+      heuristics              {имя: "off"|"shadow"|"on"} режим эвристик (memory_link: on, resume_guard: on, crisis_explain: on,
+                                    space_checklist: on);
                                     shadow — только пишет в diskcare-shadow.jsonl, что сделала бы
       evict_paused_job_builds bool  вытеснитель может брать сборки задач working/blocked без
                                     записи и процессов: только ниже 5 ГБ, самые старые первыми (false)
@@ -411,7 +414,12 @@ ALLOWED = [_glob_re(p) for p in [
     H(".cache/huggingface/hub/models--*"), H(".cache/huggingface/hub/datasets--*"),
     H(".lmstudio/models/*/*"), H(".cache/lm-studio/models/*/*"),          # модели — с согласия
     H(".cache/prisma/master/*"),                                           # движки prisma
-] + ([SIGN_CLONES + "/*.code_sign_clone/code_sign_clone.*"] if SIGN_CLONES else [])
+    # Окно «что удалить» (space_checklist) — только по галочке человека: остатки установщика
+    # Docker (сама папка остаётся) и старые файлы выпуска в dist/release* воркtree.
+    H("Library/Application Support/com.docker.install/*"),
+    "**/.claude/worktrees/*/dist/release*", "**/.claude/worktrees/*/dist/release*/*",
+    CODEX_WT + "/*/*/dist/release*", CODEX_WT + "/*/*/dist/release*/*",
+] +([SIGN_CLONES + "/*.code_sign_clone/code_sign_clone.*"] if SIGN_CLONES else [])
   + ([CLANG_MODULE_CACHE + "/*"] if CLANG_MODULE_CACHE else [])
   # Остатки рендеров Remotion и трассы Instruments в $TMPDIR: только эти имена,
   # только верхний уровень. Берёт их одно вытеснение по давлению (pressure.py).
@@ -1017,7 +1025,22 @@ def disposable_cache(path):
     if os.path.basename(parent) == "tmp" and os.path.dirname(os.path.dirname(parent)) == canonical(JOBS) \
             and job_tmp_cache(c):
         return True
+    if tmp_pkg_store(c):
+        return True
     return tmp_build_part(c)
+
+
+def tmp_pkg_store(c):
+    """Склад пакетов SwiftPM прямо в /private/tmp (--cache-path, -clonedSourcePackagesDirPath):
+    checkouts и repositories, исходников рядом нет. Его git-чекауты — служебные SwiftPM
+    (как у pressure.registry kind tmp_pkgs); без этого «да» человека упиралось бы в их .git."""
+    if os.path.dirname(c) != SHARED_TMP:
+        return False
+    try:
+        names = set(os.listdir(c))
+    except OSError:
+        return False
+    return {"checkouts", "repositories"} <= names and not any(m in names for m in SOURCE_MARKERS)
 
 
 def tmp_build_slot(root):
@@ -11371,6 +11394,10 @@ def crisis_explain_tick(free, rate, crisis=False, now=None, procs=None, jobs=Non
                 swap = None
     did = crisis_did(now, builds, state=state, pressure=pressure)
     sec = crisis_summary(free, rate, now=now, builds=builds, swap=swap, mem=mem, did=did, resume_gb=resume_gb)
+    sec["space_checklist"] = heuristic_mode("space_checklist", cfg) == "on"
+    if sec["space_checklist"]:
+        sec["lines"].append("Что можно удалить прямо сейчас — один список с галочками в DiskPulse"
+                            " («Что удалить…»); удаляется только отмеченное.")
     if mode == "shadow":
         shadow_log("crisis_explain", now, would="explain", actual="none", free_bytes=free,
                    builds=len(builds), text=sec["headline"])
@@ -11390,6 +11417,8 @@ def crisis_explain_tick(free, rate, crisis=False, now=None, procs=None, jobs=Non
         who += f", своп {fmt(swap)}." if swap else "."
         where = " В DiskPulse можно поставить сборку на паузу." if decisions_ui_alive() and running \
             else (" Ответить: `diskcare.py decisions`." if running else "")
+        if sec["space_checklist"]:
+            where += " Что удалить — список в DiskPulse."
         try:
             notify("Диск: " + sec["headline"].rstrip("."), who + where)
         except Exception:
@@ -11488,6 +11517,543 @@ def crisis_lines(sec):
     return list(sec.get("lines") or [sec.get("headline", "")])
 
 
+# --- space_checklist: одно окно «что удалить прямо сейчас» --------------------------
+#
+# 2026-11-02 человек получил из сессии агента один понятный список: свободно столько, нужно
+# столько, и строки с галочками — Docker, остатки установщика, общие пакеты в /tmp, старые
+# сборки выпуска — у каждой размер и что пропадёт. DiskPulse такого не умел: вопросы шли по
+# одному. Теперь `space-options` собирает всё в одно окно (вопросы о сборках живых сессий,
+# паузу сборок, Docker без томов, остатки установщика Docker, общие папки в /tmp, старые
+# сборки dist/release* в воркtree, открытые вопросы decisions.json), а `space-apply --ids`
+# перед каждым пунктом проверяет всё заново (свежесть, кто держит, тот же inode, тот же pid)
+# и отчитывается по пункту: сделано или отказ с причиной, сколько вернулось по df.
+# Само окно ничего не удаляет; режим heuristics.space_checklist: on — окно показывается само
+# при кризисе (crisis_explain), shadow — только по кнопке, off — пустое.
+
+SPACE_FILE = os.path.join(STATE_DIR, "space-options.json")
+SPACE_TTL = 10 * 60                 # с: список старше — `space-apply` его не исполняет
+SPACE_TARGET_GB = 8                 # «сколько нужно», если ждущей сборки не видно
+SPACE_MIN = 100 * MB                # мельче в окно не попадает
+SPACE_IDLE = HOUR                   # тишина остатков установщика и старых сборок выпуска
+DOCKER_INSTALL_DIR = H("Library/Application Support/com.docker.install")
+DOCKER_INSTALLING_RX = r"com\.docker\.install|DockerDesktopUpdates|Docker\.app/Contents/MacOS/(install|com\.docker\.update)"
+VERSION_RX = re.compile(r"(?<![\d.])(\d+\.\d+(?:\.\d+){0,2})(?!\d)")
+SPACE_KIND_TITLE = {"tmp_pkgs": "Общие Swift-пакеты во временной папке", "tmp_build": "Сборка во временной папке",
+                    "worktree_build": "Сборка .build воркtree", "checkout_build": "Части сборки .build",
+                    "job_build": "Кэш сборки в tmp задачи", "job_pkgs": "Пакеты SwiftPM в tmp задачи",
+                    "derived": "Сборка Xcode (DerivedData)"}
+SPACE_DECISION_TITLE = {"derived_ask": "Сборка Xcode", "sims_ask": "Симулятор", "worktree_ask": "Воркtree",
+                        "tmp_builds_ask": "Временная сборка", "jobs_cache_ask": "Кэш сборки задачи",
+                        "jobs_tmp_ask": "Файлы задачи", "codex_refs_ask": "Снимки Codex", "caches_ask": "Кэш приложения",
+                        "tmp_ask": "Временная папка", "live_build_ask": "Сборка живой сессии"}
+# Что движок не трогает никогда — строка внизу окна, как в ручном списке агента.
+SPACE_UNTOUCHED = [
+    (H(".cache/huggingface"), "кэш моделей Hugging Face", "без него модели скачиваются заново, гигабайтами"),
+    (H(".ollama/models"), "модели Ollama", "их ставили вручную, без них Ollama не ответит"),
+    (H("Library/Containers/com.docker.docker"), "тома и диск Docker", "в томах лежат данные баз и контейнеров"),
+    (H(".claude/projects"), "сессии агентов", "в них контекст, к ним возвращаются"),
+]
+
+
+def _gb(b):
+    return fmt(b).replace(".", ",")
+
+
+def docker_exe():
+    exe = _find_bin("docker") or "/Applications/Docker.app/Contents/Resources/bin/docker"
+    return exe if os.path.exists(exe) else None
+
+
+def docker_cmd(args, timeout=30):
+    """Только локальный CLI docker. Тесты подменяют эту функцию."""
+    exe = docker_exe()
+    return run([exe] + list(args), timeout=timeout) if exe else None
+
+
+def docker_prune_args():
+    """Ровно эта команда: неиспользуемые образы, остановленные контейнеры, кэш сборки. Тома — никогда."""
+    args = ["system", "prune", "-a", "-f"]
+    assert not any(a.startswith("--volumes") for a in args)
+    return args
+
+
+_DOCKER_UNITS = {"B": 1, "kB": 1000, "KB": 1000, "MB": 1000 ** 2, "GB": 1000 ** 3, "TB": 1000 ** 4}
+
+
+def docker_size(text):
+    m = re.match(r"\s*([\d.]+)\s*([kKMGT]?B)", text or "")
+    if not m:
+        return 0
+    try:
+        return int(float(m.group(1)) * _DOCKER_UNITS.get(m.group(2), 1))
+    except ValueError:
+        return 0
+
+
+def docker_reclaimable():
+    """{тип: байт} того, что уберёт prune без томов, или None — нет CLI или демон не отвечает."""
+    if not docker_exe():
+        return None
+    if not (docker_cmd(["info", "--format", "{{.ServerVersion}}"], timeout=15) or "").strip():
+        return None   # демон не отвечает: Docker не запущен
+    out = docker_cmd(["system", "df", "--format", "{{json .}}"], timeout=60)
+    if out is None:
+        return None
+    sizes = {}
+    for line in out.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        kind = row.get("Type") if isinstance(row, dict) else None
+        if kind in ("Images", "Containers", "Build Cache"):   # тома (Local Volumes) — нет
+            sizes[kind] = docker_size(row.get("Reclaimable"))
+    return sizes
+
+
+def _space_docker():
+    total = sum((docker_reclaimable() or {}).values())
+    if total < SPACE_MIN:
+        return []
+    return [{"kind": "docker", "title": "Docker: неиспользуемые образы и контейнеры", "bytes": total,
+             "explain": "Команда docker system prune -a: удаляет образы, которые не нужны ни одному контейнеру,"
+                        " остановленные контейнеры и кэш сборки образов. Тома не трогаю.",
+             "lost": "Docker скачает образы заново, когда понадобятся (нужна сеть). Данные в томах остаются."
+                     " Место на Mac возвращается, когда Docker ужмёт свой диск, обычно за минуту.",
+             "safety": "redownload", "action": {"type": "command", "argv": ["docker"] + docker_prune_args()},
+             "check": {}}]
+
+
+def _space_paths_check(paths):
+    out = {}
+    for p in paths:
+        try:
+            out[canonical(p)] = list(identity(os.lstat(p)))
+        except OSError:
+            return None
+    return out
+
+
+def _space_docker_installer(live, now):
+    """Содержимое ~/Library/Application Support/com.docker.install (сама папка остаётся)."""
+    p = DOCKER_INSTALL_DIR
+    if not os.path.isdir(p) or os.path.islink(p):
+        return []
+    if live.busy(p) or live.cmd_mentions(p) or live.cmd_matches(DOCKER_INSTALLING_RX):
+        return []   # открыта или идёт установка/обновление Docker
+    if recently_written(p, window=SPACE_IDLE) is not False:
+        return []
+    try:
+        parts = sorted(os.path.join(p, n) for n in os.listdir(p))
+    except OSError:
+        return []
+    parts = [x for x in parts if not os.path.islink(x) and permitted(x) and second_key(x)]
+    if any(img.get("mount") and img["mount"].startswith(p + "/") for img in attached_images()):
+        return []   # внутри подключён образ обновления: его отключает уборка docker
+    size = sum(du(x, timeout=30) for x in parts)
+    ident = _space_paths_check(parts)
+    if not parts or size < SPACE_MIN or not ident:
+        return []
+    idle = now - newest_mtime(p)
+    return [{"kind": "docker_installer", "title": "Остатки установщика Docker", "bytes": size,
+             "explain": f"{short(p)}: файлы, которые установщик Docker скачал и не убрал; не открывалась {age(idle)}.",
+             "lost": "Установленный Docker не трогается. Если обновление ещё не поставлено, Docker скачает его заново.",
+             "safety": "redownload", "action": {"type": "remove", "paths": [short(x) for x in parts]},
+             "check": {"paths": ident, "root": p}}]
+
+
+def _space_builds(live, now):
+    """Сборки и общие папки /tmp по правилам ask_live_builds: с живым владельцем и без него."""
+    import pressure
+    me = _ModuleView()
+    out = []
+    for cand, data, why in pressure.ask_candidates(me, live, now):
+        if why and not why.startswith("живого владельца не видно"):
+            continue   # занято, свежая запись или задача закончена (уйдёт по обычным правилам)
+        size = sum(du(p, timeout=30) for p in cand.paths)
+        if size < SPACE_MIN:
+            continue
+        ident = _space_paths_check(list(cand.paths) + [cand.root])
+        if not ident:
+            continue
+        idle = data["idle"] if data else int(now - max(newest_mtime(p) for p in cand.paths))
+        owner = (f"Владелец: {pressure.owner_text(me, data['owner'])}." if data else "Живого владельца не видно.")
+        mins = pressure.rebuild_minutes(cand, size)
+        pkgs = cand.kind in ("tmp_pkgs", "job_pkgs")
+        what = "скачанные Swift-пакеты (checkouts, repositories)" if pkgs else "пересобираемый кэш сборки"
+        lost = (f"Пакеты скачаются заново при следующей сборке (нужна сеть), ≈{mins} мин." if pkgs
+                else f"Исходники и коммиты остаются; сессия, если продолжит, пересоберёт за ≈{mins} мин.")
+        out.append({"kind": cand.kind, "title": SPACE_KIND_TITLE.get(cand.kind, "Сборка") + f" «{os.path.basename(cand.root)}»",
+                    "bytes": size, "explain": f"{short(cand.root)}: {what}, записи нет {age(idle)}. {owner}",
+                    "lost": lost, "safety": "redownload" if pkgs else "rebuild",
+                    "action": {"type": "remove", "paths": [short(p) for p in cand.paths]},
+                    "check": {"paths": ident, "cand": {"kind": cand.kind, "root": cand.root, "paths": list(cand.paths),
+                                                       "checkout": cand.checkout, "tier": cand.tier, "job": cand.job}}})
+    return out
+
+
+def _release_checkouts():
+    """[(репозиторий, папка, воркtree ли)]: основные чекауты с воркtree, их воркtree, воркtree Codex."""
+    out = []
+    for repo in repo_roots():
+        out.append((repo, repo, False))
+        out += [(repo, wt, True) for wt in worktrees(repo)]
+    for wt in sorted(glob.glob(os.path.join(glob.escape(CODEX_WT), "*", "*"))):
+        out.append((os.path.basename(wt), os.path.realpath(wt), True))
+    return out
+
+
+def _version_key(v):
+    return tuple(int(x) for x in v.split("."))
+
+
+def release_artifacts():
+    """{репозиторий: [{"path", "version", "mtime", "worktree", "where"}]} — файлы выпуска в dist/release*.
+    Папка с версией в имени (dist/release-1.0.0) — один файл выпуска; иначе — её записи с версией."""
+    out = {}
+    for repo, root, is_wt in _release_checkouts():
+        for rel in sorted(glob.glob(os.path.join(glob.escape(root), "dist", "release*"))):
+            if os.path.islink(rel) or not os.path.isdir(rel):
+                continue
+            m = VERSION_RX.search(os.path.basename(rel))
+            entries = [(rel, m.group(1))] if m else []
+            if not m:
+                try:
+                    names = sorted(os.listdir(rel))
+                except OSError:
+                    names = []
+                for n in names:
+                    v = VERSION_RX.search(n)
+                    if v and not os.path.islink(os.path.join(rel, n)):
+                        entries.append((os.path.join(rel, n), v.group(1)))
+            for path, version in entries:
+                try:
+                    mt = write_time(os.lstat(path))
+                except OSError:
+                    continue
+                out.setdefault(repo, []).append({"path": path, "version": version, "mtime": mt, "worktree": is_wt,
+                                                 "where": root})
+    return out
+
+
+def release_offers(arts):
+    """{репозиторий: (что предложить, что остаётся)}: всё в воркtree, кроме самой новой копии самой
+    новой версии. Её не предлагаем никогда — даже если она лежит только в воркtree."""
+    picks = {}
+    for repo, items in arts.items():
+        if not items:
+            continue
+        top = max(_version_key(a["version"]) for a in items)
+        newest = max((a for a in items if _version_key(a["version"]) == top), key=lambda a: a["mtime"])
+        old = [a for a in items if a is not newest and a["worktree"]]
+        if old:
+            picks[repo] = (old, newest)
+    return picks
+
+
+def _space_releases(live, now):
+    out = []
+    for repo, (old, keep) in sorted(release_offers(release_artifacts()).items(), key=lambda kv: str(kv[0])):
+        old = [a for a in old if now - a["mtime"] >= SPACE_IDLE and not live.busy(a["path"])
+               and permitted(a["path"]) and second_key(a["path"])]
+        if not old:
+            continue
+        size = sum(du(a["path"], timeout=30) for a in old)
+        ident = _space_paths_check([a["path"] for a in old])
+        if size < SPACE_MIN or not ident:
+            continue
+        versions = sorted({a["version"] for a in old}, key=_version_key)
+        names = sorted({os.path.basename(a["where"]) for a in old})
+        vtext = ", ".join(versions[:-1]) + " и " + versions[-1] if len(versions) > 1 else versions[0]
+        out.append({"kind": "release", "title": f"Старые сборки {vtext} ({os.path.basename(str(repo))})", "bytes": size,
+                    "explain": f"dist/release в воркtree {', '.join(names[:4])}{' и др.' if len(names) > 4 else ''}:"
+                               f" готовые файлы выпуска (.dmg, .zip) и их копии.",
+                    "lost": f"Опубликованная {keep['version']} остаётся: {short(keep['path'])}. Старые при нужде"
+                            f" пересобираются из тега.",
+                    "safety": "gone", "action": {"type": "remove", "paths": [short(a["path"]) for a in old]},
+                    "check": {"paths": ident, "keep": keep["path"]}})
+    return out
+
+
+def _space_pauses(free, now, cfg):
+    """Идущие сборки — «поставить на паузу»: место не освобождается, но перестаёт таять."""
+    resume_gb = _throttle_limits(cfg)[1]
+    if free is None or free >= resume_gb * GB:
+        return []
+    out = []
+    for b in crisis_builds(throttle_procs() or [], jobs=load_jobs()):
+        if b["paused"] or not b.get("start"):
+            continue
+        out.append({"kind": "pause", "title": f"Пауза сборки {b['label']}", "bytes": 0,
+                    "explain": f"Пишет на диск, идёт {age(b['etime'])}. Места не освобождает, но оно перестанет таять.",
+                    "lost": f"Ничего не удаляется и не завершается: процессы замрут (SIGSTOP). Продолжу сам, когда"
+                            f" свободно станет {resume_gb:g} ГБ, или нажмите «Продолжить».",
+                    "safety": "pause", "action": {"type": "pause", "pid": b["pid"], "name": b["name"]},
+                    "check": {"pid": b["pid"], "start": b["start"], "name": b["name"]}})
+    return out
+
+
+def _space_decisions(now, seen):
+    """Открытые вопросы decisions.json об удалении: строки того же окна, «да» — тем же путём (decide)."""
+    out = []
+    for x in load_decisions()["pending"]:
+        if x.get("expires", 0) <= now or is_memory_decision(x) or is_build_decision(x):
+            continue
+        if not x.get("bytes") or not x.get("id") or canonical(x.get("path") or "/") in seen:
+            continue
+        label = SPACE_DECISION_TITLE.get(x.get("sweep"), "Папка")
+        out.append({"kind": "decision", "title": f"{label} «{os.path.basename(str(x.get('path')).rstrip('/'))}»",
+                    "bytes": x["bytes"], "explain": x.get("explain") or "", "lost": x.get("safe") or "",
+                    "safety": "ask", "action": {"type": "decision", "id": x["id"], "paths": [x.get("short")]},
+                    "check": {"decision": x["id"]}})
+    return out
+
+
+def _space_target(cfg):
+    """(сколько нужно свободного, кто ждёт): сборки на паузе ждут resume_gb, иначе SPACE_TARGET_GB."""
+    waiting = [e.get("name") for e in load_throttle() if e.get("name")]
+    if waiting:
+        return int(_throttle_limits(cfg)[1] * GB), "сборки " + ", ".join(waiting[:2]) + " (на паузе)"
+    return int(SPACE_TARGET_GB * GB), None
+
+
+def space_header(free, target, who):
+    need = max(0, target - (free or 0))
+    if need <= 0:
+        return f"Свободно {_gb(free)} — запаса хватает. Что из этого удалить?"
+    if who:
+        return (f"Для {who} нужно освободить {_gb(need)}: сейчас свободно {_gb(free)}, продолжу от {_gb(target)}."
+                f" Что из этого удалить?")
+    return (f"Чтобы было хотя бы {_gb(target)} свободного, нужно освободить {_gb(need)}: сейчас свободно"
+            f" {_gb(free)}. Что из этого удалить?")
+
+
+def space_untouched():
+    out = [{"label": label, "why": why} for path, label, why in SPACE_UNTOUCHED if os.path.exists(path)]
+    if any(glob.glob(os.path.join(glob.escape(r), "*", "node_modules")) for r in DEV_ROOTS):
+        out.append({"label": "node_modules проектов", "why": "без них проект не запустится до npm install"})
+    return out
+
+
+def space_options(now=None, free=None, live=None, cfg=None):
+    """Собрать окно. Только читает (du, lsof, ps, docker system df) и пишет SPACE_FILE."""
+    now = now if now is not None else time.time()
+    cfg = cfg if cfg is not None else config()
+    free = free if free is not None else free_bytes()
+    mode = heuristic_mode("space_checklist", cfg)
+    items = []
+    if mode != "off":
+        live = live or guard_live(fresh=True)
+        for part in (lambda: _space_builds(live, now), lambda: _space_docker_installer(live, now),
+                     lambda: _space_releases(live, now), _space_docker, lambda: _space_pauses(free, now, cfg)):
+            try:
+                items += part()
+            except Exception:
+                pass   # один источник не роняет окно
+        seen = {p for it in items for p in (it.get("check") or {}).get("paths", {})}
+        items += _space_decisions(now, seen)
+    items.sort(key=lambda it: (it["kind"] == "pause", -it["bytes"]))
+    for it in items:
+        it["id"] = hashlib.sha1(json.dumps([it["kind"], it["action"]], sort_keys=True, ensure_ascii=False)
+                                .encode()).hexdigest()[:10]
+    target, who = _space_target(cfg)
+    untouched = space_untouched()
+    offers = fresh_offers(load_state(), now) or {}
+    manual = [f"{o['label']} {_gb(o['bytes'])} — {o['how']}" for o in offers.get("items") or []]
+    rep = {"mode": mode, "updated_epoch": int(now), "free_bytes": free, "target_bytes": target,
+           "need_bytes": max(0, target - (free or 0)), "waiting": who, "header": space_header(free, target, who),
+           "items": items, "untouched": untouched, "manual": manual,
+           "footer": ("Не трогаю: " + "; ".join(f"{u['label']} — {u['why']}" for u in untouched) + ".")
+           if untouched else None}
+    _write_atomic(SPACE_FILE, json.dumps(rep, ensure_ascii=False))
+    return rep
+
+
+def space_public(rep):
+    """То, что видят человек и DiskPulse: без внутренних отпечатков проверки."""
+    out = dict(rep)
+    out["items"] = [{k: v for k, v in it.items() if k != "check"} for it in rep.get("items") or []]
+    return out
+
+
+def space_lines(rep):
+    lines = [rep["header"], ""]
+    for it in rep["items"]:
+        size = f" ({_gb(it['bytes'])})" if it["bytes"] else ""
+        lines.append(f"[ ] {it['title']}{size} — {it['explain']} {it['lost']}  [{it['id']}]")
+    if not rep["items"]:
+        lines.append("Удалять сейчас нечего: всё найденное занято работой или свежее.")
+    lines += ["Вручную: " + m for m in rep.get("manual") or []]
+    if rep.get("footer"):
+        lines += ["", rep["footer"]]
+    return lines
+
+
+def _space_journal(it, freed, ok, why):
+    paths = (it.get("action") or {}).get("paths") or []
+    try:
+        os.makedirs(os.path.dirname(REMOVED_LOG), exist_ok=True)
+        with open(REMOVED_LOG, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": dt.datetime.now().isoformat(timespec="seconds"), "trigger": "space",
+                                 "sweep": "space_" + it["kind"], "tier": "ask",
+                                 "why": it["title"] + (f" — {why}" if why else ""), "bytes": freed if ok else 0,
+                                 "approximate": False, "approved": True, "kept": not ok, "n_paths": len(paths),
+                                 "paths": paths[:40]}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _space_remove(it, now):
+    """Удалить пути пункта после перепроверки. (сделано, почему нет / примечание)."""
+    global APPROVED_IDENTITIES, DRY_RUN
+    import pressure
+    chk = it.get("check") or {}
+    idents = {p: tuple(v) for p, v in (chk.get("paths") or {}).items()}
+    if not idents:
+        return False, "непонятная цель"
+    for p, ident in idents.items():
+        try:
+            if identity(os.lstat(p)) != ident:
+                return False, "объект заменён после показа — не тронут"
+        except OSError:
+            return False, "уже нет на месте"
+    live = guard_live(fresh=True)
+    cand = chk.get("cand")
+    if it["kind"] == "docker_installer":
+        p = chk.get("root") or DOCKER_INSTALL_DIR
+        if live.cmd_matches(DOCKER_INSTALLING_RX) or live.busy(p) or live.cmd_mentions(p):
+            return False, "идёт установка Docker — не тронуто"
+        if recently_written(p, window=SPACE_IDLE) is not False:
+            return False, "в папку писали меньше часа назад — не тронута"
+    elif it["kind"] == "release":
+        if not os.path.exists(chk.get("keep") or "/nonexistent"):
+            return False, "самой новой копии выпуска больше нет — старые оставлены"
+        for p in idents:
+            if recently_written(p, window=SPACE_IDLE) is not False:
+                return False, "в файлы выпуска писали меньше часа назад — не тронуты"
+    elif cand:
+        c = pressure.Candidate(cand["kind"], cand["root"], list(cand["paths"]), cand.get("checkout"),
+                               cand.get("tier", 1), cand.get("job"))
+        why = pressure.ask_recheck(_ModuleView(), c, now)
+        if why:
+            return False, why
+    else:
+        return False, "непонятная цель"
+    paths = [p for p in idents if not (cand and p == canonical(cand["root"]) and len(idents) > 1)]
+    MEASURED_IDENTITIES.clear()
+    MEASURED_IDENTITIES.update(idents)
+    APPROVED_IDENTITIES = dict(idents)
+    DRY_RUN = False
+    done, why = 0, None
+    try:
+        for p in paths:
+            try:
+                remove(p)   # единственный путь удаления: два ключа, тот же inode, последний взгляд
+                done += 1
+            except (Skipped, Refused) as exc:
+                why = why or str(exc)
+    finally:
+        APPROVED_IDENTITIES = None
+        DRY_RUN = True
+    if not done:
+        return False, (why or "ничего не удалось") + " — не тронуто"
+    return True, (f"оставлено {len(paths) - done} из {len(paths)}: {why}" if done < len(paths) else None)
+
+
+def _space_docker_apply():
+    if docker_reclaimable() is None:
+        return False, "Docker не запущен — ничего не сделано"
+    out = docker_cmd(docker_prune_args(), timeout=900)
+    if out is None:
+        return False, "docker system prune не прошёл"
+    m = re.search(r"Total reclaimed space:\s*(\S+)", out)
+    return True, (f"Docker сообщил: освобождено {m.group(1)}" if m else None)
+
+
+def space_apply(ids, now=None, wait=60):
+    """Исполнить выбранное человеком. Каждый пункт перепроверяется прямо перед действием, отказ
+    одного не останавливает остальные. {"ok", "results": [...], "free_before", "free_after", "freed"}."""
+    now = now if now is not None else time.time()
+    rep = _read_json(SPACE_FILE, {})
+    rep = rep if isinstance(rep, dict) else {}
+    items = {it.get("id"): it for it in (rep.get("items") or []) if isinstance(it, dict)}
+    stale = not rep or now - (rep.get("updated_epoch") or 0) > SPACE_TTL
+    want = [i for i in dict.fromkeys(ids) if i]
+    # Сначала паузы (место перестаёт таять), потом удаление, вопросы decisions — своим путём в конце.
+    order = sorted(want, key=lambda i: ((items.get(i) or {}).get("kind") != "pause",
+                                        (items.get(i) or {}).get("kind") == "decision"))
+    free_before = free_bytes()
+    results, lock = [], None
+    try:
+        for iid in order:
+            it = items.get(iid)
+            row = {"id": iid, "title": (it or {}).get("title") or iid, "ok": False, "freed": 0, "reason": None}
+            results.append(row)
+            if it is None:
+                row["reason"] = "нет в списке — откройте его заново"
+                continue
+            if stale:
+                row["reason"] = "список устарел — откройте его заново, проверю всё ещё раз"
+                continue
+            if it["kind"] == "decision" and lock is not None:
+                lock.release()   # decide берёт ту же блокировку сам
+                lock = None
+            before = free_bytes()
+            try:
+                kind = it["kind"]
+                if kind == "pause":
+                    c = it["check"]
+                    res = throttle_manual("pause", c["pid"], c["start"], c["name"], now=now)
+                    ok, why = True, res.get("reason")
+                elif kind == "decision":
+                    res = answer_decision(it["check"]["decision"], True, by="human")
+                    ok, why = bool(res.get("ok")), res.get("reason") or res.get("note")
+                else:
+                    if lock is None:
+                        assert_config()
+                        lock = Lock()
+                        deadline = time.time() + wait
+                        while not lock.acquire():
+                            if lock.error or time.time() > deadline:
+                                msg = lock.error or "идёт другая уборка — попробуйте через минуту"
+                                lock = None
+                                raise Refused(msg)
+                            time.sleep(3)
+                    ok, why = _space_docker_apply() if kind == "docker" else _space_remove(it, now)
+            except Refused as exc:
+                ok, why = False, str(exc)
+            except Exception as exc:   # один пункт не роняет остальные
+                ok, why = False, f"ошибка: {exc}"
+            after = free_bytes()
+            row["ok"], row["reason"] = bool(ok), why
+            if ok and before is not None and after is not None:
+                row["freed"] = max(0, after - before)
+            if it["kind"] != "decision":
+                _space_journal(it, row["freed"], ok, why)
+    finally:
+        if lock is not None:
+            lock.release()
+    if any(r["ok"] for r in results):
+        def gone(d):   # вопросы о том, чего больше нет, снять
+            d["pending"] = [x for x in d["pending"] if is_build_decision(x) or is_memory_decision(x)
+                            or os.path.lexists(x.get("path") or "/")]
+        update_decisions(gone)
+    free_after = free_bytes()
+    return {"ok": any(r["ok"] for r in results), "results": results, "free_before": free_before,
+            "free_after": free_after,
+            "freed": max(0, free_after - free_before) if free_before is not None and free_after is not None else 0}
+
+
+def space_apply_lines(res):
+    lines = []
+    for r in res["results"]:
+        lines.append(("✓ " if r["ok"] else "✗ ") + r["title"]
+                     + (f" — освобождено {_gb(r['freed'])}" if r["ok"] and r["freed"] else "")
+                     + (f" ({r['reason']})" if r.get("reason") else ""))
+    lines.append(f"Свободно было {_gb(res['free_before'])}, стало {_gb(res['free_after'])}.")
+    return lines
+
+
 # --- main ------------------------------------------------------------------
 
 def main():
@@ -11503,7 +12069,7 @@ def main():
     ap.add_argument("cmd", choices=["pressure", "audit", "plan", "clean", "hook", "scheduled", "watch", "status",
                                     "configure", "terminate", "guard", "discover", "history",
                                     "decisions", "decide", "memory", "throttle", "sessions", "session",
-                                    "restore", "crisis"])
+                                    "restore", "crisis", "space-options", "space-apply"])
     ap.add_argument("--deep", action="store_true", help="включить deep независимо от свободного места")
     ap.add_argument("--ask", action="store_true",
                     help="plan/clean: включить пункты «с согласия» (человек уже подтвердил их)")
@@ -11511,6 +12077,7 @@ def main():
                     help="clean --ask без плана DiskPulse: ровно эти папки, подтверждённые человеком")
     ap.add_argument("--days", type=int, default=7, help="history: за сколько дней")
     ap.add_argument("--id", help="decide: id решения из decisions")
+    ap.add_argument("--ids", default="", help="space-apply: id отмеченных строк окна через запятую")
     ap.add_argument("--approve", action="store_true", help="decide: удалить (человек сказал «да»)")
     ap.add_argument("--decline", action="store_true", help="decide: оставить и больше не спрашивать")
     ap.add_argument("--scan", action="store_true", help="decisions: найти кандидатов заново (lsof, до минуты)")
@@ -11620,6 +12187,17 @@ def main():
     if args.cmd == "crisis":
         sec = crisis_explain_section()
         print(json.dumps(sec, ensure_ascii=False, indent=1) if args.json else "\n".join(crisis_lines(sec)))
+        return
+    if args.cmd == "space-options":
+        rep = space_public(space_options())
+        print(json.dumps(rep, ensure_ascii=False, indent=1) if args.json else "\n".join(space_lines(rep)))
+        return
+    if args.cmd == "space-apply":
+        ids = [i.strip() for i in args.ids.split(",") if i.strip()]
+        if not ids:
+            ap.error("space-apply needs --ids a,b,c (из space-options)")
+        res = space_apply(ids)
+        print(json.dumps(res, ensure_ascii=False) if args.json else "\n".join(space_apply_lines(res)))
         return
     if args.cmd == "decide":
         if not args.id or args.approve == args.decline:
