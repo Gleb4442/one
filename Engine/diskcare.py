@@ -148,8 +148,10 @@ GUARD_GB = 5           # guard: тяжёлые команды ниже этог�
 # pressure_crisis — кризисный сценарий (Scenario в pressure.py), включается отдельно от него.
 # ask_live_builds — вопрос человеку о простаивающих сборках живых владельцев (pressure.py,
 # live_build_ask). По умолчанию on: спрашивать не значит удалять, удаляет только «да».
+# crisis_explain — сводка человеку при нехватке места, вопросы «поставить сборку на паузу» и
+# уведомление о каждой паузе очереди. По умолчанию on: только говорит и спрашивает.
 HEURISTICS = {"memory_link": "on", "resume_guard": "on", "pressure_evict": "shadow", "pressure_crisis": "shadow",
-              "arm_disk_queue": "shadow", "ask_live_builds": "on"}
+              "arm_disk_queue": "shadow", "ask_live_builds": "on", "crisis_explain": "on"}
 PIN_ID_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -187,7 +189,7 @@ def load_config():
                                     (SIGSTOP) лишние параллельные сборки (true)
       throttle_pause_gb       число приостанавливать ниже стольких ГБ свободного (4)
       throttle_resume_gb      число продолжать от стольких ГБ свободного (8)
-      heuristics              {имя: "off"|"shadow"|"on"} режим эвристик (memory_link: on, resume_guard: on);
+      heuristics              {имя: "off"|"shadow"|"on"} режим эвристик (memory_link: on, resume_guard: on, crisis_explain: on);
                                     shadow — только пишет в diskcare-shadow.jsonl, что сделала бы
       evict_paused_job_builds bool  вытеснитель может брать сборки задач working/blocked без
                                     записи и процессов: только ниже 5 ГБ, самые старые первыми (false)
@@ -6679,6 +6681,7 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None, 
         "unaccounted": disc if disc and time.time() - disc.get("ts", 0) <= 12 * HOUR else None,
         "memory": mem,
         "throttle": _throttle_status(cfg),
+        "crisis_explain": crisis_explain_section(now),
         "pressure": pressure_section(now),
         "attribution": current_attribution(state, now),
         "pins": {"paths": [short(p) for p in PIN_PATHS], "jobs": sorted(PIN_JOBS)},
@@ -6720,11 +6723,19 @@ def render_report(s):
     lines.append(f"- сейчас: сборок {a['builds']}, симуляторов {a['booted_sims']}, "
                  f"сессий Claude {a.get('claude_sessions', 0)} (фоновых задач {a['live_jobs']}), "
                  f"своп {fmt(a['swap_used_bytes'])}")
+    ce = s.get("crisis_explain")
+    if ce and ce.get("lines"):
+        lines.append(f"- кризис места: {ce['lines'][0]}")
+        for t in ce["lines"][1:]:
+            lines.append(f"  - {t.lstrip('• ')}")
     th = s.get("throttle") or {}
     if th.get("paused"):
         lines.append(f"- очередь сборок: приостановлено {len(th['paused'])} ("
                      + ", ".join(f"{x['name']} pid {x['pid']}" for x in th["paused"])
                      + f"), продолжу от {th['resume_gb']:g} ГБ")
+        for x in th["paused"]:
+            if x.get("text"):
+                lines.append(f"  - {x['text']}")
     at = s.get("attribution")
     if at and at.get("top"):
         lines.append(f"- выросло за ~{max(1, round(at['since_s'] / 60))} мин: "
@@ -7096,7 +7107,8 @@ def scan_live_build_decisions(free, crisis=False, now=None, ctx=None):
         return []
     d = load_decisions()
     declined = {p: v for p, v in d["declined"].items() if decline_active(v, now)}
-    old = {x["path"]: x for x in d["pending"] if x.get("expires", 0) > now and not is_memory_decision(x)}
+    old = {x["path"]: x for x in d["pending"] if x.get("expires", 0) > now and not is_memory_decision(x)
+           and not is_build_decision(x)}
     pending, new = [], []
     for it in sorted(items, key=lambda i: -i.size):
         path = canonical(it.target)
@@ -7114,8 +7126,10 @@ def scan_live_build_decisions(free, crisis=False, now=None, ctx=None):
     def merge(fresh):
         # Прежние вопросы о сборках живых сессий заменяются свежими (ожила — вопрос снят),
         # остальные вопросы и ответы не трогаются.
-        keep = [x for x in fresh["pending"] if x.get("sweep") != "live_build_ask" and x.get("path") not in paths]
-        fresh["pending"] = keep + pending
+        keep = [x for x in fresh["pending"] if x.get("sweep") != "live_build_ask"
+                and (is_build_decision(x) or x.get("path") not in paths)]
+        builds = [x for x in keep if is_build_decision(x)]   # пауза сборок — впереди
+        fresh["pending"] = builds + [x for x in keep if not is_build_decision(x)] + pending
     update_decisions(merge)
     if new and not decisions_ui_alive() and config().get("notify", True):
         notify("Диск: нужно ваше решение",
@@ -7132,7 +7146,8 @@ def scan_decisions(free, now=None, ctx=None):
     items = [i for i in collect(ctx, only=ASK_SWEEPS, quiet=True) if i.tier == "ask" and i.target]
     d = load_decisions()
     declined = {p: v for p, v in d["declined"].items() if decline_active(v, now)}
-    old = {x["path"]: x for x in d["pending"] if x.get("expires", 0) > now and not is_memory_decision(x)}
+    old = {x["path"]: x for x in d["pending"] if x.get("expires", 0) > now and not is_memory_decision(x)
+           and not is_build_decision(x)}
     # Вытеснитель включён: пересобираемое уходит само, человека о нём не спрашиваем.
     # Сборки задач на паузе — только если разрешены; воркtree и симуляторы — как раньше.
     auto = set()
@@ -7162,8 +7177,10 @@ def scan_decisions(free, now=None, ctx=None):
             break
     def merge(fresh):
         # Поиск шёл до минуты: вопросы о памяти и ответы, пришедшие за это время, не стирать.
-        mem = [x for x in fresh["pending"] if is_memory_decision(x) and x.get("expires", 0) > now]
-        fresh["pending"] = mem + pending
+        mem = [x for x in fresh["pending"] if (is_memory_decision(x) or is_build_decision(x))
+               and x.get("expires", 0) > now]
+        builds = [x for x in mem if is_build_decision(x)]   # пауза сборок — впереди
+        fresh["pending"] = builds + [x for x in mem if not is_build_decision(x)] + pending
         fresh["declined"] = {p: v for p, v in fresh["declined"].items() if decline_active(v, now)}
     update_decisions(merge)
     return new
@@ -7205,6 +7222,8 @@ def answer_decision(decision_id, approve, wait=90, by=None):
         raise Refused("Решение не найдено или уже принято")
     if is_memory_decision(x):
         return answer_memory_decision(x, approve)
+    if is_build_decision(x):
+        return answer_build_decision(x, approve, by=by)
     now = time.time()
 
     def forget(fresh):
@@ -10237,12 +10256,12 @@ def memory_section():
     return sec
 
 
-def _patch_status(section):
-    """Секцию памяти — в уже записанный status.json; поля диска не трогаются."""
+def _patch_status(section, key="memory"):
+    """Секцию памяти (или объяснения кризиса) — в уже записанный status.json; поля диска не трогаются."""
     s = _read_json(STATUS, {})
     if not s.get("level"):
         return
-    s["memory"] = section
+    s[key] = section
     _write_atomic(STATUS, json.dumps(s, ensure_ascii=False, indent=1))
     try:
         _write_atomic(REPORT, render_report(s))
@@ -10486,6 +10505,7 @@ def watch():
     except Exception:
         pass   # проверка памяти не должна ронять тик диска
     throttle_safe()   # очередь сборок — тоже мимо блокировки уборки
+    crisis_explain_safe()
     lock = Lock()
     if not lock.acquire():
         return   # чистит кто-то другой; его статус и так свежий
@@ -10653,6 +10673,8 @@ THROTTLE_MIN_HOLD = 60             # с: меньше не держим — ин
 THROTTLE_LAST_GB = 1
 THROTTLE_LAST_ETA_S = 5 * 60
 THROTTLE_MAX_HOLD_LAST = 20 * 60
+THROTTLE_SPARE_S = 15 * 60         # «Продолжить» человека: столько очередь эту сборку сама не трогает
+THROTTLE_NOTICES = 10
 _APP_RX = re.compile(r"\.app/Contents/MacOS/")
 
 
@@ -10770,14 +10792,99 @@ def load_throttle():
         if isinstance(paused, list) else []
 
 
+def _throttle_extra(now=None):
+    """Кроме очереди в throttle.json: spared — «Продолжить» человека (такую сборку очередь
+    THROTTLE_SPARE_S сама не останавливает), notices — что очередь сделала и почему."""
+    now = now if now is not None else time.time()
+    data = _read_json(THROTTLE_FILE, {})
+    data = data if isinstance(data, dict) else {}
+    spared = [x for x in data.get("spared") or [] if isinstance(x, dict) and isinstance(x.get("pid"), int)
+              and (x.get("until") or 0) > now]
+    notices = [x for x in data.get("notices") or [] if isinstance(x, dict)][-THROTTLE_NOTICES:]
+    return {"spared": spared, "notices": notices}
+
+
+def _save_throttle(entries, extra):
+    _write_atomic(THROTTLE_FILE, json.dumps({"paused": entries, "spared": extra.get("spared") or [],
+                                             "notices": (extra.get("notices") or [])[-THROTTLE_NOTICES:]},
+                                            ensure_ascii=False))
+
+
+def _throttle_lock(report):
+    """Блокировка очереди (до 2 с) или None — тогда в report busy/error."""
+    import fcntl
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        lock_file = open(THROTTLE_LOCK, "a+")
+    except OSError as exc:
+        report["error"] = str(exc)
+        return None
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lock_file
+        except OSError:
+            if time.monotonic() > deadline:
+                report["busy"] = True
+                lock_file.close()
+                return None
+            time.sleep(0.05)
+
+
+def _pause_texts(free, eta_s, pause_gb, resume_gb, running, last_one, force):
+    """(почему, когда продолжу) — по-русски, для уведомления и строки статуса."""
+    left = f", до заполнения ~{max(1, round(eta_s / 60))} мин" if eta_s is not None else ""
+    if last_one:
+        why = (f"свободно {fmt(free)}{left} — остановил даже последнюю сборку: иначе она упала бы"
+               f" с «нет места на диске»")
+        when = (f"Продолжу сам, когда свободно станет больше {THROTTLE_LAST_GB:g} ГБ, но не позже чем через"
+                f" {THROTTLE_MAX_HOLD_LAST // 60} мин.")
+    else:
+        others = max(0, running - 1)
+        why = (f"свободно {fmt(free)}{left}, а параллельно идут ещё {others} сб." if others
+               else f"свободно {fmt(free)}{left}")
+        if force:
+            why = "кризис диска: " + why
+        when = f"Продолжу сам, когда свободно станет {resume_gb:g} ГБ или закончатся остальные сборки."
+    return why, when
+
+
+def _announce_pause(cfg):
+    """Паузу сборки человек узнаёт всегда (heuristics.crisis_explain, по умолчанию on), даже когда
+    кризисный сценарий глушит остальные уведомления; выключить — общий notify: false."""
+    try:
+        user = config()
+    except Exception:
+        user = {}
+    if heuristic_mode("crisis_explain", user) != "off":
+        return user.get("notify", True) is not False
+    return cfg.get("notify", True) is not False
+
+
 def throttle_summary(cfg=None):
     """Для статуса: что приостановлено очередью сборок (без ps и сигналов)."""
     cfg = cfg if cfg is not None else config()
     pause, resume = _throttle_limits(cfg)
+    now = time.time()
+    notices = [n for n in _throttle_extra(now)["notices"] if now - (n.get("ts") or 0) <= 30 * 60]
     return {"enabled": cfg.get("throttle", True) is not False, "pause_gb": pause, "resume_gb": resume,
             "paused": [{"pid": e["pid"], "name": e.get("name"), "since": e.get("ts"),
-                        "free_at_pause": e.get("free"), "children": len(e.get("children") or [])}
-                       for e in load_throttle()]}
+                        "free_at_pause": e.get("free"), "children": len(e.get("children") or []),
+                        "by": e.get("by") or "engine", "why": e.get("why"), "when": e.get("when"),
+                        "text": throttle_entry_text(e, resume, now)}
+                       for e in load_throttle()],
+            "notice": notices[-1] if notices else None}
+
+
+def throttle_entry_text(e, resume_gb, now=None):
+    """Строка статуса: что стоит на паузе, кто поставил, почему, когда продолжится."""
+    now = now if now is not None else time.time()
+    who = "по вашему решению" if e.get("by") == "human" else "DiskPulse"
+    since = dt.datetime.fromtimestamp(e.get("ts") or now).strftime("%H:%M")
+    when = e.get("when") or f"Продолжу сам от {float(e.get('resume_gb') or resume_gb):g} ГБ свободного."
+    why = f" Почему: {e['why']}." if e.get("why") else ""
+    return f"На паузе с {since} ({who}): сборка {e.get('name')}.{why} {when}"
 
 
 def _resume_entry(e, act):
@@ -10796,7 +10903,6 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
     want_paused — кризисный сценарий: сколько сборок должно стоять (-1 — все, кроме самой
     старой), не дожидаясь порогов. resume_at_gb — порог продолжения вместо настроек.
     Возвращает {"action": None|"pause"|"resume", "skip": почему не приостановили, ...}."""
-    import fcntl
     cfg = cfg if cfg is not None else config()
     now = now if now is not None else time.time()
     enabled = cfg.get("throttle", True) is not False
@@ -10806,24 +10912,12 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
     free = free if free is not None else free_bytes()
     report = {"act": bool(act), "enabled": enabled, "pause_gb": pause_gb, "resume_gb": resume_gb,
               "free_bytes": free, "action": None, "builds": [], "paused": [], "dropped": []}
-    try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        lock_file = open(THROTTLE_LOCK, "a+")
-    except OSError as exc:
-        report["error"] = str(exc)
+    lock_file = _throttle_lock(report)
+    if lock_file is None:
         return report
     with lock_file:
-        deadline = time.monotonic() + 2
-        while True:
-            try:
-                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError:
-                if time.monotonic() > deadline:
-                    report["busy"] = True
-                    return report
-                time.sleep(0.05)
         entries = load_throttle()
+        extra = _throttle_extra(now)
         if not enabled and not entries:
             report["skip"] = "выключено"
             return report
@@ -10849,6 +10943,10 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
         mine = {e["pid"] for e in entries}
         roots = build_roots(procs)
         running = [r for r in roots if r["pid"] not in mine and not r["stopped"]]
+        # «Продолжить» человека: эту сборку очередь сама не останавливает THROTTLE_SPARE_S.
+        spared = {x["pid"] for x in extra["spared"] if x.get("start") and proc_start(x["pid"]) == x["start"]}
+        extra["spared"] = [x for x in extra["spared"] if x["pid"] in spared]
+        pausable = [r for r in running if r["pid"] not in spared]
         report["builds"] = [{"pid": r["pid"], "name": _build_name(r["cmd"]), "etime": r["etime"],
                              "stopped": r["stopped"], "queued": r["pid"] in mine} for r in roots]
         title = None
@@ -10879,16 +10977,24 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
             report["skip"] = "работающих сборок нет"
         elif len(running) < 2 and not last_one and not force:
             report["skip"] = "одна сборка: последнюю не останавливаем"
-        if entries and may_resume:
-            e = min(entries, key=lambda x: float(x.get("start") or 0))
+        elif not pausable:
+            report["skip"] = "человек попросил не останавливать"
+        # Пауза по решению человека (manual) продолжается только от порога продолжения:
+        # «нет других сборок» её не снимает — человек остановил и последнюю.
+        resumable = [e for e in entries if not e.get("manual")
+                     or (free is not None and free >= float(e.get("resume_gb") or resume_gb) * GB)]
+        if resumable and may_resume:
+            e = min(resumable, key=lambda x: float(x.get("start") or 0))
             pids = _resume_entry(e, act)
             entries = [x for x in entries if x is not e]
             report.update(action="resume", target={"pid": e["pid"], "name": e.get("name"), "pids": pids})
             title = (f"Сборка {e.get('name')} продолжена",
                      f"свободно {fmt(free)}" if running else f"свободно {fmt(free)}, других сборок нет")
-        elif enabled and running and ((need_pause and len(running) >= 2) or last_one or force):
+        elif enabled and pausable and ((need_pause and len(running) >= 2) or last_one or force):
+            why, when = _pause_texts(free, eta_s, pause_gb, resume_gb, len(running),
+                                     last_one and len(running) < 2, force)
             # Самые молодые первыми; force — сколько просит сценарий, иначе одну за проход.
-            for r in sorted(running, key=lambda x: (x["etime"], -x["pid"]))[:max(1, force)]:
+            for r in sorted(pausable, key=lambda x: (x["etime"], -x["pid"]))[:max(1, force)]:
                 start = proc_start(r["pid"])
                 if not start:
                     continue
@@ -10902,15 +11008,28 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
                         _throttle_signal(k["pid"], signal.SIGSTOP)
                 if ok:
                     entries.append({"pid": r["pid"], "start": start, "name": name, "cmd": r["cmd"][:300],
-                                    "ts": int(now), "free": free, "children": kids})
+                                    "ts": int(now), "free": free, "children": kids, "by": "engine",
+                                    "why": why, "when": when, "resume_gb": resume_gb})
                     report.setdefault("targets", []).append(r["pid"])
                     report.update(action="pause", target={"pid": r["pid"], "name": name,
                                                           "pids": [r["pid"]] + [k["pid"] for k in kids]})
-                    title = (f"Сборка {name} приостановлена", f"свободно {fmt(free)}; продолжу от {resume_gb:g} ГБ")
+            if report["action"] == "pause":
+                names = ", ".join(e["name"] for e in entries if e["pid"] in report["targets"])
+                label = names if len(report["targets"]) == 1 else f"{len(report['targets'])} сб. ({names})"
+                text = f"Почему: {why}. {when} Ничего не удалено и не завершено."
+                report["notice"] = {"ts": int(now), "action": "pause", "pids": report["targets"],
+                                    "name": label, "why": why, "when": when, "text": text}
+                title = (f"Сборка {label} приостановлена, чтобы не кончилось место", text)
+        if report["action"] == "resume":
+            report["notice"] = {"ts": int(now), "action": "resume", "pids": [report["target"]["pid"]],
+                                "name": report["target"]["name"], "text": title[1] if title else ""}
         report["paused"] = [{"pid": e["pid"], "name": e.get("name"), "since": e.get("ts")} for e in entries]
         if act:
-            _write_atomic(THROTTLE_FILE, json.dumps({"paused": entries}, ensure_ascii=False))
-            if title and cfg.get("notify", True):
+            if report.get("notice"):
+                extra["notices"].append(report["notice"])
+            _save_throttle(entries, extra)
+            pause_note = report["action"] == "pause" and _announce_pause(cfg)
+            if title and (pause_note or (report["action"] != "pause" and cfg.get("notify", True))):
                 try:
                     notify(title[0], title[1])
                 except Exception:
@@ -10937,6 +11056,25 @@ def throttle_safe():
         return None
 
 
+def crisis_explain_safe():
+    """Объяснение кризиса из watch — только когда постоянного процесса нет или он молчит:
+    у него есть скорость за минуты, у watch — за 45 мин."""
+    if os.environ.get("DISKCARE_NO_THROTTLE"):
+        return None
+    p = pressure_section()
+    if p and not p.get("stale"):
+        return None
+    try:
+        state = load_state()
+        now = time.time()
+        free = free_bytes()
+        probe = dict(state)
+        add_sample(probe, now, free)
+        return crisis_explain_tick(free, fill_rate(probe, now), now=now, state=state)
+    except Exception:
+        return None
+
+
 def throttle_lines(rep):
     lines = [f"очередь сборок: {'вкл' if rep.get('enabled') else 'выкл'}, пауза ниже {rep.get('pause_gb'):g} ГБ, "
              f"продолжение от {rep.get('resume_gb'):g} ГБ; свободно {fmt(rep.get('free_bytes'))}"
@@ -10957,6 +11095,399 @@ def throttle_lines(rep):
     return lines
 
 
+# --- crisis_explain: объяснение человеку и вопросы о паузе сборок -------------------
+#
+# 2026-11-02 место упало на 8 ГБ за 10 мин до 150 МБ: три параллельные сборки и своп
+# ~9 ГБ. Очередь молча остановила одну сборку, последнюю она не трогает, а человек узнал
+# всё из другой сессии агента. Теперь ниже CRISIS_EXPLAIN_GB (или в кризисном эпизоде),
+# пока место тает, движок пишет одну понятную сводку: сколько свободно, как быстро тает,
+# когда кончится, кто пишет (каждая сборка: проект, воркtree или задача, сколько идёт, на
+# паузе ли), своп и кто ест память, что движок уже сделал. Сводка — в status.json
+# (crisis_explain) и в DiskPulse, одно уведомление на ступень. И вопросы через
+# decisions.json: «Поставить на паузу сборку …» для каждой идущей (и для последней),
+# «Продолжить» для стоящих. «Да» исполняет та же очередь (SIGSTOP/SIGCONT дерева
+# процессов сборки), перепроверив, что pid — та же сборка. Ничего не завершается;
+# программы (ChatGPT, Chrome) — только совет, DiskPulse их не закрывает.
+# Режим heuristics.crisis_explain: on (по умолчанию: только говорит и спрашивает),
+# shadow — строка в журнал shadow, off — молчит.
+
+CRISIS_EXPLAIN_FILE = os.path.join(STATE_DIR, "crisis-explain.json")
+CRISIS_EXPLAIN_GB = 4               # объяснять ниже этого, пока место тает (или в кризисе)
+CRISIS_EXPLAIN_LOW_GB = 1           # ниже — объяснять, даже если скорость ещё не посчитана
+CRISIS_EXPLAIN_FALL = 20 * MB / 60  # байт/с (20 МБ/мин): медленнее — «не тает»
+CRISIS_EXPLAIN_TTL = 3 * 60         # с: секция старше — в статус не попадает
+BUILD_DECISION_TTL = 15 * 60
+BUILD_DECLINE_TTL = 30 * 60
+CRISIS_APPS = 3
+_WORKTREE_RX = re.compile(r"^(.*?)/\.(?:claude|codex)/worktrees/([^/]+)")
+
+
+def build_place(cmd, cwd, jobs=None):
+    """{"project", "worktree", "job", "where"} сборки — по аргументам и рабочей папке."""
+    project = worktree = job = None
+    m = re.search(r"\s-(?:project|workspace)\s+(\"[^\"]+\"|'[^']+'|\S+)", cmd or "")
+    if m:
+        project = os.path.splitext(os.path.basename(m.group(1).strip("\"'").rstrip("/")))[0]
+    if not project:
+        m = re.search(r"\s--package-path\s+(\S+)", cmd or "")
+        if m:
+            project = os.path.basename(m.group(1).rstrip("/"))
+    if cwd:
+        w = _WORKTREE_RX.match(cwd)
+        if w:
+            worktree = w.group(2)
+            project = project or os.path.basename(w.group(1))
+        project = project or os.path.basename(cwd.rstrip("/")) or None
+        real = os.path.realpath(cwd)
+        for jid, j in sorted((jobs or {}).items()):
+            homes = [os.path.realpath(h) for h in (j.get("worktree"), j.get("cwd")) if h]
+            if j.get("terminal") or not any(real == h or real.startswith(h.rstrip("/") + "/") for h in homes):
+                continue
+            job = {"id": jid, "title": j.get("name") or j.get("intent") or ""}
+            break
+    parts = [f"проект {project}"] if project else []
+    if worktree:
+        parts.append(f"воркtree {worktree}")
+    if job:
+        parts.append(f"задача «{job['title']}»" if job["title"] else f"задача {job['id']}")
+    if not worktree and cwd:
+        parts.append(short(cwd))
+    return {"project": project, "worktree": worktree, "job": job, "where": ", ".join(parts)}
+
+
+def crisis_builds(procs, jobs=None, cwds=None):
+    """Каждая сборка этого пользователя: что, где, сколько идёт, на паузе ли и кем.
+    paused_by: engine (очередь), human (по решению), other (остановлена не DiskPulse)."""
+    entries = {e["pid"]: e for e in load_throttle()}
+    roots = build_roots(procs or [])
+    if cwds is None:
+        try:
+            cwds = process_cwds([r["pid"] for r in roots]) if roots else {}
+        except Exception:
+            cwds = {}
+    out = []
+    for r in sorted(roots, key=lambda x: (-x["etime"], x["pid"])):
+        e = entries.get(r["pid"])
+        if e and e.get("start") and proc_start(r["pid"]) != e["start"]:
+            e = None
+        place = build_place(r["cmd"], cwds.get(r["pid"]), jobs)
+        name = _build_name(r["cmd"])
+        by = (e.get("by") or "engine") if e else ("other" if r["stopped"] else None)
+        out.append({"pid": r["pid"], "start": proc_start(r["pid"]), "name": name, "cwd": cwds.get(r["pid"]),
+                    "label": name + (f" ({place['where']})" if place["where"] else ""), **place,
+                    "etime": r["etime"], "paused": bool(e) or r["stopped"], "paused_by": by,
+                    "since": e.get("ts") if e else None, "why": e.get("why") if e else None})
+    return out
+
+
+def _build_line(b, now):
+    state = ""
+    if b["paused_by"] in ("engine", "human"):
+        since = dt.datetime.fromtimestamp(b.get("since") or now).strftime("%H:%M")
+        state = f" — на паузе с {since}" + (" (по вашему решению)" if b["paused_by"] == "human" else " (DiskPulse)")
+    elif b["paused_by"] == "other":
+        state = " — остановлена не DiskPulse"
+    return f"{b['label']} — идёт {age(b['etime'])}{state}"
+
+
+def crisis_did(now, builds, state=None, pressure=None):
+    """Что движок уже сделал в этом эпизоде — по фактам, без «освобождаю место»."""
+    did = []
+    mine = [b for b in builds if b["paused_by"] == "engine"]
+    if mine:
+        did.append("поставил на паузу " + ", ".join(b["label"] for b in mine))
+    asked = [b for b in builds if b["paused_by"] == "human"]
+    if asked:
+        did.append("по вашему решению стоит " + ", ".join(b["label"] for b in asked))
+    state = state if state is not None else load_state()
+    lc = state.get("last_clean") or {}
+    if lc and now - (lc.get("ts_epoch") or 0) <= 30 * 60:
+        freed = lc.get("freed_engine") if lc.get("freed_engine") is not None else lc.get("freed_estimate") or 0
+        if freed >= USELESS_FREED:
+            top = sorted((lc.get("by_sweep") or {}).items(), key=lambda kv: -kv[1])[:3]
+            what = ", ".join(SWEEP_LABELS.get(k, k) for k, _ in top)
+            did.append(f"удалил {fmt(freed)} мусора" + (f" ({what})" if what else ""))
+        elif (lc.get("blocked_bytes") or 0) >= USELESS_FREED:
+            did.append(f"нашёл {fmt(lc['blocked_bytes'])}, но проверки не дали удалить — это занято работой")
+        else:
+            did.append("уборка прошла, удалять было нечего")
+    pr = pressure if pressure is not None else pressure_section(now)
+    removed = sum(r.get("bytes") or 0 for r in ((pr or {}).get("last_pass") or {}).get("removed") or []
+                  if isinstance(r, dict))
+    if removed:
+        did.append(f"убрал простаивающие сборки на {fmt(removed)}")
+    return did
+
+
+def _memory_hogs(mem):
+    top = [t for t in (mem or {}).get("top") or [] if isinstance(t, dict)
+           and t.get("kind") not in ("system", "service", "vm", "claude") and t.get("bytes")]
+    return [{"name": t["name"], "bytes": t["bytes"]} for t in top[:CRISIS_APPS]]
+
+
+def crisis_summary(free, rate, now=None, builds=None, swap=None, mem=None, did=None, resume_gb=None):
+    """Сводка для человека: {"headline", "lines", ...}. rate — байт/с, минус — место тает."""
+    now = now if now is not None else time.time()
+    builds = builds or []
+    resume_gb = resume_gb if resume_gb is not None else _throttle_limits(config())[1]
+    per_min = -rate * 60 / GB if rate is not None and rate < 0 else None
+    eta_min = free / (-rate) / 60 if rate is not None and rate < 0 and free is not None else None
+    if per_min is not None:
+        head = (f"Свободно {fmt(free)}, место тает {per_min:.1f} ГБ/мин".replace(".", ",")
+                + f" — диск заполнится примерно через {max(1, round(eta_min))} мин.")
+    else:
+        head = f"Свободно {fmt(free)} — диск почти заполнен."
+    lines = [head]
+    running = [b for b in builds if not b["paused"]]
+    paused = [b for b in builds if b["paused"]]
+    if builds:
+        lines.append(f"Пишут на диск сборки: {len(builds)} (идут {len(running)}, на паузе {len(paused)}).")
+        lines += ["• " + _build_line(b, now) for b in builds]
+    else:
+        lines.append("Сборок не видно — место ест что-то другое (своп, загрузки, программы).")
+    hogs = _memory_hogs(mem)
+    if swap:
+        text = f"Своп на диске: {fmt(swap)} — память программ, которая не влезла в оперативную."
+        if hogs:
+            text += " Больше всех памяти у: " + ", ".join(f"{h['name']} {fmt(h['bytes'])}" for h in hogs) + "."
+            text += " Если что-то из них не нужно, закройте сами — DiskPulse программы не закрывает."
+        lines.append(text)
+    elif hogs:
+        lines.append("Больше всех памяти у: " + ", ".join(f"{h['name']} {fmt(h['bytes'])}" for h in hogs) + ".")
+    did = did if did is not None else []
+    lines.append("DiskPulse уже: " + ("; ".join(did) if did else "ничего — удалить само было нечего") + ".")
+    if running:
+        lines.append(f"Можно поставить сборку на паузу: ничего не удаляется и не завершается, продолжу сам,"
+                     f" когда свободно станет {resume_gb:g} ГБ. Кнопки — в DiskPulse.")
+    return {"active": True, "updated_epoch": int(now), "headline": head, "lines": lines, "free_bytes": free,
+            "rate_gb_per_min": round(per_min, 2) if per_min is not None else None,
+            "eta_minutes": round(eta_min, 1) if eta_min is not None else None,
+            "builds": [{k: b.get(k) for k in ("pid", "name", "label", "project", "worktree", "job", "etime",
+                                              "paused", "paused_by", "since", "why")} for b in builds],
+            "swap_bytes": swap, "apps": hogs, "did": did, "resume_gb": resume_gb}
+
+
+def is_build_decision(x):
+    return str(x.get("sweep", "")).startswith("build_")
+
+
+def _build_decision(b, sec, now, prev):
+    pause = not b["paused"]
+    sweep = "build_pause" if pause else "build_resume"
+    ident = [b["pid"], b["start"], b["name"]]
+    same = bool(prev and prev.get("sweep") == sweep and prev.get("identity") == ident)
+    rgb = sec["resume_gb"]
+    others = len([x for x in sec["builds"] if not x["paused"] and x["pid"] != b["pid"]])
+    if pause:
+        title = f"Поставить на паузу сборку {b['name']}?"
+        explain = (f"{sec['headline']} Эта сборка: {_build_line(b, now)}."
+                   + (f" Других идущих сборок: {others}." if others else " Это последняя идущая сборка."))
+        safe = (f"Процессы сборки замрут (SIGSTOP): ничего не удаляется и не завершается. Продолжу сам,"
+                f" когда свободно станет {rgb:g} ГБ, или нажмите «Продолжить». Перед паузой проверю,"
+                f" что это та же сборка.")
+        verb = "Поставить на паузу"
+    else:
+        title = f"Продолжить сборку {b['name']}?"
+        explain = f"{sec['headline']} Эта сборка: {_build_line(b, now)}." + (f" Почему: {b['why']}." if b.get("why") else "")
+        safe = (f"Сборка снова начнёт писать на диск; при {fmt(sec['free_bytes'])} свободного место может"
+                f" кончиться. Сам продолжу от {rgb:g} ГБ. 15 мин после «Продолжить» очередь её не остановит.")
+        verb = "Продолжить"
+    key = f"build:{b['pid']}:{b['start']}"
+    return {"id": prev["id"] if same else hashlib.sha1(f"{key}:{sweep}".encode()).hexdigest()[:12],
+            "sweep": sweep, "key": key, "path": b.get("cwd") or HOME, "short": b["label"], "bytes": 0,
+            "idle_s": int(b["etime"]), "title": title, "explain": explain, "safe": safe, "verb": verb,
+            "target": {"pid": b["pid"], "start": b["start"], "name": b["name"]}, "identity": ident,
+            "created": prev["created"] if same else int(now), "expires": int(now + BUILD_DECISION_TTL)}, same
+
+
+def build_sync_decisions(sec, builds, now=None):
+    """Вопросы о паузе сборок → decisions.json (впереди остальных). sec None — снять все."""
+    now = now if now is not None else time.time()
+    new = []
+
+    def apply(d):
+        keep = [x for x in d["pending"] if not is_build_decision(x)]
+        old = {x.get("key"): x for x in d["pending"] if is_build_decision(x)}
+        mine = []
+        for b in builds if sec else []:
+            if not b.get("start") or b["paused_by"] == "other":
+                continue   # остановлена не нами — не наша
+            sweep = "build_resume" if b["paused"] else "build_pause"
+            if decline_active(d["declined"].get(f"build:{b['pid']}:{b['start']}:{sweep}"), now):
+                continue   # «Не трогать» — не спрашивать полчаса
+            entry, same = _build_decision(b, sec, now, old.get(f"build:{b['pid']}:{b['start']}"))
+            mine.append(entry)
+            if not same:
+                new.append(entry)
+        d["pending"] = mine + keep
+    update_decisions(apply)
+    return new
+
+
+def crisis_explain_section(now=None):
+    """Свежая активная сводка для status.json или None."""
+    now = now if now is not None else time.time()
+    st = _read_json(CRISIS_EXPLAIN_FILE, {})
+    sec = st.get("section") if isinstance(st, dict) and st.get("active") else None
+    if not isinstance(sec, dict) or now - (sec.get("updated_epoch") or 0) > CRISIS_EXPLAIN_TTL:
+        return None
+    return sec
+
+
+def crisis_explain_tick(free, rate, crisis=False, now=None, procs=None, jobs=None, cwds=None,
+                        mem=None, swap=None, state=None, pressure=None):
+    """Один проход объяснения. Зовут постоянный процесс (раз в 20 с, пока мало места) и watch
+    (без него). Ничего не удаляет и не останавливает: пишет сводку, задаёт вопросы, уведомляет
+    раз на ступень (вход, ниже 1 ГБ). Возвращает сводку или None (объяснять нечего)."""
+    now = now if now is not None else time.time()
+    cfg = config()
+    mode = heuristic_mode("crisis_explain", cfg)
+    st = _read_json(CRISIS_EXPLAIN_FILE, {})
+    st = st if isinstance(st, dict) else {}
+    was = bool(st.get("active"))
+    resume_gb = _throttle_limits(cfg)[1]
+    falling = rate is not None and rate < -CRISIS_EXPLAIN_FALL
+    low = free is not None and free < CRISIS_EXPLAIN_GB * GB
+    start = free is not None and ((low or crisis) and falling or free < CRISIS_EXPLAIN_LOW_GB * GB)
+    keep = was and free is not None and free < resume_gb * GB
+    if mode == "off" or not (start or keep):
+        if was:
+            _write_atomic(CRISIS_EXPLAIN_FILE, json.dumps({"active": False, "ended": int(now)}, ensure_ascii=False))
+            build_sync_decisions(None, [], now)
+            _patch_status(None, key="crisis_explain")
+        return None
+    if procs is None:
+        procs = throttle_procs() or []
+    jobs = jobs if jobs is not None else load_jobs()
+    builds = crisis_builds(procs, jobs=jobs, cwds=cwds)
+    if mem is None:
+        mem = memory_section()
+    if swap is None:
+        swap = (mem or {}).get("swap_used_bytes")
+        if swap is None:
+            try:
+                swap = swap_used()
+            except Exception:
+                swap = None
+    did = crisis_did(now, builds, state=state, pressure=pressure)
+    sec = crisis_summary(free, rate, now=now, builds=builds, swap=swap, mem=mem, did=did, resume_gb=resume_gb)
+    if mode == "shadow":
+        shadow_log("crisis_explain", now, would="explain", actual="none", free_bytes=free,
+                   builds=len(builds), text=sec["headline"])
+        return sec
+    stage = "low" if free < CRISIS_EXPLAIN_LOW_GB * GB else "enter"
+    told = st.get("told") if was else []
+    told = told if isinstance(told, list) else []
+    sec["since"] = st.get("since") if was and st.get("since") else int(now)
+    _write_atomic(CRISIS_EXPLAIN_FILE, json.dumps({"active": True, "since": sec["since"], "told": told,
+                                                   "section": sec}, ensure_ascii=False))
+    _patch_status(sec, key="crisis_explain")
+    build_sync_decisions(sec, builds, now)
+    if stage not in told and cfg.get("notify", True) is not False:
+        running = len([b for b in builds if not b["paused"]])
+        who = (f"Пишут {len(builds)} сб. (идут {running}, на паузе {len(builds) - running})" if builds
+               else "Сборок нет")
+        who += f", своп {fmt(swap)}." if swap else "."
+        where = " В DiskPulse можно поставить сборку на паузу." if decisions_ui_alive() and running \
+            else (" Ответить: `diskcare.py decisions`." if running else "")
+        try:
+            notify("Диск: " + sec["headline"].rstrip("."), who + where)
+        except Exception:
+            pass
+        told = sorted(set(told) | {"enter", stage})   # вошли сразу ниже 1 ГБ — «вход» уже сказан
+        _write_atomic(CRISIS_EXPLAIN_FILE, json.dumps({"active": True, "since": sec["since"], "told": told,
+                                                       "section": sec}, ensure_ascii=False))
+    return sec
+
+
+def answer_build_decision(x, approve, by=None, now=None):
+    """«Поставить на паузу» / «Продолжить» — через очередь сборок, после перепроверки pid."""
+    now = now if now is not None else time.time()
+    who = decline_source(by)
+    sweep = x.get("sweep")
+
+    def drop(d):
+        d["pending"] = [p for p in d["pending"] if p.get("id") != x["id"]]
+        if not approve:
+            ttl = DECLINE_AGENT_TTL if who == "agent" else BUILD_DECLINE_TTL
+            d["declined"][f"{x.get('key')}:{sweep}"] = {"ts": int(now), "bytes": 0, "identity": x.get("identity"),
+                                                         "by": who, "expires": int(now + min(ttl, BUILD_DECLINE_TTL))}
+    update_decisions(drop)
+    if not approve:
+        return {"ok": True, "kept": x.get("short")}
+    if now > x.get("expires", 0):
+        raise Refused("Вопрос устарел — проверю сборки и спрошу заново")
+    assert_config()
+    t = x.get("target") or {}
+    if not isinstance(t.get("pid"), int) or not t.get("start") or not t.get("name"):
+        raise Refused("Непонятная цель")
+    if sweep == "build_pause":
+        return throttle_manual("pause", t["pid"], t["start"], t["name"], now=now)
+    if sweep == "build_resume":
+        return throttle_manual("resume", t["pid"], t["start"], t["name"], now=now)
+    raise Refused("Неизвестный вопрос о сборке")
+
+
+def throttle_manual(action, pid, start, name, procs=None, now=None, free=None, cfg=None):
+    """Пауза или продолжение по решению человека — тем же кодом очереди. Перед сигналом:
+    pid — корень сборки этого пользователя, тот же старт (не переиспользованный pid), та же
+    команда. Никогда не завершает. Refused — ничего не сделано."""
+    now = now if now is not None else time.time()
+    cfg = cfg if cfg is not None else config()
+    _, resume_gb = _throttle_limits(cfg)
+    report = {}
+    lock_file = _throttle_lock(report)
+    if lock_file is None:
+        raise Refused(report.get("error") or "Очередь сборок занята — попробуйте через минуту")
+    with lock_file:
+        procs = procs if procs is not None else throttle_procs()
+        if procs is None:
+            raise Refused("ps не ответил")
+        root = next((r for r in build_roots(procs) if r["pid"] == pid), None)
+        if root is None or proc_start(pid) != start or _build_name(root["cmd"]) != name:
+            raise Refused("Сборка уже завершилась или pid занят другим процессом — ничего не сделано")
+        entries = load_throttle()
+        extra = _throttle_extra(now)
+        mine = next((e for e in entries if e["pid"] == pid and e.get("start") == start), None)
+        free = free if free is not None else free_bytes()
+        if action == "pause":
+            if mine or root["stopped"]:
+                raise Refused("Сборка уже стоит на паузе")
+            kids = [{"pid": k["pid"], "start": s} for k in build_descendants(procs, pid)
+                    for s in [proc_start(k["pid"])] if s and not k["stopped"]]
+            if not _throttle_signal(pid, signal.SIGSTOP):
+                raise Refused("Сигнал не прошёл — сборка не остановлена")
+            for k in kids:
+                _throttle_signal(k["pid"], signal.SIGSTOP)
+            when = f"Продолжу сам, когда свободно станет {resume_gb:g} ГБ, или нажмите «Продолжить»."
+            entries.append({"pid": pid, "start": start, "name": name, "cmd": root["cmd"][:300], "ts": int(now),
+                            "free": free, "children": kids, "by": "human", "manual": True,
+                            "why": "по вашему решению", "when": when, "resume_gb": resume_gb})
+            extra["spared"] = [x for x in extra["spared"] if x["pid"] != pid]
+            text = f"Сборка {name} на паузе. Ничего не удалено и не завершено. {when}"
+            pids = [pid] + [k["pid"] for k in kids]
+        else:
+            if mine is None:
+                raise Refused("Эту сборку остановил не DiskPulse — не трогаю" if root["stopped"]
+                              else "Сборка уже идёт")
+            pids = _resume_entry(mine, True)
+            entries = [e for e in entries if e is not mine]
+            extra["spared"] = [x for x in extra["spared"] if x["pid"] != pid] + [
+                {"pid": pid, "start": start, "until": int(now + THROTTLE_SPARE_S)}]
+            text = (f"Сборка {name} продолжена. {THROTTLE_SPARE_S // 60} мин очередь её сама не остановит;"
+                    f" свободно {fmt(free)}.")
+        extra["notices"].append({"ts": int(now), "action": action, "pids": [pid], "name": name, "by": "human",
+                                 "text": text})
+        _save_throttle(entries, extra)
+    return {"ok": True, "freed": 0, "path": name, "reason": text, "pids": pids}
+
+
+def crisis_lines(sec):
+    if not sec:
+        return ["Объяснять нечего: места хватает или оно не тает."]
+    return list(sec.get("lines") or [sec.get("headline", "")])
+
+
 # --- main ------------------------------------------------------------------
 
 def main():
@@ -10972,7 +11503,7 @@ def main():
     ap.add_argument("cmd", choices=["pressure", "audit", "plan", "clean", "hook", "scheduled", "watch", "status",
                                     "configure", "terminate", "guard", "discover", "history",
                                     "decisions", "decide", "memory", "throttle", "sessions", "session",
-                                    "restore"])
+                                    "restore", "crisis"])
     ap.add_argument("--deep", action="store_true", help="включить deep независимо от свободного места")
     ap.add_argument("--ask", action="store_true",
                     help="plan/clean: включить пункты «с согласия» (человек уже подтвердил их)")
@@ -11086,6 +11617,10 @@ def main():
     if args.cmd == "pressure":
         import pressure as _pressure
         sys.exit(_pressure.cli(sys.modules[__name__], args))
+    if args.cmd == "crisis":
+        sec = crisis_explain_section()
+        print(json.dumps(sec, ensure_ascii=False, indent=1) if args.json else "\n".join(crisis_lines(sec)))
+        return
     if args.cmd == "decide":
         if not args.id or args.approve == args.decline:
             ap.error("decide needs --id and exactly one of --approve / --decline")

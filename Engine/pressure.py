@@ -1166,6 +1166,7 @@ CLEAR_EVERY = 60                # с между расчистками зара�
 CALM_ETA = 30 * 60              # с: эпизод закрывается, только когда до нуля дальше этого
 SCENARIO_EVERY = 20             # с между проходами сценария
 SCENARIO_EVERY_SHADOW = 60      # в shadow он только считает и не должен мешать обычному проходу
+EXPLAIN_EVERY = 20              # с между обновлениями объяснения человеку (ps + lsof)
 
 
 def crisis_mode(dc):
@@ -1543,6 +1544,9 @@ class Daemon:
         self.last_clear = None
         self.last_ask = None
         self.asker = None
+        self.last_explain = None
+        self.explaining = False
+        self.explainer = None
 
     def heavy_due(self, free, eta_s, ladder):
         if required_idle(free, eta_s, ladder) is None:
@@ -1591,6 +1595,7 @@ class Daemon:
         level = self.crisis_tick(free, rate, eta_s, now, inline)
         self.clear_tick(free, level, now, inline)
         self.ask_tick(free, level, inline)
+        self.explain_tick(free, rate, level, inline)
         if level in (CRISIS, EXTREME) and crisis_mode(dc) == "on":   # в shadow обычный проход идёт как шёл
             if inline or now - self.last_status >= 15:
                 self.last_status = now
@@ -1755,6 +1760,35 @@ class Daemon:
             return self.dc.scan_live_build_decisions(free, crisis=crisis)
         except Exception as exc:   # вопрос не должен ронять слежение
             print(f"pressure ask: {exc!r}", file=sys.stderr, flush=True)
+            return None
+
+    # --- объяснение человеку и вопросы о паузе сборок (heuristics.crisis_explain) -------------
+
+    def explain_tick(self, free, rate, level, inline=False):
+        """Ниже CRISIS_EXPLAIN_GB (или в кризисе), пока место тает, и пока объяснение не снято —
+        не чаще EXPLAIN_EVERY обновить сводку и вопросы. Ничего не удаляет и не останавливает."""
+        dc = self.dc
+        crisis = level in (CRISIS, EXTREME)
+        if not (self.explaining or crisis or free < dc.CRISIS_EXPLAIN_GB * GB):
+            return None
+        if self.last_explain is not None and self.mono() - self.last_explain < EXPLAIN_EVERY:
+            return None
+        if self.explainer is not None and self.explainer.is_alive():
+            return None
+        self.last_explain = self.mono()
+        if inline:
+            return self._explain(free, rate, crisis)
+        self.explainer = threading.Thread(target=self._explain, args=(free, rate, crisis), daemon=True)
+        self.explainer.start()
+        return None
+
+    def _explain(self, free, rate, crisis):
+        try:
+            sec = self.dc.crisis_explain_tick(free, rate, crisis=crisis)
+            self.explaining = sec is not None
+            return sec
+        except Exception as exc:   # объяснение не должно ронять слежение
+            print(f"pressure explain: {exc!r}", file=sys.stderr, flush=True)
             return None
 
     def _run_scenario(self, free, eta_s):
