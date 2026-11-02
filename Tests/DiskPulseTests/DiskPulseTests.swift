@@ -342,7 +342,10 @@ private final class LockedBox<T>: @unchecked Sendable {
     #expect(d.isMemory && d.verb == "Закрыть")
     let disk = decision.replacingOccurrences(of: #","verb":"Закрыть""#, with: "").replacingOccurrences(of: "mem_quit", with: "tmp_ask")
     let dd = try JSONDecoder().decode(DiskDecision.self, from: Data(disk.utf8))
-    #expect(!dd.isMemory && dd.verb == nil)
+    #expect(!dd.isMemory && dd.verb == nil && dd.session_title == nil)
+    let named = disk.replacingOccurrences(of: #""expires":1"#, with: #""expires":1,"session_title":"Improve search""#)
+    let titled = try JSONDecoder().decode(DiskDecision.self, from: Data(named.utf8))
+    #expect(titled.session_title == "Improve search")
 }
 
 /// Лёгкий замер решает, звать ли движок: предупреждение системы или мало свободной памяти.
@@ -383,4 +386,12 @@ private final class LockedBox<T>: @unchecked Sendable {
     #expect(AgentsAdvice.next(s, dismissed: []) == .reconnect("claude"))
     #expect(AgentsAdvice.next(nil, dismissed: []) == nil)
     #expect(L("Подключить \("Codex") к менеджеру ресурсов?", language: .english) == "Connect Codex to the resource manager?")
+}
+
+@Test func panelShowsEngineRefusalInsteadOfPythonStackTrace() {
+    let reason = "Уже идёт уборка — повторите позже"
+    let trace = "Traceback (most recent call last):\n  File \"engine.py\", line 1\n__main__.Refused: " + reason
+    #expect(ContentView.statusText(trace) == localizedDiagnostic(reason))
+    #expect(ContentView.statusText("Traceback (most recent call last):\nOSError: private diagnostic") == L("Не удалось выполнить действие"))
+    #expect(ContentView.statusText("Some files were skipped") == "Some files were skipped")
 }

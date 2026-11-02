@@ -146,14 +146,16 @@ struct SessionCardModel: Equatable {
         // Имя воркtree или номер задачи не говорят, что там делали: заголовок —
         // из контекста сессии, а техническое имя уходит в подпись.
         func nonEmpty(_ v: String?) -> String? { (v ?? "").trimmingCharacters(in: .whitespaces).isEmpty ? nil : v }
-        let human = nonEmpty(s.context?.title)
-        title = human ?? s.name
+        let human = s.kind == "claude_job"
+            ? SessionLabels.readable(s.title) ?? SessionLabels.readable(s.context?.title)
+            : SessionLabels.readable(s.context?.title) ?? SessionLabels.readable(s.title)
+        title = human ?? SessionLabels.readable(s.name) ?? L("Сессия без названия", language: language)
         let key = s.agentKey
         let agent = key.isEmpty ? (s.agent.isEmpty ? L("ничья", language: language) : s.agent)
                                 : SessionAgents.names[key] ?? (s.agent.isEmpty ? key : s.agent)
         var sub = [agent]
         if let p = s.project, !p.isEmpty, p != "—" { sub.append(p) }
-        if human != nil, s.kind != "codex_artifacts", !s.isViewOnly { sub.append(s.name) }
+        if let human, human != s.name, s.kind != "codex_artifacts", !s.isViewOnly { sub.append(s.name) }
         sub.append(Self.idle(s.idle_s, language: language))
         subtitle = sub.joined(separator: " · ")
         task = nonEmpty(s.context?.task)
@@ -284,19 +286,11 @@ struct SessionRow: View {
         VStack(alignment: .leading, spacing: 9) {
             Button(action: onToggle) {
                 HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.dpRaised)
-                            .frame(width: 28, height: 28)
-                        Image(systemName: Self.icon(session.kind, agent: session.agentKey))
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(.secondary)
-                    }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(m.title)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .lineLimit(2)
+                            .truncationMode(.tail)
                         Group {
                             if case .done(let text) = state {
                                 Label(text, systemImage: "checkmark").labelStyle(.titleAndIcon)
@@ -444,7 +438,7 @@ struct SessionRow: View {
             }
         case .working:
             HStack(spacing: 7) {
-                ProgressView().controlSize(.mini)
+                PulseActivityIndicator(size: 16)
                 Text(L("Проверяю ещё раз и удаляю…")).font(.system(size: 10.5)).foregroundColor(.secondary)
             }
             .frame(height: 24)
@@ -586,7 +580,7 @@ struct SessionsList: View {
                     .help(backups)
                 Spacer(minLength: 4)
                 Button { care.scanSessions() } label: {
-                    if care.isScanningSessions { ProgressView().controlSize(.mini) } else { Image(systemName: "arrow.clockwise") }
+                    if care.isScanningSessions { PulseActivityIndicator(size: 16) } else { Image(systemName: "arrow.clockwise") }
                 }
                 .buttonStyle(PulseIconButtonStyle(size: 22))
                 .disabled(care.isScanningSessions || sample != nil)
@@ -614,7 +608,7 @@ struct SessionsList: View {
     private func cleanAllButton(_ text: String) -> some View {
         Button { runAll() } label: {
             HStack(spacing: 5) {
-                if allWorking { ProgressView().controlSize(.mini) }
+                if allWorking { PulseActivityIndicator(size: 16) }
                 Text(text).lineLimit(1).fixedSize()
             }
         }
@@ -632,7 +626,7 @@ struct SessionsList: View {
             HStack(spacing: 6) {
                 Button { runAllWhole() } label: {
                     HStack(spacing: 5) {
-                        if wholeWorking { ProgressView().controlSize(.mini) }
+                        if wholeWorking { PulseActivityIndicator(size: 16) }
                         Text(SessionAgents.wholeConfirm(count: count) + " · " + size).lineLimit(1).fixedSize()
                     }
                 }

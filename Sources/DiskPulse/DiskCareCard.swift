@@ -5,6 +5,7 @@ import AppKit
 struct DiskCareCard: View {
     @ObservedObject var care: DiskCareBridge
     var onAction: (DestructiveAction) -> Void
+    var showsActivity = true
     @State private var showDetails = false
 
     var body: some View {
@@ -16,11 +17,10 @@ struct DiskCareCard: View {
                     .foregroundColor(.dpSignal)
             } else {
                 header
-                memoryLine
+                if care.status?.memory?.needsAttention == true { memoryLine }
                 adviceList
-                orphanList
                 buttons
-                if showDetails { details }
+                backgroundToggle
             }
         }
         .padding(12)
@@ -35,30 +35,39 @@ struct DiskCareCard: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color.dpRaised)
                     .frame(width: 28, height: 28)
-                Image(systemName: levelIcon)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.primary)
+                if care.isBusy && showsActivity {
+                    PulseActivityIndicator(size: 22)
+                        .transition(.opacity)
+                } else {
+                    PulseSparkles(size: 17)
+                        .foregroundColor(.primary)
+                }
             }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(L("Автоуборка"))
+                    Text(L("Очистка"))
                         .font(.system(size: 12.5, weight: .semibold))
-                    StatusChip(text: levelTitle, attention: needsAttention)
                 }
                 Text(statusSubtitle)
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 11))
                     .foregroundColor(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
             }
             Spacer(minLength: 4)
-            Toggle("", isOn: Binding(
+        }
+    }
+
+    private var backgroundToggle: some View {
+        Toggle(isOn: Binding(
                 get: { care.status?.auto.installed ?? false },
                 set: { care.setAuto($0) }
-            ))
-            .toggleStyle(PulseSwitchStyle(compact: true))
-            .labelsHidden()
-            .help(L("Фоновая уборка раз в 5 минут через launchd — работает и при закрытом DiskPulse, без токенов"))
+        )) {
+            Text(L("Убирать в фоне"))
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
         }
+        .toggleStyle(PulseSwitchStyle())
+        .help(L("Фоновая уборка раз в 5 минут через launchd — работает и при закрытом DiskPulse, без токенов"))
     }
 
     /// «Память: …» — уровень, своп и кто ест больше всех. Вопросы о закрытии
@@ -71,7 +80,7 @@ struct DiskCareCard: View {
                     .font(.system(size: 9.5))
                     .foregroundColor(m.needsAttention ? .dpSignal : .secondary)
                 Text(EnginePresentation.memoryHeadline(m))
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 12))
                     .foregroundColor(m.needsAttention ? .primary : .secondary)
                     .lineLimit(2)
             }
@@ -132,94 +141,117 @@ struct DiskCareCard: View {
             } label: {
                 HStack(spacing: 5) {
                     if care.isBusy {
-                        ProgressView().controlSize(.mini)
                         Text(L("Чищу…"))
                     } else {
-                        PulseSparkles(size: 12)
                         Text(L("Почистить безопасно"))
                     }
                 }
             }
-            .buttonStyle(PulseButtonStyle(prominent: true, height: 30, expand: true))
+            .buttonStyle(PulseButtonStyle(prominent: true, height: 34, expand: true))
             .disabled(care.isBusy)
 
-            Button(L("Глубже…")) { onAction(.cleanDeep) }
-                .buttonStyle(PulseButtonStyle(prominent: false, height: 30, expand: false))
-                .disabled(care.isBusy)
-                .help(L("Ещё сборки неактивных воркtree и симуляторы завершённых задач"))
-
             Button {
-                care.copyReportForAgent()
+                showDetails.toggle()
             } label: {
-                Image(systemName: "doc.on.clipboard")
+                HStack(spacing: 5) {
+                    Text(L("Подробнее"))
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                }
             }
-            .buttonStyle(PulseIconButtonStyle(size: 30))
-            .help(L("Скопировать короткий отчёт для агента (report.md)"))
-
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) { showDetails.toggle() }
-            } label: {
-                Image(systemName: showDetails ? "chevron.up" : "clock.arrow.circlepath")
+            .buttonStyle(PulseButtonStyle(prominent: false, height: 34, expand: false))
+            .popover(isPresented: $showDetails, arrowEdge: .bottom) {
+                details
+                    .frame(width: 420, height: 480)
             }
-            .buttonStyle(PulseIconButtonStyle(size: 30))
-            .help(L("История чисток и уведомления"))
         }
     }
 
     private var details: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Divider().opacity(0.35).padding(.vertical, 2)
+        VStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(L("Очистка"))
+                        .font(.system(size: 18, weight: .semibold))
+                    Text(statusSubtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                Button { showDetails = false } label: { Image(systemName: "xmark") }
+                    .buttonStyle(PulseIconButtonStyle(size: 26))
+                    .accessibilityLabel(L("Закрыть подробности"))
+            }
+            .padding(20)
 
-            Text(L("ПОСЛЕДНИЕ ЧИСТКИ"))
-                .font(.system(size: 9, weight: .semibold))
-                .tracking(0.6)
-                .foregroundColor(.secondary)
-            let rows = Array((care.status?.history ?? []).suffix(5).reversed())
-            if rows.isEmpty {
-                Text(L("Пока не было"))
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
-            }
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, c in
-                HStack(spacing: 6) {
-                    Text(Self.time(c.ts))
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    Text(Self.trigger(c.trigger))
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    Text("\(Self.gb(c.free_before)) → \(Self.gb(c.free_after))")
-                        .font(.system(size: 10, design: .rounded))
-                        .foregroundColor(.secondary)
-                    Text("≈" + DiskCareBridge.bytes(c.freed_estimate ?? 0))
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                        .foregroundColor(.primary)
-                        .frame(width: 60, alignment: .trailing)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if care.status?.memory != nil || !(care.status?.activity.orphans.isEmpty ?? true) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            memoryLine
+                            orphanList
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .pulseSurface()
+                    }
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(L("Последние чистки"))
+                            .font(.system(size: 13, weight: .semibold))
+                        let rows = Array((care.status?.history ?? []).suffix(5).reversed())
+                        if rows.isEmpty {
+                            Text(L("Пока не было"))
+                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                        ForEach(Array(rows.enumerated()), id: \.offset) { index, clean in
+                            if index > 0 { Divider().opacity(0.4) }
+                            HStack(alignment: .top, spacing: 16) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(Self.time(clean.ts))
+                                        .font(.system(size: 12, weight: .medium)).monospacedDigit()
+                                    Text(Self.trigger(clean.trigger))
+                                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 4)
+                                VStack(alignment: .trailing, spacing: 4) {
+                                    Text(clean.freed_estimate.map { "≈" + DiskCareBridge.bytes($0) } ?? "—")
+                                        .font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                                    if let free = clean.free_after {
+                                        Text(L("Свободно") + ": " + DiskCareBridge.bytes(free))
+                                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .pulseSurface()
                 }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 16)
             }
-            if let last = care.status?.last_clean {
-                Text(DiskCareBridge.summary(last))
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
+
+            Divider().opacity(0.4)
+            VStack(alignment: .leading, spacing: 12) {
+                Text(L("«Глубже…» найдёт скрытые кэши программ, старые логи и установщики."))
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                Toggle(isOn: Binding(
-                    get: { care.status?.auto.deep ?? false }, set: { care.setAutoDeep($0) }
-                )) {
-                    Text(L("Разрешать глубокую автоочистку при запасе <20 ГБ (потребует пересборки)")).font(.system(size: 10))
-                }.toggleStyle(PulseSwitchStyle(compact: true)).disabled(care.isBusy)
-                Toggle(isOn: Binding(
-                    get: { care.status?.auto.notify ?? true },
-                    set: { care.setNotify($0) }
-                )) {
-                    Text(L("Уведомлять, когда места мало или чистка не помогает"))
-                        .font(.system(size: 10))
+                HStack(spacing: 10) {
+                    Button(L("Глубже…")) {
+                        showDetails = false
+                        onAction(.cleanDeep)
+                    }
+                    .buttonStyle(PulseButtonStyle(prominent: true, height: 36))
+                    .disabled(care.isBusy)
+                    Button(L("Скопировать отчёт")) { care.copyReportForAgent() }
+                        .buttonStyle(PulseButtonStyle(prominent: false, height: 36))
                 }
-                .toggleStyle(PulseSwitchStyle(compact: true))
             }
-            .padding(.top, 4)
+            .padding(20)
         }
+        .background(Color.dpWindow)
     }
 
     // MARK: - Подписи
@@ -234,23 +266,6 @@ struct DiskCareCard: View {
         case "refilling": return L("Не успевает")
         case "critical": return L("Авария")
         default: return L("Нет данных")
-        }
-    }
-
-    /// Единственный цветной сигнал карточки — тёплая точка у статуса.
-    private var needsAttention: Bool {
-        ["low", "refilling", "critical"].contains(level)
-    }
-
-    private var levelIcon: String {
-        if care.isBusy { return "sparkles" }
-        switch level {
-        case "ok": return "checkmark.seal.fill"
-        case "tight": return "gauge.with.dots.needle.67percent"
-        case "low": return "exclamationmark.triangle.fill"
-        case "refilling": return "arrow.down.right.circle.fill"
-        case "critical": return "exclamationmark.octagon.fill"
-        default: return "questionmark.circle"
         }
     }
 
@@ -291,7 +306,7 @@ struct DiskCareCard: View {
 
     static func trigger(_ t: String) -> String {
         switch t {
-        case "app": return L("кнопка")
+        case "app", "manual": return L("вручную")
         case "watch": return L("авто")
         case "watch:emergency": return L("авария")
         case "routine": return L("плановая")

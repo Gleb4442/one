@@ -133,6 +133,7 @@ public struct DiskDecision: Decodable, Sendable, Identifiable, Equatable {
     public let explain: String
     public let safe: String
     public let expires: Double
+    public var session_title: String? = nil
     /// Глагол кнопки согласия: «Закрыть», «Выключить», «Остановить»; нет — «Удалить».
     public var verb: String? = nil
 
@@ -237,7 +238,7 @@ public struct SessionsReport: Decodable, Sendable, Equatable {
     public var scan_id: String? = nil
     public let updated_epoch: Double
     public let idle_hours: Double
-    public let sessions: [AgentSession]
+    public var sessions: [AgentSession]
     public let offered_bytes: Int64
     public var backups: Backups? = nil
 
@@ -409,8 +410,8 @@ public final class DiskCareBridge: ObservableObject {
     }
 
     public func loadFromDisk() {
-        loadDecisions()
         loadSessions()
+        loadDecisions()
         PulseNotificationManager.shared.drainQueue()
         guard let data = FileManager.default.contents(atPath: statusPath),
               let s = try? JSONDecoder().decode(DiskCareStatus.self, from: data) else { return }
@@ -419,16 +420,34 @@ public final class DiskCareBridge: ObservableObject {
 
     private func loadDecisions() {
         let path = "\(EngineConfig.stateDir)/decisions.json"
+        let titles = SessionLabels.jobTitles()
         let fresh = (FileManager.default.contents(atPath: path)
             .flatMap { try? JSONDecoder().decode(DecisionsFile.self, from: $0) }?.pending ?? [])
             .filter(\.isFresh)
+            .map { decision in
+                var labelled = decision
+                labelled.session_title = SessionLabels.decisionTitle(for: decision, sessions: sessions?.sessions ?? [], titles: titles)
+                return labelled
+            }
         if fresh != decisions { decisions = fresh }
     }
 
     public func loadSessions() {
         let path = "\(EngineConfig.stateDir)/sessions.json"
         guard let data = FileManager.default.contents(atPath: path),
-              let report = try? JSONDecoder().decode(SessionsReport.self, from: data) else { return }
+              var report = try? JSONDecoder().decode(SessionsReport.self, from: data) else { return }
+        let titles = SessionLabels.jobTitles()
+        report.sessions = report.sessions.map { session in
+            var labelled = session
+            if let title = SessionLabels.pathTitle(session.root, titles: titles) {
+                labelled.title = title
+                if var context = labelled.context {
+                    context.title = title
+                    labelled.context = context
+                }
+            }
+            return labelled
+        }
         if report != sessions { sessions = report }
     }
 

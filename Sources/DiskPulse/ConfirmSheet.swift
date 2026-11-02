@@ -21,7 +21,6 @@ struct ConfirmSheet: View {
             if action.requiresPlan {
                 if isPlanning {
                     HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
                         Text(plan == nil ? L("Проверяем кандидатов…") : L("Перепроверяем план…"))
                             .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
@@ -110,9 +109,9 @@ struct ConfirmSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 VStack(alignment: .leading, spacing: 10) {
-                    section(L("Уйдёт"), icon: "minus.circle.fill", tint: .primary.opacity(0.7), rows: action.removes)
+                    section(L("Уйдёт"), icon: "minus.circle.fill", rows: action.removes)
                     Divider().opacity(0.35)
-                    section(L("Не тронется"), icon: "lock.fill", tint: .secondary, rows: action.keeps)
+                    section(L("Не тронется"), icon: "lock.fill", rows: action.keeps)
                 }
                 .padding(10)
                 .background(Color.dpRaised.opacity(0.55))
@@ -170,7 +169,9 @@ struct ConfirmSheet: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(Color.dpRaised)
                     .frame(width: 34, height: 34)
-                if action.iconName == "sparkles" {
+                if isPlanning {
+                    PulseActivityIndicator(size: 22)
+                } else if action.iconName == "sparkles" {
                     PulseSparkles(size: 16)
                         .foregroundColor(.primary)
                 } else {
@@ -194,19 +195,15 @@ struct ConfirmSheet: View {
         }
     }
 
-    private func section(_ title: String, icon: String, tint: Color, rows: [String]) -> some View {
+    private func section(_ title: String, icon: String, rows: [String]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title.uppercased())
+            Label(title.uppercased(), systemImage: icon)
                 .font(.system(size: 9.5, weight: .semibold))
                 .tracking(0.6)
                 .foregroundColor(.secondary)
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(rows, id: \.self) { row in
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Image(systemName: icon)
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundColor(tint)
-                            .frame(width: 12)
                         Text(row)
                             .font(.system(size: 11.5))
                             .foregroundColor(.primary.opacity(0.85))

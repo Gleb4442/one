@@ -327,7 +327,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 title: "Удалить временную папку?",
                 explain: "Во временной папке «video-frames» лежит 2,1 ГБ, её не трогали 3 дн. Чья она, движок не знает, поэтому спрашивает.",
                 safe: "Не открыта ни одной программой, внутри нет git и сокетов. Удаляется навсегда.",
-                expires: Date().timeIntervalSince1970 + 3600)
+                expires: Date().timeIntervalSince1970 + 3600,
+                session_title: "Проверить экспорт видео")
             for dark in [false, true] {
                 let scheme: ColorScheme = dark ? .dark : .light
                 let suffix = dark ? "-dark.png" : ".png"

@@ -301,3 +301,28 @@ extension NSImage {
     }
 }
 
+
+/// A quiet orbit around the app's own mark. No invented percentage for cleanup.
+struct PulseActivityIndicator: View {
+    var size: CGFloat = 22
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { context in
+            let phase = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
+                .truncatingRemainder(dividingBy: 2.4) / 2.4
+            ZStack {
+                Circle().strokeBorder(.primary.opacity(0.09), lineWidth: 1.25)
+                Circle()
+                    .trim(from: 0, to: 0.28)
+                    .stroke(.primary.opacity(0.7), style: StrokeStyle(lineWidth: 1.25, lineCap: .round))
+                    .padding(0.625)
+                    .rotationEffect(.degrees(phase * 360 - 90))
+                PulseSparkles(size: size * 0.49)
+                    .opacity(reduceMotion ? 0.85 : 0.8 + 0.2 * cos(phase * 2 * .pi))
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
