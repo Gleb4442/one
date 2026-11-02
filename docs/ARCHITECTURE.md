@@ -118,6 +118,14 @@ The build queue (`throttle_tick(eta_s=…)`) pauses the youngest build when unde
 
 Owner rules apply in every mode, including the ordinary pass: a live, warm, paused or unknown owner needs 30 minutes without writes, no visible owner 20, a finished job 10. An open file or a build process always means busy; only a pause is possible then. Paused jobs: in extreme only with `pressure_crisis: on`, in a crisis by `evict_paused_job_builds`. Level-3 protections are the same in every mode. `diskcare.py pressure --crisis-forecast --json` is read-only and prints what the scenario would take now.
 
+### Asking about builds of live owners
+
+`config.json → heuristics.ask_live_builds` = `off` / `shadow` / `on` (default). Asking never deletes: only `decide --id ID --approve` does, through the usual decision path (`run_clean`, same inode, `remove()`).
+
+Under 8 GB free or during a crisis episode, the daemon (at most every 5 minutes) and the regular decision scan look for rebuildable builds the eviction skips because their owner is alive: worktree and checkout `.build`, a build or package subfolder of a job's `tmp` (never the whole `tmp`: logs and scripts stay), DerivedData projects, and shared `/tmp` build or package folders that a live job references in its `state.json` or transcript tail. A candidate has no writes for 60 minutes, no open files except an editor (`sourcekit-lsp`, `SourceKitService`), and no process naming its path. The owner is explicit and shown in the question (`sweep: live_build_ask`, extra field `owner`): the Claude job (id, title, state), any `claude` / `codex` process whose cwd is inside the folder (including `claude bg-spare`), and the git branch, noting unpushed commits live in `.git`, not in the build. Finished jobs without a process are not asked about; their builds leave by the ordinary rules. On approval the folder is checked again; a new write or holder refuses with the reason. `shadow` writes `ask_live_builds:*` lines to `diskcare-shadow.jsonl` only.
+
+The ARM red-light text says what really happens to space: the engine frees it only with `pressure_evict` or `pressure_crisis` on; otherwise it says that space comes from other builds finishing or the person answering.
+
 ## Where the engine lives at runtime
 
 `build_app.sh` copies the engine modules (`diskcare.py`, `cmdclass.py`, `arm.py`, `pressure.py`, `schedule.sh`) into `DiskPulse.app/Contents/Resources/engine/`, and the app and the LaunchAgent run it from there. For development, point the app at your checkout: `DISKPULSE_ENGINE=$PWD/Engine .build/release/DiskPulse`.

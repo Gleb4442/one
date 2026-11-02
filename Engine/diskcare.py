@@ -146,8 +146,10 @@ GUARD_GB = 5           # guard: тяжёлые команды ниже этог�
 # pressure_evict — вытеснение по давлению (pressure.py). По умолчанию shadow: решает,
 # пишет в журнал, ничего не удаляет и не приостанавливает; "on" включает человек.
 # pressure_crisis — кризисный сценарий (Scenario в pressure.py), включается отдельно от него.
+# ask_live_builds — вопрос человеку о простаивающих сборках живых владельцев (pressure.py,
+# live_build_ask). По умолчанию on: спрашивать не значит удалять, удаляет только «да».
 HEURISTICS = {"memory_link": "on", "resume_guard": "on", "pressure_evict": "shadow", "pressure_crisis": "shadow",
-              "arm_disk_queue": "shadow"}
+              "arm_disk_queue": "shadow", "ask_live_builds": "on"}
 PIN_ID_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -2187,7 +2189,7 @@ def deep_allowed(requested, emergency, free, cfg):
 
 
 class Ctx:
-    def __init__(self, mode, deep=False, emergency=False, budget=None, ask=False):
+    def __init__(self, mode, deep=False, emergency=False, budget=None, ask=False, live=None):
         self.mode = mode
         self.trigger = mode
         self.now = time.time()
@@ -2199,7 +2201,7 @@ class Ctx:
         self.ask = bool(ask) and mode not in ("watch", "hook", "scheduled")
         self.skipped = []
         self.failed = []
-        self.live = Live()
+        self.live = live if live is not None else Live()
         self.jobs = load_jobs()
         # «Отстойка»: сколько после завершения задачи ждать, прежде чем брать её tmp.
         # Два часа, а не десять минут, как у старого сторожа: к завершённой задаче
@@ -4478,6 +4480,72 @@ def sweep_tmp_builds_ask(ctx):
                    target=root, key=root, meta={"idle_s": int(idle), "parts": idents})
 
 
+class _ModuleView:
+    """Этот модуль как объект для pressure.py (тот принимает движок параметром): тесты грузят
+    движок под другим именем, и sys.modules[__name__] там нет."""
+
+    def __getattr__(self, name):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+def sweep_live_build_ask(ctx):
+    """Простаивающие сборки живых владельцев — только с согласия (heuristics.ask_live_builds).
+    Обычные правила их пропускают: владелец жив. Ниже ASK_LIVE_FREE_GB (8 ГБ) или в кризисе
+    движок спрашивает человека, назвав владельца: задача Claude, процесс claude в папке, ветка.
+    При «да» (ASK_PATHS) порог места не нужен, а свежесть и занятость проверяются заново."""
+    import pressure
+    mode = heuristic_mode("ask_live_builds", config())
+    if mode == "off" or (mode == "shadow" and not getattr(ctx, "live_probe", False)):
+        return
+    me = _ModuleView()
+    approving = ASK_PATHS is not None
+    free = getattr(ctx, "ask_free", None)
+    free = free if free is not None else getattr(ctx, "free_before", None)
+    if not approving and not pressure.ask_due(me, free, getattr(ctx, "crisis", False)):
+        return
+    for cand, data, why in pressure.ask_candidates(me, ctx.live, ctx.now, only=ASK_PATHS):
+        if why:
+            if approving:
+                ctx.skipped.append(f"{short(cand.root)}: {why}")
+            continue
+        size = sum(du(p) for p in cand.paths)
+        if size < ASK_MIN and not approving:
+            continue
+        root = canonical(cand.root)
+        try:
+            MEASURED_IDENTITIES[root] = identity(os.lstat(root))
+        except OSError:
+            continue
+        meta = {"idle_s": data["idle"], "owner": data["owner"], "kind": cand.kind,
+                "text": pressure.ask_text(me, cand, data, size)}
+        if cand.paths != [cand.root]:
+            idents = {canonical(p): list(MEASURED_IDENTITIES[canonical(p)]) for p in cand.paths
+                      if canonical(p) in MEASURED_IDENTITIES}
+            if len(idents) != len(cand.paths):
+                continue
+            meta["parts"] = idents
+        yield Item("live_build_ask", "ask",
+                   f"с вашего согласия: сборка живой сессии {short(cand.root)} — не трогали {age(data['idle'])},"
+                   f" владелец: {pressure.owner_text(me, data['owner'])}", size,
+                   lambda c=cand: drop_live_build(ctx, c), target=root, key=root, meta=meta)
+
+
+def drop_live_build(ctx, cand):
+    """Человек сказал «да». Между вопросом и ответом сессия могла снова начать сборку."""
+    import pressure
+    if not DRY_RUN:
+        why = pressure.ask_recheck(_ModuleView(), cand)
+        if why:
+            raise Skipped(why)
+    if cand.paths == [cand.root]:
+        remove(canonical(cand.root))
+    else:
+        remove_each(ctx, [canonical(p) for p in cand.paths])
+
+
 def _special_inside(path, deadline):
     """Сокет, канал или устройство внутри — признак живого сервиса. None — не проверено."""
     stack = [path]
@@ -5071,6 +5139,7 @@ SWEEPS = [
     ("jobs_cache_ask",    "ask",  sweep_jobs_cache_ask,    set()),
     ("jobs_tmp_ask",      "ask",  sweep_jobs_tmp_ask,      set()),
     ("tmp_builds_ask",    "ask",  sweep_tmp_builds_ask,    set()),
+    ("live_build_ask",    "ask",  lambda ctx: sweep_live_build_ask(ctx), set()),
     ("downloads_ask",     "ask",  sweep_downloads_ask,     {"tcc"}),
     ("iphone_backups_ask", "ask", sweep_iphone_backups_ask, {"tcc"}),
     ("ai_models_ask",     "ask",  sweep_ai_models_ask,     set()),
@@ -5828,6 +5897,7 @@ SWEEP_LABELS = {
     "jobs_cache_ask": "кэши сборок задач на паузе (с согласия)",
     "jobs_tmp_ask": "файлы задач, к которым можно вернуться (с согласия)",
     "tmp_builds_ask": "недавние сборки в /private/tmp при нехватке места (с согласия)",
+    "live_build_ask": "простаивающие сборки живых сессий при нехватке места (с согласия)",
     "git_pack_garbage": "брошенные временные пакеты git",
     "git_repack_pending": "отложенное уплотнение git (с согласия)",
     "codex_refs_ask": "снимки Codex с крупными файлами (с согласия)",
@@ -6875,7 +6945,7 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
 
 DECISIONS = os.path.join(STATE_DIR, "decisions.json")
 ASK_SWEEPS = {"tmp_ask", "caches_ask", "derived_ask", "sims_ask", "worktree_ask", "jobs_cache_ask",
-              "tmp_builds_ask", "jobs_tmp_ask", "codex_refs_ask"}
+              "tmp_builds_ask", "jobs_tmp_ask", "codex_refs_ask", "live_build_ask"}
 DECISION_SCAN_EVERY = 30 * 60   # вопросы ищутся чаще, чем идёт поиск неучтённого
 DECISION_TTL = DAY
 DECISION_MAX = 3
@@ -6922,6 +6992,8 @@ def _decision_text(item, idle):
     """(заголовок, что это, почему безопасно) — коротко, для панели DiskPulse."""
     name = os.path.basename(item.target)
     size = fmt(item.size).replace(".", ",")
+    if item.sweep == "live_build_ask" and isinstance(item.meta.get("text"), tuple):
+        return item.meta["text"]   # pressure.ask_text: путь, размер, владелец и его состояние
     if item.sweep == "derived_ask":
         ws = next((d["ws"] for d in derived_projects() if d["path"] == item.target), None)
         return ("Удалить сборку Xcode?",
@@ -6978,6 +7050,80 @@ def _decision_text(item, idle):
             "Не открыта ни одной программой, внутри нет git и сокетов. Удаляется навсегда.")
 
 
+def _declined(declined, path, ident, size):
+    no = declined.get(path)
+    return bool(no and tuple(no.get("identity", ())) == tuple(ident) and size < no.get("bytes", 0) + DECLINE_REGROW)
+
+
+def _decision_entry(it, path, ident, prev, now):
+    """(запись decisions.json, тот же ли это вопрос, что уже задан)."""
+    idle = it.meta.get("idle_s")
+    idle = int(now - newest_mtime(path)) if not isinstance(idle, int) else idle
+    title, explain, safe = _decision_text(it, idle)
+    same = bool(prev and tuple(prev.get("identity", ())) == tuple(ident))
+    entry = {"id": prev["id"] if same else hashlib.sha1(f"{path}:{ident}".encode()).hexdigest()[:12],
+             "sweep": it.sweep, "path": path, "short": short(path), "bytes": it.size, "idle_s": idle,
+             "title": title, "explain": explain, "safe": safe, "identity": list(ident),
+             "created": prev["created"] if same else int(now), "expires": int(now + DECISION_TTL)}
+    if isinstance(it.meta.get("refs"), dict):
+        entry["refs"] = it.meta["refs"]   # снимки Codex: удаляются только показанные
+    if isinstance(it.meta.get("parts"), dict):
+        entry["parts"] = it.meta["parts"]   # части сборки: удаляются только показанные (те же inode)
+    if isinstance(it.meta.get("owner"), dict):
+        entry["owner"] = it.meta["owner"]   # сборка живой сессии: кто её держит (задача, процесс, ветка)
+    return entry, same
+
+
+def scan_live_build_decisions(free, crisis=False, now=None, ctx=None):
+    """Сборки живых владельцев → вопросы человеку (heuristics.ask_live_builds). Зовёт постоянный
+    процесс pressure.py ниже 8 ГБ или в кризисе, не чаще раза в 5 мин. Только читает и пишет
+    decisions.json: удаляет лишь `decide --approve`. shadow — только строка в журнал shadow."""
+    now = now or time.time()
+    mode = heuristic_mode("ask_live_builds", config())
+    if mode == "off":
+        return []
+    ctx = ctx or Ctx("decide-scan", ask=True, live=guard_live(fresh=True))
+    ctx.crisis = bool(crisis)
+    ctx.ask_free = free
+    ctx.live_probe = True
+    MEASURED_IDENTITIES.clear()
+    items = [i for i in collect(ctx, only={"live_build_ask"}, quiet=True) if i.target]
+    if mode == "shadow":
+        for it in items:
+            shadow_log("ask_live_builds:" + hashlib.sha1(it.target.encode()).hexdigest()[:10], now,
+                       would="ask", actual="none", path=short(it.target), bytes=it.size,
+                       idle_s=it.meta.get("idle_s"), owner=it.meta.get("owner"), free_bytes=free)
+        return []
+    d = load_decisions()
+    declined = {p: v for p, v in d["declined"].items() if decline_active(v, now)}
+    old = {x["path"]: x for x in d["pending"] if x.get("expires", 0) > now and not is_memory_decision(x)}
+    pending, new = [], []
+    for it in sorted(items, key=lambda i: -i.size):
+        path = canonical(it.target)
+        ident = MEASURED_IDENTITIES.get(path)
+        if ident is None or _declined(declined, path, ident, it.size):
+            continue
+        entry, same = _decision_entry(it, path, ident, old.get(path), now)
+        pending.append(entry)
+        if not same:
+            new.append(entry)
+        if len(pending) >= DECISION_MAX:
+            break
+    paths = {e["path"] for e in pending}
+
+    def merge(fresh):
+        # Прежние вопросы о сборках живых сессий заменяются свежими (ожила — вопрос снят),
+        # остальные вопросы и ответы не трогаются.
+        keep = [x for x in fresh["pending"] if x.get("sweep") != "live_build_ask" and x.get("path") not in paths]
+        fresh["pending"] = keep + pending
+    update_decisions(merge)
+    if new and not decisions_ui_alive() and config().get("notify", True):
+        notify("Диск: нужно ваше решение",
+               f"{new[0]['title']} {new[0]['short']} — {fmt(new[0]['bytes'])}."
+               f" Ответить: DiskPulse или `diskcare.py decisions`.")
+    return new
+
+
 def scan_decisions(free, now=None, ctx=None):
     """Кандидаты ask → очередь решений. Только читает файлы. Возвращает новые."""
     now = now or time.time()
@@ -6999,27 +7145,16 @@ def scan_decisions(free, now=None, ctx=None):
         if it.sweep in auto:
             continue
         path = canonical(it.target)
+        if any(p["path"] == path for p in pending):
+            continue   # тот же объект из двух уборок (кэш задачи на паузе и сборка живой сессии)
         ident = MEASURED_IDENTITIES.get(path)
         if ident is None:
             continue
-        no = declined.get(path)
-        if no and tuple(no.get("identity", ())) == tuple(ident) and it.size < no.get("bytes", 0) + DECLINE_REGROW:
+        if _declined(declined, path, ident, it.size):
             continue   # человек уже сказал «оставить»
         if path not in old and not (free is not None and free < DECISION_FREE_GB * GB) and it.size < DECISION_BIG:
             continue   # места хватает — не дёргать по мелочи
-        idle = it.meta.get("idle_s")
-        idle = int(now - newest_mtime(path)) if not isinstance(idle, int) else idle
-        title, explain, safe = _decision_text(it, idle)
-        prev = old.get(path)
-        same = prev and tuple(prev.get("identity", ())) == tuple(ident)
-        entry = {"id": prev["id"] if same else hashlib.sha1(f"{path}:{ident}".encode()).hexdigest()[:12],
-                 "sweep": it.sweep, "path": path, "short": short(path), "bytes": it.size, "idle_s": idle,
-                 "title": title, "explain": explain, "safe": safe, "identity": list(ident),
-                 "created": prev["created"] if same else int(now), "expires": int(now + DECISION_TTL)}
-        if isinstance(it.meta.get("refs"), dict):
-            entry["refs"] = it.meta["refs"]   # снимки Codex: удаляются только показанные
-        if isinstance(it.meta.get("parts"), dict):
-            entry["parts"] = it.meta["parts"]   # части сборки: удаляются только показанные (те же inode)
+        entry, same = _decision_entry(it, path, ident, old.get(path), now)
         pending.append(entry)
         if not same:
             new.append(entry)

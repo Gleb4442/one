@@ -499,6 +499,241 @@ def silence_floor(owner):
     return SILENCE_UNOWNED if owner == "dead" else SILENCE_LIVE
 
 
+# --- Вопрос человеку о сборках живых владельцев ---------------------------------------------
+# 02.11 место трижды падало до 2,7 ГБ: всё крупное принадлежало живым задачам, и движок молча
+# их пропускал (blockers), а спрашивал человека руками дежурный. Здесь движок спрашивает сам:
+# пересобираемое (.build воркtree, кэш сборки в tmp задачи, DerivedData, общие папки сборок в
+# /tmp), без записи час, без открытых файлов кроме редактора, без процесса, который его называет.
+# Владелец назван явно: задача Claude (id, название, состояние), процесс claude в этой папке,
+# ветка с невыгруженными коммитами. Удаляет только «да» человека — через decide и все проверки
+# движка заново. Режим — heuristics.ask_live_builds: off / shadow / on (по умолчанию: спрашивать
+# не значит удалять).
+
+ASK_LIVE_IDLE = 60 * 60         # с без записи
+ASK_LIVE_FREE_GB = 8            # спрашивать ниже этого (или в кризисе)
+ASK_EVERY = 5 * 60              # с между поисками из постоянного процесса
+ASK_REF_TAIL = 256 * 1024       # байт хвоста state.json и транскрипта задачи: ссылка на общую папку
+ASK_LIVE_KINDS = {"worktree_build", "checkout_build", "job_build", "job_pkgs", "derived", "tmp_pkgs", "tmp_build"}
+ASK_KIND_TEXT = {"worktree_build": "Сборка SwiftPM (.build) воркtree", "checkout_build": "Части сборки .build",
+                 "job_build": "Кэш сборки в tmp задачи", "job_pkgs": "Пакеты SwiftPM в tmp задачи",
+                 "derived": "Сборка Xcode (DerivedData)", "tmp_pkgs": "Общие пакеты SwiftPM во временной папке",
+                 "tmp_build": "Сборка во временной папке"}
+
+
+def ask_mode(dc):
+    return dc.heuristic_mode("ask_live_builds", dc.load_config())
+
+
+def crisis_now(dc, now=None):
+    """Идёт ли кризисный эпизод по статусу постоянного процесса (свежему, не старше 2 мин)."""
+    data = dc._read_json(os.path.join(dc.STATE_DIR, "pressure.json"), {})
+    if not isinstance(data, dict):
+        return False
+    c = data.get("crisis")
+    now = now if now is not None else time.time()
+    return bool(isinstance(c, dict) and c.get("active") and now - (data.get("updated_epoch") or 0) <= 120)
+
+
+def ask_due(dc, free, crisis=False):
+    return bool(crisis or (free is not None and free < ASK_LIVE_FREE_GB * GB) or crisis_now(dc))
+
+
+def _needles(path):
+    out = [path]
+    for real, alias in (("/private/tmp/", "/tmp/"), ("/private/var/", "/var/")):
+        if path.startswith(real):
+            out.append(alias + path[len(real):])
+    return [re.compile(re.escape(n) + r"(?![\w.-])") for n in out]
+
+
+def _tail(path, limit=ASK_REF_TAIL):
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - limit))
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def job_mentions(dc, job, path):
+    """Задача ссылается на папку: в своём state.json или хвосте транскрипта своей сессии."""
+    import glob
+    rx = _needles(path)
+    files = [os.path.join(job.get("dir") or "", "state.json")]
+    for sid in sorted(job.get("sessions") or ()):
+        files += glob.glob(os.path.join(glob.escape(dc.CLAUDE_PROJECTS), "*", glob.escape(sid) + ".jsonl"))
+    return any(any(r.search(text) for r in rx) for text in (_tail(f) for f in files) if text)
+
+
+def proc_label(cmd):
+    words = (cmd or "").split()
+    if not words:
+        return "?"
+    exe = words[0].rsplit("/", 1)[-1]
+    sub = next((w for w in words[1:2] if not w.startswith("-") and "/" not in w), None)
+    return exe + (" " + sub if sub else "")
+
+
+def agent_cwds(dc, live):
+    """[(pid, команда, cwd)] живых claude/codex, включая `claude bg-spare`."""
+    own = getattr(live, "own", ())
+    agents = {p[0]: p[3] for p in live.procs if p[0] not in own and AGENT_RX.search(p[3])}
+    cwds = dc.process_cwds(list(agents)) if agents else {}
+    return [(pid, agents[pid], os.path.realpath(c)) for pid, c in sorted(cwds.items()) if c and pid in agents]
+
+
+def live_owners(dc, cand, jobs, agents):
+    """Кто держит сборку живой: {"jobs": [...], "procs": [...], "git": {...} | None, "shared": bool}.
+    Законченная задача без процесса владельцем не считается: её сборки уходят по обычным правилам."""
+    out = {"jobs": [], "procs": [], "git": None, "shared": cand.kind in ("tmp_pkgs", "tmp_build")}
+
+    def add_job(jid):
+        job = jobs.get(jid) or {}
+        if job.get("terminal") or any(j["id"] == jid for j in out["jobs"]):
+            return
+        out["jobs"].append({"id": jid, "title": job.get("name") or job.get("intent") or "",
+                            "state": job.get("state") or "без статуса", "alive": bool(job.get("alive"))})
+
+    homes = []
+    if cand.job:
+        add_job(cand.job)
+        job = jobs.get(cand.job) or {}
+        homes = [job.get("dir"), job.get("worktree")]
+    elif cand.checkout:
+        homes = [cand.checkout]
+        for jid, job in sorted(jobs.items()):
+            for w in (job.get("worktree"), job.get("cwd")):
+                r = os.path.realpath(w) if w else None
+                if r and _inside(r, cand.checkout) and not _nested_worktree(cand.checkout, r):
+                    add_job(jid)
+                    break
+    else:
+        # Общая папка в /tmp (anySourcePackages, anyDerivedData): её берут несколько сессий.
+        # Чья она — по ссылкам живых задач; ни одной — не наш случай (обычные правила /tmp).
+        for jid, job in sorted(jobs.items()):
+            if not job.get("terminal") and job_mentions(dc, job, cand.root):
+                add_job(jid)
+    homes = [os.path.realpath(h) for h in homes if h]
+    for pid, cmd, cwd in agents:
+        if any(_inside(cwd, h) and not _nested_worktree(h, cwd) for h in homes):
+            out["procs"].append({"pid": pid, "cmd": proc_label(cmd)})
+    if cand.checkout and os.path.isdir(cand.checkout) and dc.git_dir(cand.checkout):
+        facts = dc.worktree_git_facts(cand.checkout)
+        out["git"] = {"branch": facts.get("branch"), "unpushed": facts.get("pushed") is False}
+    return out
+
+
+def owned(info):
+    return bool(info["jobs"] or info["procs"] or (info["git"] and info["git"]["unpushed"]))
+
+
+def ask_busy(dc, live, cand, builds):
+    """Занятость для вопроса: открытые файлы — только редактор; называть путь не должен никто."""
+    if not live.ps_ok or not live.lsof_ok:
+        return "не удалось проверить процессы"
+    why = busy_reason(dc, live, cand, 0, builds, force_weak=True)
+    if why:
+        return why
+    for path in cand.paths + [cand.root]:
+        if live.mentioning(os.path.realpath(path)) or live.mentioning(path):
+            return "упомянут в команде живого процесса"
+    return None
+
+
+def ask_idle(dc, cand, now):
+    """(тишина в секундах, None) или (None, почему нельзя)."""
+    scan = scan_activity(dc, cand.paths, now)
+    if not scan.complete and not scan.by_markers:
+        return None, "не успели проверить запись"
+    if scan.newest is None:
+        return None, "пусто"
+    idle = now - scan.newest
+    if idle < ASK_LIVE_IDLE:
+        return None, f"в сборку писали {dc.age(idle)} назад"
+    return idle, None
+
+
+def ask_candidates(dc, live, now, only=None):
+    """[(cand, {"owner", "idle", "editor"} | None, почему нет | None)]. Только читает.
+    only — канонические пути корней: проверка при «да» (почему нет — тоже в ответ)."""
+    jobs = dc.load_jobs()
+    builds = dc.spm_builds(live) if live.ps_ok else []
+    agents = None
+    out = []
+    for cand in registry(dc, jobs):
+        if cand.kind not in ASK_LIVE_KINDS:
+            continue
+        if only is not None and dc.canonical(cand.root) not in only:
+            continue
+        if cand.job and (jobs.get(cand.job) or {}).get("terminal"):
+            out.append((cand, None, "задача закончена — её сборка уходит по обычным правилам"))
+            continue
+        why = ask_busy(dc, live, cand, builds)
+        idle = None
+        if not why:
+            idle, why = ask_idle(dc, cand, now)
+        if why:
+            out.append((cand, None, why))
+            continue
+        if agents is None:
+            agents = agent_cwds(dc, live)
+        info = live_owners(dc, cand, jobs, agents)
+        if not owned(info):
+            out.append((cand, None, "живого владельца не видно — решают обычные правила"))
+            continue
+        out.append((cand, {"owner": info, "idle": int(idle), "editor": editor_only(live, cand)}, None))
+    return out
+
+
+def ask_recheck(dc, cand, now=None):
+    """Прямо перед удалением по «да»: снова не занято и снова без записи час. None — можно."""
+    live = dc.guard_live(fresh=True)
+    why = ask_busy(dc, live, cand, dc.spm_builds(live) if live.ps_ok else [])
+    if why:
+        return why + " — не удалено"
+    _idle, why = ask_idle(dc, cand, now if now is not None else time.time())
+    return why and (why + " — не удалено")
+
+
+def rebuild_minutes(cand, size):
+    return min(30, REBUILD_MINUTES.get(cand.kind, 5) + int(size // (2 * GB)))
+
+
+def owner_text(dc, info):
+    parts = []
+    for j in info["jobs"]:
+        title = f" «{j['title']}»" if j["title"] else ""
+        state = str(j["state"])
+        if j["alive"] and state.lower() in dc.TERMINAL_STATES:
+            state += ", сессия открыта"
+        parts.append(f"задача Claude {j['id']}{title} — {state}")
+    for p in info["procs"]:
+        parts.append(f"процесс {p['cmd']} (pid {p['pid']}) работает в этой папке")
+    g = info["git"]
+    if g and (g["branch"] or g["unpushed"]):
+        branch = f"ветка {g['branch']}" if g["branch"] else "отсоединённый HEAD"
+        parts.append(branch + (": есть невыгруженные коммиты — они в .git, а не в сборке, и не пропадут"
+                               if g["unpushed"] else ""))
+    text = "; ".join(parts) or "не видно"
+    return ("общая папка, на неё ссылается " + text) if info["shared"] else text
+
+
+def ask_text(dc, cand, data, size):
+    """(заголовок, что это и чьё, что пропадёт) — по-русски, для панели решений."""
+    what = ASK_KIND_TEXT.get(cand.kind, "Сборка")
+    held = "; открыта только редактором (sourcekit-lsp)" if data.get("editor") else ""
+    explain = (f"{what} {dc.short(cand.root)} — {dc.fmt(size).replace('.', ',')}. Владелец: {owner_text(dc, data['owner'])}."
+               f" Записи нет {dc.age(data['idle'])}{held}.")
+    keep = "исходники, коммиты"
+    if cand.job:
+        keep += ", логи и скрипты задачи"
+    safe = (f"Пропадёт только кэш сборки; {keep} остаются. Если сессия продолжит, пересоберёт"
+            f" за ≈{rebuild_minutes(cand, size)} мин. Перед удалением движок проверит ещё раз и не удалит,"
+            f" если в сборку снова пишут.")
+    return "Удалить сборку живой сессии?", explain, safe
+
+
 # --- Вытеснитель ------------------------------------------------------------------------
 
 class Evictor:
@@ -1306,6 +1541,8 @@ class Daemon:
         self.scenario = Scenario(dc, self.evictor)
         self.last_scenario = None
         self.last_clear = None
+        self.last_ask = None
+        self.asker = None
 
     def heavy_due(self, free, eta_s, ladder):
         if required_idle(free, eta_s, ladder) is None:
@@ -1353,6 +1590,7 @@ class Daemon:
         action = None
         level = self.crisis_tick(free, rate, eta_s, now, inline)
         self.clear_tick(free, level, now, inline)
+        self.ask_tick(free, level, inline)
         if level in (CRISIS, EXTREME) and crisis_mode(dc) == "on":   # в shadow обычный проход идёт как шёл
             if inline or now - self.last_status >= 15:
                 self.last_status = now
@@ -1490,6 +1728,34 @@ class Daemon:
             return None
         finally:
             lock.close()
+
+    # --- вопрос человеку о сборках живых владельцев ----------------------------------------
+
+    def ask_tick(self, free, level, inline=False):
+        """Ниже ASK_LIVE_FREE_GB или в кризисе — не чаще ASK_EVERY найти простаивающие сборки
+        живых владельцев и спросить человека (decisions.json). Ничего не удаляет."""
+        crisis = level in (CRISIS, EXTREME)
+        if not (crisis or free < ASK_LIVE_FREE_GB * GB):
+            return None
+        if self.last_ask is not None and self.mono() - self.last_ask < ASK_EVERY:
+            return None
+        if self.asker is not None and self.asker.is_alive():
+            return None
+        if ask_mode(self.dc) == "off":
+            return None
+        self.last_ask = self.mono()
+        if inline:
+            return self._ask(free, crisis)
+        self.asker = threading.Thread(target=self._ask, args=(free, crisis), daemon=True)
+        self.asker.start()
+        return None
+
+    def _ask(self, free, crisis):
+        try:
+            return self.dc.scan_live_build_decisions(free, crisis=crisis)
+        except Exception as exc:   # вопрос не должен ронять слежение
+            print(f"pressure ask: {exc!r}", file=sys.stderr, flush=True)
+            return None
 
     def _run_scenario(self, free, eta_s):
         lock = _pass_lock(self.dc)

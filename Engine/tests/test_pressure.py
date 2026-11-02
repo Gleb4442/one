@@ -1437,6 +1437,186 @@ for lat in (0, 20):
         check(f"replay 17:38 ({tag}): редакторские .build ушли, включая SourceKit",
               sum(1 for p in planned if "worktrees" in p and not os.path.lexists(p)) == 3)
 
+# --- Вопрос человеку о сборках живых владельцев (heuristics.ask_live_builds) -----------------
+# Ctx и run_clean строят Live() сами: подменяем снимок той же заглушкой, настоящие ps/lsof не зовутся.
+_real_live_init = dc.Live.__init__
+dc.Live.__init__ = lambda self: self.__dict__.update(world.live().__dict__)
+dc.du = lambda p, timeout=300: GB
+free_now[0] = 5 * GB
+dc.free_bytes = lambda: free_now[0]
+
+
+def roster(*jids):
+    os.makedirs(os.path.dirname(dc.DAEMON_ROSTER), exist_ok=True)
+    with open(dc.DAEMON_ROSTER, "w") as fh:
+        json.dump({"workers": {j: {"pid": os.getpid()} for j in jids}}, fh)
+
+
+def job_state(jid, **data):
+    d = os.path.join(dc.JOBS, jid)
+    os.makedirs(os.path.join(d, "tmp"), exist_ok=True)
+    with open(os.path.join(d, "state.json"), "w") as fh:
+        json.dump(data, fh)
+    return os.path.join(d, "tmp")
+
+
+def live_asks():
+    return [x for x in dc.load_decisions()["pending"] if x.get("sweep") == "live_build_ask"]
+
+
+def ask_world(build_age=2 * 3600):
+    """Воркtree живой задачи: .build молчит build_age, в папке работает `claude bg-spare`."""
+    wipe(); reset_world()
+    dc._write_atomic(dc.DECISIONS, "{}")
+    write_config(heuristics={"ask_live_builds": "on"})
+    b = worktree("live-wt", build_age)
+    wt = os.path.dirname(b)
+    job_state("aaaa1111", state="working", name="Карта: булавки", worktreePath=wt)
+    roster("aaaa1111")
+    world.procs = [(4242, 1, 600, "claude bg-spare --session x")]
+    world.cwds = {4242: os.path.join(wt, "Sources")}
+    return b, wt
+
+
+b, wt = ask_world()
+new = dc.scan_live_build_decisions(5 * GB)
+asks = live_asks()
+check("ask: простаивающая сборка живой задачи → ровно один вопрос", len(new) == 1 and len(asks) == 1 and asks[0]["path"] == b)
+q = asks[0] if asks else {}
+print("вопрос:", q.get("title"), "|", q.get("explain"), "|", q.get("safe"))
+check("ask: в вопросе путь, размер, задача, её название и состояние",
+      "live-wt/.build" in q.get("explain", "") and "1,0 ГБ" in q.get("explain", "") and "aaaa1111" in q.get("explain", "")
+      and "«Карта: булавки»" in q.get("explain", "") and "working" in q.get("explain", ""))
+check("ask: назван процесс claude bg-spare в папке", "claude bg-spare (pid 4242)" in q.get("explain", ""))
+check("ask: что пропадёт (только кэш) и оценка пересборки", "только кэш" in q.get("safe", "") and "мин" in q.get("safe", ""))
+check("ask: владелец записан полем для панели", (q.get("owner") or {}).get("jobs", [{}])[0].get("id") == "aaaa1111"
+      and (q.get("owner") or {}).get("procs", [{}])[0].get("pid") == 4242)
+check("ask: ветка с невыгруженными коммитами названа, коммиты не пропадут",
+      "ветка fix-pins: есть невыгруженные коммиты — они в .git" in P.owner_text(dc, {"jobs": [], "procs": [], "shared": False,
+                                                                                    "git": {"branch": "fix-pins", "unpushed": True}}))
+check("ask: одна невыгруженная ветка — уже владелец", P.owned({"jobs": [], "procs": [], "git": {"branch": "x", "unpushed": True}}))
+check("ask: done, но сессия открыта — так и сказано",
+      "done, сессия открыта" in P.owner_text(dc, {"jobs": [{"id": "j", "title": "", "state": "done", "alive": True}],
+                                                  "procs": [], "git": None, "shared": False}))
+check("ask: повторный поиск не задаёт вопрос заново", dc.scan_live_build_decisions(5 * GB) == [] and len(live_asks()) == 1)
+check("ask: сам вопрос ничего не удалил", os.path.isdir(os.path.join(b, "arm64-apple-macosx")))
+check("ask: выше 8 ГБ и без кризиса — не спрашивает", (dc._write_atomic(dc.DECISIONS, "{}"),
+                                                     dc.scan_live_build_decisions(15 * GB))[1] == [] and not live_asks())
+dc._write_atomic(os.path.join(dc.STATE_DIR, "pressure.json"),
+                 json.dumps({"updated_epoch": int(time.time()), "crisis": {"active": True}}))
+check("ask: в кризисе спрашивает и выше 8 ГБ", len(dc.scan_live_build_decisions(15 * GB)) == 1)
+os.unlink(os.path.join(dc.STATE_DIR, "pressure.json"))
+
+b, wt = ask_world(build_age=10 * MIN)
+check("ask: свежая запись (10 мин) → вопроса нет", dc.scan_live_build_decisions(5 * GB) == [] and not live_asks())
+b, wt = ask_world()
+world.opened = {os.path.join(b, "arm64-apple-macosx/debug/obj.o"): {77}}
+world.procs.append((77, 1, 99, "/usr/bin/swift-frontend -c x"))
+check("ask: файл открыт не редактором → вопроса нет", dc.scan_live_build_decisions(5 * GB) == [])
+world.procs[-1] = (77, 1, 99, "/x/sourcekit-lsp")
+dc._GUARD = None
+new = dc.scan_live_build_decisions(5 * GB)
+check("ask: держит только sourcekit-lsp → спрашивает и говорит об этом", len(new) == 1 and "редактором" in new[0]["explain"])
+b, wt = ask_world()
+world.procs.append((78, 1, 99, f"/usr/bin/rsync -a {b} /x"))
+check("ask: путь назван в команде процесса → вопроса нет", dc.scan_live_build_decisions(5 * GB) == [])
+b, wt = ask_world()
+job_state("aaaa1111", state="done", worktreePath=wt)
+roster()
+world.procs, world.cwds = [], {}
+check("ask: задача закончена, процесса нет → не спрашивает (обычные правила)", dc.scan_live_build_decisions(5 * GB) == [])
+
+# «да» после новой записи — отказ, сборка цела
+b, wt = ask_world()
+qid = dc.scan_live_build_decisions(5 * GB)[0]["id"]
+touch(os.path.join(b, "arm64-apple-macosx/debug/new.o"), 30)
+res = dc.answer_decision(qid, True)
+check("ask: «да» после новой записи → отказ с причиной, сборка цела",
+      res.get("ok") is False and "писали" in res.get("reason", "") and os.path.exists(os.path.join(b, "arm64-apple-macosx/debug/obj.o")))
+# «да» без новой записи — удалена только сборка
+b, wt = ask_world()
+qid = dc.scan_live_build_decisions(5 * GB)[0]["id"]
+res = dc.answer_decision(qid, True)
+check("ask: «да» → .build удалён, исходники воркtree на месте",
+      res.get("ok") is True and not os.path.exists(b) and os.path.exists(os.path.join(wt, "Sources/main.swift")))
+
+# Кэш сборки в tmp живой задачи: удаляется только подпапка, логи и скрипты остаются
+wipe(); reset_world()
+dc._write_atomic(dc.DECISIONS, "{}")
+write_config(heuristics={"ask_live_builds": "on"})
+tmp = job_state("bbbb2222", state="blocked", name="Сборка iOS")
+roster("bbbb2222")
+dd = xcode_dd(os.path.join(tmp, "DD"), 2 * 3600)
+log = touch(os.path.join(tmp, "logs/build.log"), 2 * 3600)
+script = touch(os.path.join(tmp, "run.sh"), 2 * 3600)
+new = dc.scan_live_build_decisions(5 * GB)
+check("ask: кэш DD в tmp задачи на паузе → вопрос именно о DD, не о tmp",
+      len(new) == 1 and new[0]["path"] == dd and "bbbb2222" in new[0]["explain"] and "blocked" in new[0]["explain"]
+      and "логи и скрипты задачи остаются" in new[0]["safe"])
+res = dc.answer_decision(new[0]["id"], True) if new else {}
+check("ask: «да» → DD удалён, логи и скрипты задачи на месте",
+      res.get("ok") is True and not os.path.exists(dd) and os.path.exists(log) and os.path.exists(script))
+
+# Общая папка в /tmp: чья — по ссылкам живых задач
+wipe(); reset_world()
+dc._write_atomic(dc.DECISIONS, "{}")
+write_config(heuristics={"ask_live_builds": "on"})
+pk = os.path.join(SHARED, "anySourcePackages")
+touch(os.path.join(pk, "checkouts/dep/README"), 2 * 3600)
+touch(os.path.join(pk, "repositories/dep/HEAD"), 2 * 3600)
+age_tree(pk, 2 * 3600)
+job_state("cccc3333", state="working", name="Тесты any")
+roster("cccc3333")
+check("ask: общая папка без ссылок живых задач → не наш вопрос", dc.scan_live_build_decisions(5 * GB) == [])
+job_state("cccc3333", state="working", name="Тесты any",
+          detail="swift build --scratch-path " + pk.replace("/private/tmp/", "/tmp/"))
+new = dc.scan_live_build_decisions(5 * GB)
+check("ask: общая папка, на которую ссылается живая задача → вопрос с этой задачей",
+      len(new) == 1 and "общая папка" in new[0]["explain"] and "cccc3333" in new[0]["explain"])
+
+# Режимы
+b, wt = ask_world()
+write_config(heuristics={"ask_live_builds": "shadow"})
+before = os.path.getsize(dc.SHADOW_LOG) if os.path.exists(dc.SHADOW_LOG) else 0
+check("ask shadow: вопросов нет", dc.scan_live_build_decisions(5 * GB) == [] and not live_asks())
+with open(dc.SHADOW_LOG, encoding="utf-8") as fh:
+    fh.seek(before)
+    check("ask shadow: в журнале «спросил бы»", "ask_live_builds:" in fh.read())
+check("ask shadow: обычный поиск решений тоже не спрашивает",
+      not [x for x in (dc.scan_decisions(5 * GB) or []) if x["sweep"] == "live_build_ask"])
+write_config(heuristics={"ask_live_builds": "off"})
+check("ask off: ничего", dc.scan_live_build_decisions(5 * GB) == [] and not live_asks())
+check("ask: по умолчанию on, остальные режимы не тронуты",
+      dc.HEURISTICS["ask_live_builds"] == "on" and dc.HEURISTICS["pressure_evict"] == "shadow"
+      and dc.HEURISTICS["pressure_crisis"] == "shadow" and dc.HEURISTICS["arm_disk_queue"] == "shadow")
+
+# Постоянный процесс спрашивает сам ниже 8 ГБ, не чаще раза в 5 минут
+b, wt = ask_world()
+mono = [1000.0]
+dmn = P.Daemon(dc, mono=lambda: mono[0], throttle=False)
+dmn.ask_tick(5 * GB, P.PRESSURE, inline=True)
+check("daemon: ниже 8 ГБ задал вопрос", len(live_asks()) == 1)
+dc._write_atomic(dc.DECISIONS, "{}")
+mono[0] += 60
+dmn.ask_tick(5 * GB, P.PRESSURE, inline=True)
+check("daemon: через минуту не ищет снова", not live_asks())
+mono[0] += P.ASK_EVERY
+dmn.ask_tick(15 * GB, P.NORMAL, inline=True)
+check("daemon: выше 8 ГБ без кризиса не ищет", not live_asks())
+dmn.ask_tick(15 * GB, P.CRISIS, inline=True)
+check("daemon: в кризисе ищет", len(live_asks()) == 1)
+
+# Законченная задача: её DD уходит сам по обычным правилам (pressure_evict=on), логи остаются
+wipe(); reset_world()
+write_config(heuristics={"pressure_evict": "on", "ask_live_builds": "on"})
+tmp = job_state("dddd4444", state="done")
+roster()
+dd = xcode_dd(os.path.join(tmp, "DD"), 2 * 3600)
+log = touch(os.path.join(tmp, "logs/build.log"), 2 * 3600)
+evictor().run_pass(4 * GB, None)
+check("законченная задача: DD удалён вытеснителем, логи задачи на месте", not os.path.exists(dd) and os.path.exists(log))
+dc.Live.__init__ = _real_live_init
+
 # Диск не трогали: никакой путь не вышел из песочницы.
 assert all(r.startswith(BOX) for r in dc.DELETE_ROOTS)
 shutil.rmtree(BOX, ignore_errors=True)
