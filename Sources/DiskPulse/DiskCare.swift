@@ -92,6 +92,48 @@ public struct DiskCareStatus: Decodable, Sendable {
 public struct CrisisExplain: Decodable, Sendable {
     public let headline: String
     public let lines: [String]
+    /// С какого времени длится эпизод: по нему окно «Что удалить» открывается само один раз.
+    public var since: Double? = nil
+    /// heuristics.space_checklist = on: при кризисе показать окно «Что удалить» само.
+    public var space_checklist: Bool? = nil
+}
+
+/// `diskcare.py space-options --json`: одно окно всех способов освободить место прямо сейчас.
+/// Тексты строк пишет движок по-русски; удаляет только `space-apply` по отмеченным id.
+public struct SpaceOptions: Decodable, Sendable, Equatable {
+    public struct Item: Decodable, Sendable, Identifiable, Equatable {
+        public let id: String
+        public let kind: String
+        public let title: String
+        public let bytes: Int64
+        public let explain: String
+        public let lost: String
+        /// rebuild / redownload / pause / ask / gone.
+        public let safety: String
+    }
+    public let header: String
+    public let free_bytes: Int64?
+    public var need_bytes: Int64? = nil
+    public let items: [Item]
+    public var footer: String? = nil
+    public var manual: [String]? = nil
+    public let updated_epoch: Double
+}
+
+/// `diskcare.py space-apply --ids … --json`: по каждой отмеченной строке — сделано или почему нет.
+public struct SpaceApplyReport: Decodable, Sendable, Equatable {
+    public struct Row: Decodable, Sendable, Identifiable, Equatable {
+        public let id: String
+        public let title: String
+        public let ok: Bool
+        public let freed: Int64
+        public let reason: String?
+    }
+    public let ok: Bool
+    public let results: [Row]
+    public let free_before: Int64?
+    public let free_after: Int64?
+    public let freed: Int64
 }
 
 /// Секция `throttle` в status.json (только то, что показывает DiskPulse).
@@ -367,6 +409,15 @@ public final class DiskCareBridge: ObservableObject {
     @Published public var sessionsOpen = false
     /// Подключены ли агенты (Claude Code, Codex) к менеджеру ресурсов ARM (`arm.py agents`).
     @Published public private(set) var agents: AgentsStatus?
+    /// Окно «Что удалить»: список способов освободить место, идёт ли поиск или исполнение, итог.
+    @Published public var spaceChecklistOpen = false
+    @Published public private(set) var spaceOptions: SpaceOptions?
+    @Published public private(set) var spaceReport: SpaceApplyReport?
+    @Published public private(set) var isLoadingSpace = false
+    @Published public private(set) var isApplyingSpace = false
+    @Published public private(set) var spaceError: String?
+    /// Эпизод кризиса, для которого окно уже открывалось само: второй раз не навязываем.
+    private var spaceShownForCrisis: Double?
     private var planGeneration = UUID()
     private struct PlanRequest { let deep: Bool; let only: [String]; let cachePaths: [String] }
     private var planRequest: PlanRequest?
@@ -439,6 +490,62 @@ public final class DiskCareBridge: ObservableObject {
         guard let data = FileManager.default.contents(atPath: statusPath),
               let s = try? JSONDecoder().decode(DiskCareStatus.self, from: data) else { return }
         status = s
+        offerSpaceChecklistIfCrisis()
+    }
+
+    /// Кризис начался (crisis_explain с флагом space_checklist) — один раз за эпизод открыть окно «Что удалить».
+    private func offerSpaceChecklistIfCrisis() {
+        guard let crisis = status?.crisis_explain, crisis.space_checklist == true else { return }
+        let episode = crisis.since ?? 0
+        guard spaceShownForCrisis != episode else { return }
+        spaceShownForCrisis = episode
+        spaceChecklistOpen = true
+    }
+
+    /// Найти всё, что можно освободить (только читает: du, lsof, ps, docker system df). До пары минут.
+    public func loadSpaceOptions() {
+        guard !engineMissing, !isLoadingSpace, !isApplyingSpace else { return }
+        isLoadingSpace = true
+        spaceError = nil
+        spaceReport = nil
+        let args = [script, "space-options", "--json"]
+        Task.detached(priority: .userInitiated) {
+            do {
+                let data = try Self.runPython(args, timeout: 300)
+                let options = try JSONDecoder().decode(SpaceOptions.self, from: data)
+                await MainActor.run { self.spaceOptions = options; self.isLoadingSpace = false }
+            } catch {
+                await MainActor.run { self.spaceError = error.localizedDescription; self.isLoadingSpace = false }
+            }
+        }
+    }
+
+    /// Исполнить отмеченное: движок перепроверяет каждую строку прямо перед действием.
+    public func applySpace(ids: [String]) {
+        guard !engineMissing, !isApplyingSpace, !ids.isEmpty else { return }
+        isApplyingSpace = true
+        spaceError = nil
+        let args = [script, "space-apply", "--ids", ids.joined(separator: ","), "--json"]
+        Task.detached(priority: .userInitiated) {
+            do {
+                let data = try Self.runPython(args, timeout: 1200)
+                let report = try JSONDecoder().decode(SpaceApplyReport.self, from: data)
+                await MainActor.run {
+                    self.spaceReport = report
+                    self.isApplyingSpace = false
+                    if report.ok { DiskScanner.shared.invalidateFolderMeasurements() }
+                    self.loadFromDisk()
+                }
+            } catch {
+                await MainActor.run { self.spaceError = error.localizedDescription; self.isApplyingSpace = false }
+            }
+        }
+    }
+
+    public func closeSpaceChecklist() {
+        spaceChecklistOpen = false
+        spaceReport = nil
+        spaceError = nil
     }
 
     private func loadDecisions() {

@@ -268,6 +268,20 @@ public struct ContentView: View {
                 )
                 .transition(.scale(scale: 0.95).combined(with: .opacity))
             }
+
+            // MARK: - «Что удалить»: все способы освободить место одним списком с галочками
+            if care.spaceChecklistOpen && pendingAction == nil {
+                ZStack {
+                    VisualEffectView(material: .popover, blendingMode: .withinWindow)
+                        .overlay(Color.black.opacity(scheme == .dark ? 0.38 : 0.16))
+                }
+                .edgesIgnoringSafeArea(.all)
+                .transition(.opacity)
+                .onTapGesture { closeSpaceChecklist() }
+
+                SpaceChecklistSheet(care: care, onClose: closeSpaceChecklist)
+                    .transition(.scale(scale: 0.95).combined(with: .opacity))
+            }
         }
         // Меню приложения «Неактивные сессии» открывает панель сразу на этом разделе.
         .onChange(of: care.sessionsOpen) { _, open in
@@ -282,7 +296,9 @@ public struct ContentView: View {
             if pendingAction?.requiresPlan == true { care.refreshPlanIfStale() }
         }
         .onExitCommand {
-            if pendingAction != nil {
+            if care.spaceChecklistOpen && pendingAction == nil {
+                closeSpaceChecklist()
+            } else if pendingAction != nil {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                     pendingAction = nil
                 }
@@ -292,6 +308,12 @@ public struct ContentView: View {
         }
     }
     
+    /// Пока движок исполняет отмеченное, окно не закрывается: итог по каждой строке важнее.
+    private func closeSpaceChecklist() {
+        guard !care.isApplyingSpace else { return }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { care.closeSpaceChecklist() }
+    }
+
     // MARK: - Выполнение действий после подтверждения
     private func executeAction(_ action: DestructiveAction) {
         switch action {

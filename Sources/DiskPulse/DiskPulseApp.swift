@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Carbon
+import Combine
 
 final class FloatingPanel: NSPanel {
     var onResignKey: (() -> Void)?
@@ -56,6 +57,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let updates = UpdateController.shared
     private var updateTask: Task<Void, Never>?
     private var activity: NSObjectProtocol?
+    /// Окно «Что удалить» попросили открыть (кризис, кнопка, уведомление) — показать панель.
+    private var spaceSubscription: AnyCancellable?
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private var lastCloseTimestamp: TimeInterval = 0
@@ -91,6 +94,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupPanel()
         setupStatusItem()
         decisions = DecisionPresenter(care: monitor.care, anchor: { [weak self] in self?.statusItem?.button })
+        spaceSubscription = monitor.care.$spaceChecklistOpen
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] open in if open { self?.showSpaceChecklist() } }
         setupGlobalHotKey()
         startStatusUpdates()
         NotificationCenter.default.addObserver(self, selector: #selector(openManagement),
@@ -237,7 +244,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupNotifications() {
         PulseNotificationManager.shared.setup()
         PulseNotificationManager.shared.onNotificationClicked = { [weak self] in
-            self?.showCentered()
+            guard let self else { return }
+            // Уведомление о кризисе места ведёт сразу в окно «Что удалить».
+            if self.monitor.care.status?.crisis_explain?.space_checklist == true {
+                self.monitor.care.spaceChecklistOpen = true
+            }
+            self.showCentered()
         }
         PulseNotificationManager.shared.drainQueue()
     }
@@ -507,6 +519,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func openQuickPanel() { showCentered() }
 
     @objc private func openManagement() { showManagement() }
+
+    /// «Что удалить»: панель под значком (окно поверх неё рисует ContentView), если она ещё не открыта.
+    private func showSpaceChecklist() {
+        guard panel?.isVisible != true else { return }
+        if let button = statusItem?.button { showNearButton(button) } else { showCentered() }
+    }
 
     /// «Неактивные сессии» — панель под значком меню-бара, сразу на разделе «Сессии».
     @objc func openSessions() {

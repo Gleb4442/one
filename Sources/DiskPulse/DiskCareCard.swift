@@ -90,6 +90,10 @@ struct DiskCareCard: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                Button(L("Что удалить…")) { care.spaceChecklistOpen = true }
+                    .buttonStyle(PulseButtonStyle(prominent: false, height: 26, expand: false))
+                    .padding(.top, 2)
+                    .disabled(care.isApplyingSpace)
             }
             .textSelection(.enabled)
             .padding(.horizontal, 8)

@@ -35,6 +35,49 @@ import Testing
     }
 }
 
+/// «Что удалить»: окно и отчёт движка читаются приложением. Сам движок здесь в режиме off —
+/// ничего не ищет на этом Mac, только отдаёт форму ответа.
+@Test func spaceChecklistContractDecodes() throws {
+    let repo = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let state = FileManager.default.temporaryDirectory
+        .appendingPathComponent("diskpulse-space-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: state) }
+    try Data(#"{"heuristics":{"space_checklist":"off"}}"#.utf8).write(to: state.appendingPathComponent("config.json"))
+
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    p.arguments = [repo.appendingPathComponent("Engine/diskcare.py").path, "space-options", "--json"]
+    var env = ProcessInfo.processInfo.environment
+    env["DISKCARE_STATE_DIR"] = state.path
+    p.environment = env
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    try p.run()
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    #expect(p.terminationStatus == 0)
+    let empty = try JSONDecoder().decode(SpaceOptions.self, from: data)
+    #expect(empty.items.isEmpty && empty.header.hasSuffix("Что из этого удалить?"))
+
+    let sample = Data("""
+    {"header":"h","free_bytes":2,"need_bytes":6,"updated_epoch":1,"footer":"Не трогаю: x — y.","manual":[],
+     "items":[{"id":"a1","kind":"docker","title":"Docker","bytes":5,"explain":"e","lost":"l","safety":"redownload",
+               "action":{"type":"command","argv":["docker","system","prune","-a","-f"]}}]}
+    """.utf8)
+    let options = try JSONDecoder().decode(SpaceOptions.self, from: sample)
+    #expect(options.items.first?.safety == "redownload" && options.footer != nil)
+    let report = try JSONDecoder().decode(SpaceApplyReport.self, from: Data("""
+    {"ok":true,"free_before":1,"free_after":3,"freed":2,
+     "results":[{"id":"a1","title":"Docker","ok":true,"freed":2,"reason":null},
+                {"id":"b2","title":"X","ok":false,"freed":0,"reason":"в папку писали"}]}
+    """.utf8))
+    #expect(report.results.count == 2 && report.results[1].reason == "в папку писали")
+    let crisis = try JSONDecoder().decode(CrisisExplain.self, from: Data(#"{"headline":"h","lines":[],"since":5,"space_checklist":true}"#.utf8))
+    #expect(crisis.space_checklist == true && crisis.since == 5)
+}
+
 @Test func memoryStatusDecodesAndOldStatusStillDecodes() throws {
     let withMemory = Data("""
     {"level":"low","headline":"h","activity":{"builds":0,"booted_sims":0,"live_jobs":0,"orphans":[]},
