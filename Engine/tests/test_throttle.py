@@ -85,13 +85,27 @@ check("затем 200: потомки и корень", r["action"] == "resume" 
 check("очередь пуста", dc.load_throttle() == [])
 check("уведомление «продолжена»", "продолжена" in notes[-1][0])
 
-# работающих не осталось — продолжить даже при малом месте
+# работающих не осталось, но места нет — не продолжать: иначе последняя сборка добивает диск
 sent.clear()
 dc.throttle_tick(free=3 * GB, procs=world())   # pause 200
 w = [p for p in world(stopped={200, 201, 202}) if p["pid"] not in (100, 300)]
 sent.clear()
-r = dc.throttle_tick(free=1 * GB, procs=w)
-check("работающих нет → resume при 1 ГБ", r["action"] == "resume" and r["target"]["pid"] == 200)
+r = dc.throttle_tick(free=1.6 * GB, procs=w)
+check("работающих нет, 1,6 ГБ → пауза держится", r["action"] is None and not sent)
+# …место вернулось до порога паузы — продолжить, не дожидаясь 8 ГБ
+r = dc.throttle_tick(free=5 * GB, procs=w)
+check("работающих нет, 5 ГБ → resume", r["action"] == "resume" and r["target"]["pid"] == 200)
+# …или ждёт дольше THROTTLE_MAX_HOLD_LAST и не у нуля — продолжить, чтобы не висела вечно
+sent.clear()
+dc.throttle_tick(free=3 * GB, procs=world())   # pause 200
+q = json.load(open(dc.THROTTLE_FILE))
+q["paused"][0]["ts"] -= dc.THROTTLE_MAX_HOLD_LAST + 1
+dc._write_atomic(dc.THROTTLE_FILE, json.dumps(q))
+sent.clear()
+r = dc.throttle_tick(free=0.5 * GB, procs=w)
+check("долгая пауза, но 0,5 ГБ → держится", r["action"] is None)
+r = dc.throttle_tick(free=2 * GB, procs=w)
+check("долгая пауза, 2 ГБ → resume", r["action"] == "resume" and r["target"]["pid"] == 200)
 
 # переиспользованный pid: старт другой — сигнала нет, запись вычищена
 sent.clear()

@@ -10985,7 +10985,10 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
         force = force if enabled else 0
         may_resume = not force and (not enabled
                       or (free is not None and free >= resume_gb * GB and not falling_fast and held)
-                      or (not running and (not near_zero or overdue)))
+                      # других сборок нет: продолжать, когда место вернулось хотя бы до порога паузы,
+                      # а без места — только после долгого ожидания и не у самого нуля
+                      or (not running and ((free is not None and free >= pause_gb * GB and not falling_fast)
+                                           or (overdue and not near_zero))))
         if want_paused and free is not None and free < resume_gb * GB and running:
             may_resume = False   # идёт сценарий: стоящие ждут порога, даже если других нет
         by_level = free is not None and free < pause_gb * GB
