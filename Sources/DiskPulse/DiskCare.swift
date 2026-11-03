@@ -420,6 +420,7 @@ public final class DiskCareBridge: ObservableObject {
     /// Эпизод кризиса, для которого окно уже открывалось само: второй раз не навязываем.
     private var spaceShownForCrisis: Double?
     private var planGeneration = UUID()
+    private var planCancellation: ReadOnlyProcessCancellation?
     private struct PlanRequest { let deep: Bool; let only: [String]; let cachePaths: [String] }
     private var planRequest: PlanRequest?
 
@@ -460,6 +461,9 @@ public final class DiskCareBridge: ObservableObject {
 
     private var pollTask: Task<Void, Never>?
     private var memoryCheckRunning = false
+    private var diskSnapshot = EngineStateSnapshot()
+    private(set) var diskReadGeneration = UUID()
+    private var diskReadRunning = false
 
     public init() {
         engineMissing = !FileManager.default.fileExists(atPath: script)
@@ -470,12 +474,13 @@ public final class DiskCareBridge: ObservableObject {
                 // Файл пишет launchd-тик раз в 5 минут; во время чистки — чаще.
                 let fast = self?.isBusy ?? false
                 try? await Task.sleep(nanoseconds: fast ? 2_000_000_000 : 15_000_000_000)
-                self?.loadFromDisk()
+                guard !Task.isCancelled else { break }
+                await self?.pollFromDisk()
             }
         }
     }
 
-    deinit { pollTask?.cancel() }
+    deinit { pollTask?.cancel(); planCancellation?.cancel() }
 
     /// Чистит прямо сейчас кто угодно: кнопка, launchd или хук сессии.
     public var isBusy: Bool {
@@ -485,13 +490,11 @@ public final class DiskCareBridge: ObservableObject {
     }
 
     public func loadFromDisk() {
-        loadSessions()
-        loadDecisions()
+        diskReadGeneration = UUID()
+        var snapshot = diskSnapshot
+        snapshot.read(directory: EngineConfig.stateDir)
+        applySnapshot(snapshot)
         PulseNotificationManager.shared.drainQueue()
-        guard let data = FileManager.default.contents(atPath: statusPath),
-              let s = try? JSONDecoder().decode(DiskCareStatus.self, from: data) else { return }
-        status = s
-        offerSpaceChecklistIfCrisis()
     }
 
     /// Кризис начался (crisis_explain с флагом space_checklist) — один раз за эпизод открыть окно «Что удалить».
@@ -549,38 +552,37 @@ public final class DiskCareBridge: ObservableObject {
         spaceError = nil
     }
 
-    private func loadDecisions() {
-        let path = "\(EngineConfig.stateDir)/decisions.json"
-        let titles = SessionLabels.jobTitles()
-        let fresh = (FileManager.default.contents(atPath: path)
-            .flatMap { try? JSONDecoder().decode(DecisionsFile.self, from: $0) }?.pending ?? [])
-            .filter(\.isFresh)
-            .map { decision in
-                var labelled = decision
-                labelled.session_title = SessionLabels.decisionTitle(for: decision, sessions: sessions?.sessions ?? [], titles: titles)
-                return labelled
-            }
-        if fresh != decisions { decisions = fresh }
+    /// Regular polling does all file reads, decoding and label discovery off the main actor.
+    private func pollFromDisk() async {
+        guard !diskReadRunning else { return }
+        diskReadRunning = true
+        defer { diskReadRunning = false }
+        let generation = diskReadGeneration
+        let previous = diskSnapshot
+        let directory = EngineConfig.stateDir
+        let snapshot = await Task.detached(priority: .utility) {
+            var next = previous
+            next.read(directory: directory)
+            return next
+        }.value
+        guard !Task.isCancelled else { return }
+        applyPolledSnapshot(snapshot, generation: generation)
     }
 
-    public func loadSessions() {
-        let path = "\(EngineConfig.stateDir)/sessions.json"
-        guard let data = FileManager.default.contents(atPath: path),
-              var report = try? JSONDecoder().decode(SessionsReport.self, from: data) else { return }
-        let titles = SessionLabels.jobTitles()
-        report.sessions = report.sessions.map { session in
-            var labelled = session
-            if let title = SessionLabels.pathTitle(session.root, titles: titles) {
-                labelled.title = title
-                if var context = labelled.context {
-                    context.title = title
-                    labelled.context = context
-                }
-            }
-            return labelled
-        }
-        if report != sessions { sessions = report }
+    func applyPolledSnapshot(_ snapshot: EngineStateSnapshot, generation: UUID) {
+        guard generation == diskReadGeneration else { return }
+        applySnapshot(snapshot)
     }
+
+    private func applySnapshot(_ snapshot: EngineStateSnapshot) {
+        if snapshot.statusData != diskSnapshot.statusData { status = snapshot.status }
+        if snapshot.sessions != sessions { sessions = snapshot.sessions }
+        if snapshot.decisions != decisions { decisions = snapshot.decisions }
+        diskSnapshot = snapshot
+        offerSpaceChecklistIfCrisis()
+    }
+
+    public func loadSessions() { loadFromDisk() }
 
     /// Пройти сессии заново (только читает: du, git, lsof). До пары минут на холодном диске.
     public func scanSessions() {
@@ -592,7 +594,7 @@ public final class DiskCareBridge: ObservableObject {
             let report = data.flatMap { try? JSONDecoder().decode(SessionsReport.self, from: $0) }
             await MainActor.run {
                 self.isScanningSessions = false
-                if let report { self.sessions = report } else { self.loadSessions() }
+                if let report { self.diskReadGeneration = UUID(); self.sessions = report } else { self.loadSessions() }
             }
         }
     }
@@ -746,6 +748,7 @@ public final class DiskCareBridge: ObservableObject {
                     self.lastMessage = L("Не удалось запустить уборку")
                     return
                 }
+                self.diskReadGeneration = UUID()
                 self.status = reply
                 self.lastMessage = Self.summary(c)
                 self.resetPlan()
@@ -756,6 +759,9 @@ public final class DiskCareBridge: ObservableObject {
 
     public func preparePlan(deep: Bool = false, only: [String] = [], cachePaths: [String] = [],
                             keepShown: Bool = false) {
+        planCancellation?.cancel()
+        let cancellation = ReadOnlyProcessCancellation()
+        planCancellation = cancellation
         let generation = UUID()
         planGeneration = generation
         planRequest = PlanRequest(deep: deep, only: only, cachePaths: cachePaths)
@@ -767,7 +773,7 @@ public final class DiskCareBridge: ObservableObject {
         for path in cachePaths { args += ["--cache-path", path] }
         Task.detached(priority: .utility) {
             do {
-                let data = try Self.runPython(args, timeout: 75)
+                let data = try Self.runPython(args, timeout: 75, cancellation: cancellation)
                 let plan = try JSONDecoder().decode(CleanupPlan.self, from: data)
                 await MainActor.run {
                     guard self.planGeneration == generation else { return }
@@ -783,6 +789,7 @@ public final class DiskCareBridge: ObservableObject {
     }
 
     public func resetPlan() {
+        planCancellation?.cancel(); planCancellation = nil
         planGeneration = UUID(); plan = nil; planError = nil; isPlanning = false; planRequest = nil
     }
 
@@ -873,11 +880,12 @@ public final class DiskCareBridge: ObservableObject {
 
     // MARK: - Процессы
 
-    private func apply(_ out: Data?) {
+    func apply(_ out: Data?) {
         guard let d = out, let s = try? JSONDecoder().decode(DiskCareStatus.self, from: d) else {
             loadFromDisk()
             return
         }
+        diskReadGeneration = UUID()
         status = s
     }
 
@@ -893,13 +901,17 @@ public final class DiskCareBridge: ObservableObject {
         }
     }
 
-    nonisolated private static func runPython(_ args: [String], timeout: TimeInterval = 950) throws -> Data {
-        try run("/usr/bin/python3", args, timeout: timeout)
+    nonisolated private static func runPython(_ args: [String], timeout: TimeInterval = 950,
+                                                cancellation: ReadOnlyProcessCancellation? = nil) throws -> Data {
+        try run("/usr/bin/python3", args, timeout: timeout, cancellation: cancellation)
     }
 
-    nonisolated private static func run(_ exe: String, _ args: [String], timeout: TimeInterval = 950) throws -> Data {
+    nonisolated static func run(_ exe: String, _ args: [String], timeout: TimeInterval = 950,
+                                cancellation: ReadOnlyProcessCancellation? = nil) throws -> Data {
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
+        p.executableURL = URL(fileURLWithPath: cancellation == nil ? exe : "/usr/bin/python3")
+        p.arguments = cancellation == nil ? args : ["-c",
+            "import os,sys; os.setpgrp(); os.execv(sys.argv[1], sys.argv[1:])", exe] + args
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         p.environment = env
@@ -911,11 +923,19 @@ public final class DiskCareBridge: ObservableObject {
         let errorFile = try FileHandle(forWritingTo: errorURL)
         defer { try? errorFile.close(); try? FileManager.default.removeItem(at: errorURL) }
         p.standardError = errorFile
-        try p.run()
-        let timeoutWork = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
+        if let cancellation { try cancellation.start(p) } else { try p.run() }
+        defer { cancellation?.finish() }
+        let timeoutWork = DispatchWorkItem {
+            if let cancellation { cancellation.stopCurrent(p) }
+            else if p.isRunning { p.terminate() }
+        }
+        let deadline = DispatchTime.now() + timeout
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: deadline, execute: timeoutWork)
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit(); timeoutWork.cancel()
+        if cancellation != nil, DispatchTime.now() >= deadline {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+        }
         guard p.terminationStatus == 0 else {
             let detail = (try? String(contentsOf: errorURL, encoding: .utf8)) ?? ""
             throw NSError(domain: "DiskPulse", code: Int(p.terminationStatus),

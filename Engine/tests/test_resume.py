@@ -299,7 +299,8 @@ finally:
     dc.DRY_RUN = True
 
 # real git fixture: landed / dirty-untracked-dir / warm session; probe cache
-g = lambda *a: sp.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
+g = lambda *a: sp.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+                             "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
 remote = os.path.join(box, "remote.git")
 repo = os.path.join(box, "r")
 g("init", "-q", "--bare", remote)

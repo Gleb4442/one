@@ -100,7 +100,9 @@ public final class PulseNotificationManager: NSObject, UNUserNotificationCenterD
         // между нашим чтением и удалением, не пропадёт.
         let lockPath = (path as NSString).deletingPathExtension + ".lock"
         let lockFD = open(lockPath, O_CREAT | O_RDWR, 0o600)
-        if lockFD >= 0 { flock(lockFD, LOCK_EX) }
+        // Called on the main actor: leave the queue intact and retry on the next tick.
+        guard lockFD >= 0 else { return [] }
+        guard flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { close(lockFD); return [] }
         defer { if lockFD >= 0 { close(lockFD) } }   // закрытие снимает блокировку
 
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),

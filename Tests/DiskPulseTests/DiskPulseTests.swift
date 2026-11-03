@@ -292,29 +292,26 @@ private func queueSandbox() throws -> (dir: URL, queue: String) {
     #expect(!FileManager.default.fileExists(atPath: beat))
 }
 
-/// The engine edits the queue under the same flock; a drain must wait for it instead of racing it.
-@Test func drainWaitsForTheEnginesQueueLock() throws {
+/// A busy engine must never freeze the main actor or lose queued notifications.
+@Test func drainRetriesWithoutBlockingOnTheEnginesQueueLock() throws {
     let (dir, queue) = try queueSandbox()
     defer { try? FileManager.default.removeItem(at: dir) }
     let sample = [QueuedNotification(id: "n1", title: "t", text: "x", ts: Date().timeIntervalSince1970)]
     try JSONEncoder().encode(sample).write(to: URL(fileURLWithPath: queue))
-
     let lockFD = open(dir.appendingPathComponent("notify-queue.lock").path, O_CREAT | O_RDWR, 0o600)
     #expect(lockFD >= 0)
+    defer { close(lockFD) }
     #expect(flock(lockFD, LOCK_EX) == 0)
-
-    let finished = DispatchSemaphore(value: 0)
-    let result = LockedBox<[QueuedNotification]>([])
-    DispatchQueue.global().async {
-        result.value = PulseNotificationManager().drainQueue(from: queue)
-        finished.signal()
-    }
-    #expect(finished.wait(timeout: .now() + 0.4) == .timedOut)       // blocked while the engine writes
+    let manager = PulseNotificationManager()
+    let start = ProcessInfo.processInfo.systemUptime
+    #expect(manager.drainQueue(from: queue).isEmpty)
+    let elapsed = ProcessInfo.processInfo.systemUptime - start
+    #expect(elapsed < 0.1)
     #expect(FileManager.default.fileExists(atPath: queue))
-    flock(lockFD, LOCK_UN); close(lockFD)
-    #expect(finished.wait(timeout: .now() + 5) == .success)
-    #expect(result.value.count == 1)
+    flock(lockFD, LOCK_UN)
+    #expect(manager.drainQueue(from: queue).count == 1)
     #expect(!FileManager.default.fileExists(atPath: queue))
+    print("PERF busy_queue_ms=\(elapsed * 1000)")
 }
 
 private final class LockedBox<T>: @unchecked Sendable {

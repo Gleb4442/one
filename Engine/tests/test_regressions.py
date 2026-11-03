@@ -311,7 +311,9 @@ with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-idle-") as roo
     sp.run(["git", "-C", wt, "init", "-q"], check=True)
     touch(os.path.join(wt, "Sources", "a.swift"))
     sp.run(["git", "-C", wt, "add", "-A"], check=True)
-    sp.run(["git", "-C", wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"], check=True)
+    # Keep background Git maintenance from changing the fixture while it ages.
+    sp.run(["git", "-C", wt, "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+            "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"], check=True)
     age_tree(wt, time.time() - 8 * 3600)
 
     class IdleCtx:
@@ -343,7 +345,8 @@ import json as _json
 with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-ask-") as root:
     remote = os.path.join(root, "remote.git")
     repo = os.path.join(root, "repo")
-    g = lambda *a: sp.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a],
+    g = lambda *a: sp.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+                             "-c", "user.name=t", "-c", "user.email=t@t", *a],
                           check=True, capture_output=True)
     g("init", "-q", "--bare", remote)
     g("init", "-q", repo)

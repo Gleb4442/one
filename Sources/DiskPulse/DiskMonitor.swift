@@ -45,7 +45,12 @@ public final class DiskMonitor: ObservableObject {
     
     public let care = DiskCareBridge()
     
-    public var dashboardVisible = false
+    public var dashboardVisible = false {
+        didSet { if !dashboardVisible { cancelFullScan() } }
+    }
+    private var scanTask: Task<Void, Never>?
+    private var scanGeneration = UUID()
+    private var scanCancellation: ReadOnlyProcessCancellation?
     /// Вкладки браузера читает osascript (до 15 с на браузер): без явной просьбы — не чаще раза в 45 с.
     public static let tabsRefreshInterval: TimeInterval = 45
     private var lastTabsScan = Date.distantPast
@@ -60,6 +65,8 @@ public final class DiskMonitor: ObservableObject {
     }
     
     deinit {
+        scanTask?.cancel()
+        scanCancellation?.cancel()
         pollTask?.cancel()
         memorySource?.cancel()
     }
@@ -122,7 +129,7 @@ public final class DiskMonitor: ObservableObject {
             var counter = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 3_000_000_000) // 3 seconds
-                guard let self = self else { break }
+                guard !Task.isCancelled, let self = self else { break }
                 self.refreshQuickStats()
                 PulseNotificationManager.shared.drainQueue()
                 counter += 1
@@ -151,15 +158,27 @@ public final class DiskMonitor: ObservableObject {
         let reuseTabs = !forceTabs && Date().timeIntervalSince(lastTabsScan) < Self.tabsRefreshInterval
         let cachedTabs = webTabs
         
-        Task.detached(priority: .userInitiated) {
+        let generation = UUID()
+        scanGeneration = generation
+        let cancellation = ReadOnlyProcessCancellation()
+        scanCancellation = cancellation
+        scanTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let appsList = DiskScanner.shared.scanApps()
+            guard !Task.isCancelled else { return }
+            let tabsList = reuseTabs ? cachedTabs : DiskScanner.shared.scanWebTabs(cancellation: cancellation)
+            guard !Task.isCancelled else { return }
+            let devList = DiskScanner.shared.scanDeveloperCaches()
+            guard !Task.isCancelled else { return }
+            let procsList = DiskScanner.shared.scanTopHeavyProcesses()
             let disk = DiskScanner.shared.getDiskInfo()
             let swap = DiskScanner.shared.getSwapInfo()
-            let appsList = DiskScanner.shared.scanApps()
-            let tabsList = reuseTabs ? cachedTabs : DiskScanner.shared.scanWebTabs()
-            let devList = DiskScanner.shared.scanDeveloperCaches()
-            let procsList = DiskScanner.shared.scanTopHeavyProcesses()
-            
-            await MainActor.run {
+
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.scanGeneration == generation else { return }
+                self.scanTask = nil
+                self.scanCancellation = nil
                 self.diskInfo = disk
                 self.swapInfo = swap
                 self.apps = appsList
@@ -173,6 +192,13 @@ public final class DiskMonitor: ObservableObject {
         }
     }
     
+    public func cancelFullScan() {
+        scanGeneration = UUID()
+        scanTask?.cancel(); scanTask = nil
+        scanCancellation?.cancel(); scanCancellation = nil
+        isScanning = false
+    }
+
     // MARK: - Health & Benchmarks
     public var health: DiskHealthInfo {
         let freeGB = Double(diskInfo.freeBytes) / (1024 * 1024 * 1024)

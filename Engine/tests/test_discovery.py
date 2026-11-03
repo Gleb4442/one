@@ -431,7 +431,8 @@ make(f"{grepo}/a.txt")
 genv = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
             GIT_COMMITTER_EMAIL="t@t")
 for cmd in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"]):
-    subprocess.run(["git", "-C", grepo, *cmd], env=genv, capture_output=True)
+    subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+                             "-C", grepo, *cmd], env=genv, capture_output=True)
 age_tree(os.path.join(box, "jobs-git"))
 before = os.stat(f"{grepo}/.git").st_mtime
 dc.unsaved_git_work(os.path.dirname(grepo))

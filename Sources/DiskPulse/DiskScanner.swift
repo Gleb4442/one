@@ -5,7 +5,7 @@ import Darwin
 public final class DiskScanner: @unchecked Sendable {
     public static let shared = DiskScanner()
     
-    private init() {}
+    init() {}
     
     // MARK: - Disk Volume Info
     public func getDiskInfo() -> DiskVolumeInfo {
@@ -50,9 +50,11 @@ public final class DiskScanner: @unchecked Sendable {
     // Allocated bytes are an estimate: APFS clones/snapshots can retain blocks.
     private let sizeLock = NSLock()
     private var sizeCache: [String: FolderMeasurement] = [:]
+    private var sizeGeneration: UInt64 = 0
 
     public func invalidateFolderMeasurements() {
         sizeLock.lock(); defer { sizeLock.unlock() }
+        sizeGeneration &+= 1
         sizeCache.removeAll()
     }
 
@@ -61,10 +63,15 @@ public final class DiskScanner: @unchecked Sendable {
         return roots.sorted().filter { p in !roots.contains { p != $0 && p.hasPrefix($0 + "/") } }
     }
 
-    public func measureFolder(at path: String, useCache: Bool = true) -> FolderMeasurement {
+    public func measureFolder(at path: String, useCache: Bool = true,
+                              isCancelled: () -> Bool = { Task.isCancelled }) -> FolderMeasurement {
         sizeLock.lock()
         let cached = sizeCache[path]
+        let generation = sizeGeneration
         sizeLock.unlock()
+        guard !isCancelled() else {
+            return FolderMeasurement(logicalBytes: 0, allocatedBytes: 0, complete: false, measuredAt: Date())
+        }
         if useCache, let cached, Date().timeIntervalSince(cached.measuredAt) < 300 { return cached }
         var logical: Int64 = 0, allocated: Int64 = 0
         var complete = true, count = 0
@@ -79,6 +86,8 @@ public final class DiskScanner: @unchecked Sendable {
                 }
                 defer { fts_close(fts) }
                 while true {
+                    // Cancellation lookup per entry costs more than the cached metadata walk.
+                    if count & 63 == 0 && isCancelled() { complete = false; break }
                     errno = 0
                     guard let node = fts_read(fts) else {
                         if errno != 0 { complete = false }
@@ -105,7 +114,10 @@ public final class DiskScanner: @unchecked Sendable {
         }
         let result = FolderMeasurement(logicalBytes: logical, allocatedBytes: allocated,
                                        complete: complete, measuredAt: Date())
-        sizeLock.lock(); sizeCache[path] = result; sizeLock.unlock()
+        let cancelled = isCancelled()
+        sizeLock.lock()
+        if !cancelled && generation == sizeGeneration { sizeCache[path] = result }
+        sizeLock.unlock()
         return result
     }
 
@@ -158,13 +170,16 @@ public final class DiskScanner: @unchecked Sendable {
     }
 
     // MARK: - Real Browser Tabs Discovery
-    public func scanWebTabs() -> [WebTabItem] {
+    public func scanWebTabs() -> [WebTabItem] { scanWebTabs(cancellation: nil) }
+
+    func scanWebTabs(cancellation: ReadOnlyProcessCancellation?) -> [WebTabItem] {
         let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
         let browsers = [("com.google.Chrome", "Google Chrome", "title"),
                         ("com.apple.Safari", "Safari", "name"),
                         ("com.brave.Browser", "Brave Browser", "title")]
         var tabs: [WebTabItem] = []
         for (bundle, browser, titleProperty) in browsers where running.contains(bundle) {
+            if Task.isCancelled { break }
             // JSON preserves arbitrary page titles and URLs without ad-hoc separators.
             let script = """
             const rows = [];
@@ -173,17 +188,10 @@ public final class DiskScanner: @unchecked Sendable {
             });
             JSON.stringify(rows);
             """
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-l", "JavaScript", "-e", script]
-            let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
-            do { try p.run() } catch { continue }
-            let timeout = DispatchWorkItem { if p.isRunning { p.terminate() } }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 15, execute: timeout)
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit(); timeout.cancel()
-            guard p.terminationStatus == 0,
-                  let rows = try? JSONDecoder().decode([BrowserTabRecord].self, from: data) else { continue }
+            guard let data = try? DiskCareBridge.run("/usr/bin/osascript",
+                ["-l", "JavaScript", "-e", script], timeout: 15, cancellation: cancellation),
+                !Task.isCancelled,
+                let rows = try? JSONDecoder().decode([BrowserTabRecord].self, from: data) else { continue }
             tabs += Self.tabItems(records: rows, browser: browser, bundle: bundle)
         }
         return tabs
@@ -251,6 +259,7 @@ public final class DiskScanner: @unchecked Sendable {
         var processedBundleIds = Set<String>()
         
         for app in runningApps {
+            if Task.isCancelled { break }
             guard let name = app.localizedName, !name.isEmpty else { continue }
             let bundleId = app.bundleIdentifier ?? ""
             if !bundleId.isEmpty && processedBundleIds.contains(bundleId) { continue }
@@ -375,6 +384,7 @@ public final class DiskScanner: @unchecked Sendable {
         
         var list: [DeveloperCacheItem] = []
         for c in candidates {
+            if Task.isCancelled { break }
             if fm.fileExists(atPath: c.path) {
                 let measurement = measureFolder(at: c.path)
                 let size = measurement.allocatedBytes

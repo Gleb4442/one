@@ -289,15 +289,13 @@ public struct ContentView: View {
             if care.sessionsOpen { pickedTab = 3; care.sessionsOpen = false }
         }
         .onReceive(Timer.publish(every: 10, on: .main, in: .common).autoconnect()) { _ in
-            if pendingAction?.requiresPlan == true { care.refreshPlanIfStale() }
+            if pendingAction?.requiresPlan == true && (isEmbedded || monitor.dashboardVisible) { care.refreshPlanIfStale() }
         }
         .onExitCommand {
             if care.spaceChecklistOpen && pendingAction == nil {
                 closeSpaceChecklist()
             } else if pendingAction != nil {
-                withAnimation(sheetAnimation) {
-                    pendingAction = nil
-                }
+                dismissAction()
             } else {
                 onClose()
             }
@@ -315,6 +313,7 @@ public struct ContentView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private func dismissAction() {
+        care.resetPlan()
         withAnimation(sheetAnimation) { pendingAction = nil }
     }
 
@@ -326,11 +325,7 @@ public struct ContentView: View {
                     isPlanning: care.isPlanning,
                     planError: care.planError,
                     onShowPlan: { care.openPlan() },
-                    onCancel: {
-                        withAnimation(sheetAnimation) {
-                            pendingAction = nil
-                        }
-                    },
+                    onCancel: dismissAction,
                     onConfirm: {
                         let toRun = action
                         withAnimation(sheetAnimation) {
