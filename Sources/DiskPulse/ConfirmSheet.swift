@@ -11,6 +11,8 @@ struct ConfirmSheet: View {
     var onShowPlan: () -> Void = {}
     var onCancel: () -> Void
     var onConfirm: () -> Void
+    /// false — без листа: текст лежит прямо на размытом затемнении (ConfirmBackdrop).
+    var framed = true
 
     @Environment(\.colorScheme) private var scheme
 
@@ -19,22 +21,14 @@ struct ConfirmSheet: View {
             header
 
             if action.requiresPlan {
-                if isPlanning {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(plan == nil ? L("Проверяем кандидатов…") : L("Перепроверяем план…"))
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 6)
-                }
                 if let planError {
                     Text(planError)
                         .font(.system(size: 11))
                         .foregroundColor(.red)
                 }
-                if let plan {
+                if let plan, planIsEmpty {
+                    nothingToClean(plan)
+                } else if let plan {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text("≈" + DiskCareBridge.bytes(plan.safe_bytes + plan.deep_bytes))
                             .font(.system(size: 22, weight: .semibold, design: .rounded))
@@ -56,7 +50,8 @@ struct ConfirmSheet: View {
                                     Text(localizedDiagnostic(item.rebuild))
                                         .font(.system(size: 10))
                                         .foregroundColor(.secondary)
-                                        .lineLimit(1)
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                                 Spacer(minLength: 4)
                                 Text("≈" + DiskCareBridge.bytes(item.bytes))
@@ -70,13 +65,14 @@ struct ConfirmSheet: View {
                                     .font(.system(size: 10))
                                 Text(L("Пропущено: \(reason)"))
                                     .font(.system(size: 10.5))
-                                    .lineLimit(1)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                             .foregroundColor(.secondary)
                         }
                     }
                     .padding(10)
-                    .background(Color.dpRaised.opacity(0.55))
+                    .background(Color.primary.opacity(0.035))
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                     if plan.items.count > 3 {
@@ -95,12 +91,6 @@ struct ConfirmSheet: View {
                             .foregroundColor(.secondary)
                     }
 
-                    if plan.items.isEmpty && !isPlanning {
-                        Text(L("Сейчас убирать нечего: всё, что можно удалить без вопросов, уже удалено. Место занимает то, чем сейчас пользуются."))
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
                 }
             } else if action.removes.isEmpty {
                 Text(action.message)
@@ -110,12 +100,12 @@ struct ConfirmSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 VStack(alignment: .leading, spacing: 10) {
-                    section(L("Уйдёт"), icon: "minus.circle.fill", tint: .primary.opacity(0.7), rows: action.removes)
+                    section(L("Уйдёт"), icon: "minus.circle.fill", rows: action.removes)
                     Divider().opacity(0.35)
-                    section(L("Не тронется"), icon: "lock.fill", tint: .secondary, rows: action.keeps)
+                    section(L("Не тронется"), icon: "lock.fill", rows: action.keeps)
                 }
                 .padding(10)
-                .background(Color.dpRaised.opacity(0.55))
+                .background(Color.primary.opacity(0.035))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 if let live = liveLine {
@@ -132,7 +122,7 @@ struct ConfirmSheet: View {
                     .padding(.horizontal, 9)
                     .padding(.vertical, 7)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.dpRaised.opacity(0.4))
+                    .background(Color.primary.opacity(0.03))
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 if let note = action.note {
@@ -143,43 +133,80 @@ struct ConfirmSheet: View {
                 }
             }
 
+            if planIsEmpty {
+                // Удалять нечего — одна кнопка закрыть, без неактивной «Почистить».
+                Button(L("Понятно"), action: onCancel)
+                    .buttonStyle(PulseButtonStyle(prominent: true, height: 32, expand: true))
+                    .keyboardShortcut(.defaultAction)
+                    .padding(.top, 2)
+            } else {
             HStack(spacing: 10) {
                 Button(L("Отмена"), action: onCancel)
                     .buttonStyle(PulseButtonStyle(prominent: false, height: 32, expand: true))
                     .keyboardShortcut(.cancelAction)
-                Button(action.confirmButtonText, action: onConfirm)
-                    .buttonStyle(PulseButtonStyle(prominent: true, height: 32, expand: true))
+                // Пока план составляется, работу показывает сама кнопка — других значков нет.
+                Button(isPlanning ? planningTitle : confirmTitle, action: onConfirm)
+                    .buttonStyle(PulseButtonStyle(prominent: true, height: 32, expand: true, busy: isPlanning))
                     .keyboardShortcut(.defaultAction)
                     .disabled(action.requiresPlan && (isPlanning || plan?.isFresh != true || plan?.items.isEmpty != false || planError != nil))
             }
             .padding(.top, 2)
+            }
         }
-        .padding(18)
-        .frame(width: 360)
+        .padding(framed ? 20 : 0)
+        .frame(width: framed ? 360 : 340)
         .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color.dpSurface)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(framed ? Color.dpSheet : Color.clear)
         )
-        .shadow(color: Color.black.opacity(scheme == .dark ? 0.35 : 0.12), radius: 14, y: 4)
+        .shadow(color: Color.black.opacity(framed ? (scheme == .dark ? 0.35 : 0.12) : 0), radius: 14, y: 4)
 
     }
 
-    private var header: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.dpRaised)
-                    .frame(width: 34, height: 34)
-                if action.iconName == "sparkles" {
-                    PulseSparkles(size: 16)
-                        .foregroundColor(.primary)
-                } else {
-                    Image(systemName: action.iconName)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.primary)
+    /// План готов и пуст: всё, что можно удалить без вопросов, уже удалено.
+    private var planIsEmpty: Bool {
+        action.requiresPlan && !isPlanning && planError == nil && plan?.items.isEmpty == true
+    }
+
+    private var planningTitle: String {
+        plan == nil ? L("Проверяем кандидатов…") : L("Перепроверяем план…")
+    }
+
+    /// «Почистить · ≈2,1 ГБ» — сумма прямо на кнопке, как в вопросе «Удалить · 2,1 ГБ».
+    private var confirmTitle: String {
+        guard action.requiresPlan, let plan, plan.isFresh, !plan.items.isEmpty else { return action.confirmButtonText }
+        return action.confirmButtonText + " · ≈" + DiskCareBridge.bytes(plan.safe_bytes + plan.deep_bytes)
+    }
+
+    private func nothingToClean(_ plan: CleanupPlan) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L("Сейчас убирать нечего: всё, что можно удалить без вопросов, уже удалено. Место занимает то, чем сейчас пользуются."))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(.primary.opacity(0.9))
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(Array((plan.skipped + plan.failed).prefix(3).enumerated()), id: \.offset) { _, reason in
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Image(systemName: "info.circle").font(.system(size: 10))
+                    Text(L("Пропущено: \(reason)"))
+                        .font(.system(size: 10.5))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .foregroundColor(.secondary)
             }
-            VStack(alignment: .leading, spacing: 2) {
+            Text(L("Что именно занимает место — в разделах «Сессии» и «Сборки» панели."))
+                .font(.system(size: 11.5))
+                .foregroundColor(.primary.opacity(0.85))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.035))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(action.title)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(.primary)
@@ -194,19 +221,15 @@ struct ConfirmSheet: View {
         }
     }
 
-    private func section(_ title: String, icon: String, tint: Color, rows: [String]) -> some View {
+    private func section(_ title: String, icon: String, rows: [String]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title.uppercased())
+            Label(title.uppercased(), systemImage: icon)
                 .font(.system(size: 9.5, weight: .semibold))
                 .tracking(0.6)
                 .foregroundColor(.secondary)
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(rows, id: \.self) { row in
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Image(systemName: icon)
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundColor(tint)
-                            .frame(width: 12)
                         Text(row)
                             .font(.system(size: 11.5))
                             .foregroundColor(.primary.opacity(0.85))
@@ -243,4 +266,53 @@ struct ConfirmSheet: View {
         guard !parts.isEmpty else { return nil }
         return L("Сейчас работают: ") + parts.joined(separator: ", ") + L(" — их файлы заняты, уборка их обойдёт.")
     }
+}
+
+
+/// Подложка под окном подтверждения: без листа и рамки — всё за ним размыто и затемнено.
+/// Клик мимо закрывает окно.
+struct ConfirmBackdrop<Content: View>: View {
+    var onDismiss: () -> Void
+    @ViewBuilder var content: Content
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        ZStack {
+            // Само содержимое за окном размывает тот, кто его показывает (.blur) —
+            // системная подложка внутри окна SwiftUI-вид не размывает.
+            ZStack {
+                Color.dpSheet.opacity(scheme == .dark ? 0.42 : 0.5)
+                Color.black.opacity(scheme == .dark ? 0.22 : 0.03)
+            }
+            .ignoresSafeArea()
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onDismiss)
+            .transition(.opacity)
+
+            content
+                .transition(.opacity.combined(with: .scale(scale: 0.98)))
+        }
+    }
+}
+
+/// Окно подтверждения из встроенного вида поднимается наверх, чтобы размыть всё окно приложения,
+/// а не только прокручиваемую страницу.
+struct ConfirmOverlayItem: Equatable {
+    let id: String
+    let content: AnyView
+    let dismiss: () -> Void
+    static func == (a: Self, b: Self) -> Bool { a.id == b.id }
+}
+
+struct ConfirmOverlayKey: PreferenceKey {
+    static var defaultValue: ConfirmOverlayItem? { nil }
+    static func reduce(value: inout ConfirmOverlayItem?, nextValue: () -> ConfirmOverlayItem?) {
+        value = value ?? nextValue()
+    }
+}
+
+/// Открыто ли окно подтверждения во встроенном виде — окно приложения размывает всё под ним.
+struct ConfirmShownKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
 }

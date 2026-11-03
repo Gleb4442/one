@@ -7,6 +7,8 @@ import AppKit
 extension Color {
     static let dpWindow  = dynamic(light: 0xF2F2F5, dark: 0x1A1A1C)
     static let dpSurface = dynamic(light: 0xFFFFFF, dark: 0x262629)
+    /// Лист панели: один светлый слой вместо серого окна с плитами.
+    static let dpSheet   = dynamic(light: 0xFCFCFD, dark: 0x1E1E20)
     static let dpRaised  = dynamic(light: 0xEAEAEF, dark: 0x343438)
     static let dpInk     = dynamic(light: 0x1A1A1C, dark: 0xF4F4F6)
     static let dpOnInk   = dynamic(light: 0xFFFFFF, dark: 0x1A1A1C)
@@ -26,11 +28,160 @@ extension Color {
     }
 }
 
-/// Плита без рамки — чуть светлее окна.
+/// Жидкое стекло — только вживую: снимки вида (ImageRenderer) не рисуют стекло
+/// и теряют вместе с ним содержимое, там остаётся обычная плита.
+enum PulseGlass {
+    static let enabled = ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] == nil
+}
+
+/// Плита без рамки. На macOS 26+ — жидкое стекло с лёгким оттенком плиты,
+/// раньше — плита чуть светлее окна.
 extension View {
+    @ViewBuilder
     func pulseSurface(radius: CGFloat = 12) -> some View {
-        background(Color.dpSurface)
-            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        if #available(macOS 26.0, *), PulseGlass.enabled {
+            glassEffect(.regular.tint(Color.dpSurface.opacity(0.45)),
+                        in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+        } else {
+            background(Color.dpSurface)
+                .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        }
+    }
+
+    /// Блик, бегущий по элементу, пока идёт работа (кнопка «Чищу…», строка «Проверяю…»).
+    /// При «Уменьшить движение» блик не бежит — элемент мягко дышит.
+    func pulseShimmer(_ active: Bool, tint: Color = .primary) -> some View {
+        modifier(PulseShimmer(active: active, tint: tint))
+    }
+
+    /// Мягкое затухание под закреплённой шапкой списка (macOS 26+).
+    @ViewBuilder
+    func pulseSoftTopEdge() -> some View {
+        if #available(macOS 26.0, *) {
+            scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            self
+        }
+    }
+}
+
+struct PulseShimmer: ViewModifier {
+    var active: Bool
+    var tint: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            if active {
+                TimelineView(.animation(minimumInterval: 1.0 / 60)) { context in
+                    let t = context.date.timeIntervalSinceReferenceDate
+                    if reduceMotion {
+                        tint.opacity(0.06 + 0.12 * (1 + sin(t * 2 * .pi / 2.4)) / 2)
+                    } else {
+                        GeometryReader { geo in
+                            let period = 1.5
+                            let p = t.truncatingRemainder(dividingBy: period) / period
+                            // Плавный разгон и торможение: блик проходит и уходит, пауза на краю.
+                            let e = p < 0.8 ? 0.5 - cos(p / 0.8 * .pi) / 2 : 1
+                            let w = max(24, geo.size.width * 0.5)
+                            LinearGradient(colors: [tint.opacity(0), tint.opacity(0.42), tint.opacity(0)],
+                                           startPoint: .leading, endPoint: .trailing)
+                                .frame(width: w, height: geo.size.height)
+                                .offset(x: -w + (geo.size.width + w) * e)
+                        }
+                    }
+                }
+                .mask(content)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+                .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+/// Выбранный сегмент: стеклянная капсула, которая переезжает между пунктами.
+struct PulseGlassPill: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if #available(macOS 26.0, *), PulseGlass.enabled {
+            Color.clear
+                .glassEffect(.regular.tint(scheme == .dark ? Color.white.opacity(0.14) : Color.dpSurface.opacity(0.8)),
+                             in: Capsule(style: .continuous))
+                .shadow(color: .black.opacity(scheme == .dark ? 0.28 : 0.10), radius: 4, y: 1)
+        } else {
+            Capsule(style: .continuous)
+                .fill(scheme == .dark ? Color.white.opacity(0.14) : Color.dpSurface)
+                .shadow(color: .black.opacity(scheme == .dark ? 0.28 : 0.10), radius: 4, y: 1)
+        }
+    }
+}
+
+/// Переключатель разделов: дорожка-капсула и стеклянная плашка под выбранным.
+struct PulseSegmented: View {
+    struct Item: Identifiable {
+        let id: Int
+        let title: String
+        var count: Int? = nil
+        var help: String? = nil
+    }
+
+    let items: [Item]
+    @Binding var selection: Int
+    var height: CGFloat = 28
+    var fontSize: CGFloat = 12
+    @Namespace private var ns
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(items) { item in
+                let on = item.id == selection
+                Button {
+                    withAnimation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.32, dampingFraction: 0.84)) {
+                        selection = item.id
+                    }
+                } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(item.title)
+                            .font(.system(size: fontSize, weight: on ? .semibold : .medium))
+                            .foregroundColor(on ? .primary : .secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        if let count = item.count, count > 0 {
+                            Text("\(count)")
+                                .font(.system(size: fontSize - 1.5, weight: .medium, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundColor(.secondary.opacity(on ? 1 : 0.75))
+                                .fixedSize()
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: height)
+                    .background {
+                        if on { PulseGlassPill().matchedGeometryEffect(id: "pill", in: ns) }
+                    }
+                    .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help(item.help ?? "")
+                .accessibilityLabel(item.count.map { item.title + ", " + String($0) } ?? item.title)
+                .accessibilityAddTraits(on ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(Capsule(style: .continuous).fill(Color.primary.opacity(scheme == .dark ? 0.08 : 0.055)))
+    }
+}
+
+/// Подсказка при наведении и то же имя для VoiceOver: у кнопок-значков нет текста.
+extension View {
+    func pulseHelp(_ text: String) -> some View {
+        help(text).accessibilityLabel(text)
     }
 }
 
@@ -58,36 +209,35 @@ struct PulseBadge: View {
     }
 }
 
-/// Статус без радуги: нейтральная капсула, внимание — только тёплая точка.
+/// Статус без радуги и без плашки: точка и слово. Внимание — тёплая точка.
 struct StatusChip: View {
     let text: String
     var attention = false
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             Circle()
-                .fill(attention ? Color.dpSignal : Color.secondary.opacity(0.45))
-                .frame(width: 5, height: 5)
+                .fill(attention ? Color.dpSignal : Color.secondary.opacity(0.4))
+                .frame(width: 6, height: 6)
             Text(text)
-                .font(.system(size: 10, weight: .medium))
+                .font(.system(size: 11.5, weight: .medium))
                 .foregroundColor(attention ? .primary : .secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3.5)
-        .background(Capsule().fill(Color.dpRaised))
     }
 }
 
-/// Плоская кнопка без рамки: главная — цветом акцента, второстепенная — на подложке.
+/// Капсульная кнопка без рамки: главная — цветом чернил, второстепенная — лёгкой подложкой.
 struct PulseButtonStyle: ButtonStyle {
     var prominent: Bool
     var height: CGFloat = 30
     var expand: Bool = true
+    /// Идёт работа, начатая этой кнопкой: по капсуле бежит блик, кнопка не тускнеет.
+    var busy: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
-        PulseButtonBody(configuration: configuration, prominent: prominent, height: height, expand: expand)
+        PulseButtonBody(configuration: configuration, prominent: prominent, height: height, expand: expand, busy: busy)
     }
 
     private struct PulseButtonBody: View {
@@ -95,42 +245,89 @@ struct PulseButtonStyle: ButtonStyle {
         let prominent: Bool
         let height: CGFloat
         let expand: Bool
+        let busy: Bool
         @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @State private var hover = false
 
         var body: some View {
             configuration.label
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: height < 26 ? 11 : 12, weight: .medium))
                 .lineLimit(1)
                 .minimumScaleFactor(0.82)
-                .foregroundColor(prominent ? .dpOnInk : .primary.opacity(0.88))
-                .padding(.horizontal, 12)
+                .foregroundColor(prominent ? .dpOnInk : .primary.opacity(0.85))
+                .padding(.horizontal, height < 26 ? 10 : 14)
                 .frame(maxWidth: expand ? .infinity : nil)
                 .frame(height: height)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(prominent ? Color.dpInk : Color.dpRaised)
+                    Capsule(style: .continuous)
+                        .fill(prominent ? Color.dpInk : Color.primary.opacity(hover ? 0.11 : 0.07))
                 )
-                .opacity(!isEnabled ? 0.45 : configuration.isPressed ? 0.78 : 1)
-                .scaleEffect(configuration.isPressed ? 0.98 : 1)
-                .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-                .contentShape(Rectangle())
+                .pulseShimmer(busy, tint: prominent ? .dpOnInk : .primary)
+                .opacity(busy ? 1 : !isEnabled ? 0.4 : configuration.isPressed ? 0.75 : (prominent && hover ? 0.9 : 1))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hover)
+                .contentShape(Capsule())
+                .onHover { hover = $0 && isEnabled }
         }
     }
 }
 
-/// Кнопка-значок без рамки на подложке.
+/// Кнопка-значок: без подложки, лёгкий круг только при наведении.
 struct PulseIconButtonStyle: ButtonStyle {
     var size: CGFloat = 26
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: size * 0.44, weight: .semibold))
-            .foregroundColor(.secondary)
-            .frame(width: size, height: size)
+        IconBody(configuration: configuration, size: size)
+    }
+
+    private struct IconBody: View {
+        let configuration: Configuration
+        let size: CGFloat
+        @Environment(\.isEnabled) private var isEnabled
+        @State private var hover = false
+
+        var body: some View {
+            configuration.label
+                .font(.system(size: min(13, size * 0.48), weight: .medium))
+                .foregroundColor(hover ? .primary : .secondary)
+                .frame(width: size, height: size)
+                .background(Circle().fill(Color.primary.opacity(hover || configuration.isPressed ? 0.08 : 0)))
+                .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.6 : 1)
+                .contentShape(Circle())
+                .onHover { hover = $0 && isEnabled }
+        }
+    }
+}
+
+/// Строка списка без плиты: воздух вокруг, мягкая подсветка при наведении.
+struct PulseRowModifier: ViewModifier {
+    var selected = false
+    @State private var hover = false
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
             .background(
-                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                    .fill(Color.dpRaised)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.primary.opacity(selected ? 0.04 : hover ? 0.05 : 0))
             )
+            .contentShape(Rectangle())
+            .onHover { hover = $0 }
+    }
+}
+
+extension View {
+    func pulseRow(selected: Bool = false) -> some View { modifier(PulseRowModifier(selected: selected)) }
+}
+
+/// Текстовая ссылка-действие: «Что занимает ›», «Включить».
+struct PulseLinkStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundColor(.primary)
+            .underline(configuration.isPressed)
             .opacity(configuration.isPressed ? 0.6 : 1)
             .contentShape(Rectangle())
     }
@@ -301,3 +498,29 @@ extension NSImage {
     }
 }
 
+
+/// Три тихие точки — только там, где нет кнопки или строки, которую можно оживить бликом.
+struct PulseActivityIndicator: View {
+    var size: CGFloat = 22
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            HStack(spacing: size * 0.14) {
+                ForEach(0..<3, id: \.self) { i in
+                    let v = reduceMotion
+                        ? (1 + sin(t * 2 * .pi / 2.4)) / 2
+                        : (1 + sin((t / 1.1 - Double(i) * 0.16) * 2 * .pi)) / 2
+                    Circle()
+                        .fill(Color.primary)
+                        .opacity(0.22 + 0.55 * v)
+                        .frame(width: size * 0.2, height: size * 0.2)
+                        .offset(y: reduceMotion ? 0 : -size * 0.07 * v)
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}

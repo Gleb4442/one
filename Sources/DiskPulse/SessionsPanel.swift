@@ -146,14 +146,16 @@ struct SessionCardModel: Equatable {
         // Имя воркtree или номер задачи не говорят, что там делали: заголовок —
         // из контекста сессии, а техническое имя уходит в подпись.
         func nonEmpty(_ v: String?) -> String? { (v ?? "").trimmingCharacters(in: .whitespaces).isEmpty ? nil : v }
-        let human = nonEmpty(s.context?.title)
-        title = human ?? s.name
+        let human = s.kind == "claude_job"
+            ? SessionLabels.readable(s.title) ?? SessionLabels.readable(s.context?.title)
+            : SessionLabels.readable(s.context?.title) ?? SessionLabels.readable(s.title)
+        title = human ?? SessionLabels.readable(s.name) ?? L("Сессия без названия", language: language)
         let key = s.agentKey
         let agent = key.isEmpty ? (s.agent.isEmpty ? L("ничья", language: language) : s.agent)
                                 : SessionAgents.names[key] ?? (s.agent.isEmpty ? key : s.agent)
         var sub = [agent]
         if let p = s.project, !p.isEmpty, p != "—" { sub.append(p) }
-        if human != nil, s.kind != "codex_artifacts", !s.isViewOnly { sub.append(s.name) }
+        if let human, human != s.name, s.kind != "codex_artifacts", !s.isViewOnly { sub.append(s.name) }
         sub.append(Self.idle(s.idle_s, language: language))
         subtitle = sub.joined(separator: " · ")
         task = nonEmpty(s.context?.task)
@@ -284,19 +286,11 @@ struct SessionRow: View {
         VStack(alignment: .leading, spacing: 9) {
             Button(action: onToggle) {
                 HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.dpRaised)
-                            .frame(width: 28, height: 28)
-                        Image(systemName: Self.icon(session.kind, agent: session.agentKey))
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(.secondary)
-                    }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(m.title)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .lineLimit(2)
+                            .truncationMode(.tail)
                         Group {
                             if case .done(let text) = state {
                                 Label(text, systemImage: "checkmark").labelStyle(.titleAndIcon)
@@ -304,15 +298,16 @@ struct SessionRow: View {
                                 Text(m.subtitle)
                             }
                         }
-                        .font(.system(size: 10))
+                        .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                     }
                     Spacer(minLength: 8)
                     // Сколько освободится; нечего (вид, открытый разговор) — сколько занимает.
                     Text(DecisionCard.size(!session.isViewOnly && (session.freeable ?? 0) > 0 ? (session.freeable ?? 0) : session.size))
-                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                        .foregroundColor(.primary)
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundColor(.primary.opacity(0.85))
+                        .monospacedDigit()
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundColor(.secondary.opacity(0.7))
@@ -326,13 +321,11 @@ struct SessionRow: View {
 
             if expanded && !isDone {
                 details(m)
-                    .padding(.leading, 38)
+                    .padding(.leading, 2)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .pulseSurface(radius: 8)
+        .pulseRow(selected: expanded && !isDone)
         .opacity(isDone ? 0.55 : 1)
     }
 
@@ -443,11 +436,11 @@ struct SessionRow: View {
                 }
             }
         case .working:
-            HStack(spacing: 7) {
-                ProgressView().controlSize(.mini)
-                Text(L("Проверяю ещё раз и удаляю…")).font(.system(size: 10.5)).foregroundColor(.secondary)
-            }
-            .frame(height: 24)
+            Text(L("Проверяю ещё раз и удаляю…"))
+                .font(.system(size: 10.5))
+                .foregroundColor(.secondary)
+                .pulseShimmer(true)
+                .frame(height: 24)
         case .failed(let text):
             HStack(alignment: .top, spacing: 6) {
                 Text(text).font(.system(size: 10.5)).foregroundColor(Color.dpSignal.opacity(0.85))
@@ -489,6 +482,10 @@ struct SessionsList: View {
     var initialAgent: String? = nil
     /// Для снимков: кнопка «удалить целиком» уже в состоянии вопроса.
     var previewWholeConfirm = false
+    /// Высота в панели: выбор агента и сводка закреплены сверху, прокручиваются только строки.
+    /// nil — встроенный вид, список делит прокрутку со страницей.
+    var pinnedHeight: CGFloat? = nil
+    @Namespace private var agentPill
 
     private var report: SessionsReport? { sample ?? care.sessions }
     private var listed: [AgentSession] { report?.shown ?? [] }
@@ -498,30 +495,37 @@ struct SessionsList: View {
     private let spring = Animation.spring(response: 0.32, dampingFraction: 0.86)
 
     var body: some View {
-        VStack(spacing: 6) {
-            if listed.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "rectangle.stack")
-                        .font(.system(size: 22))
-                        .foregroundColor(.secondary.opacity(0.5))
-                    Text(care.isScanningSessions ? L("Проверяю сессии…") : L("Неактивных сессий нет"))
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.secondary)
+        Group {
+            if let pinnedHeight {
+                VStack(spacing: 0) {
+                    if !listed.isEmpty {
+                        header
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 4)
+                    }
+                    ScrollViewReader { proxy in
+                        ScrollView(.vertical, showsIndicators: false) {
+                            LazyVStack(spacing: 2) {
+                                Color.clear.frame(height: 0).id("top")
+                                if listed.isEmpty { emptyState } else { rows }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 2)
+                        }
+                        .pulseSoftTopEdge()
+                        // Другой агент — список снова с начала.
+                        .onChange(of: agent) { _, _ in proxy.scrollTo("top", anchor: .top) }
+                    }
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
+                .frame(height: pinnedHeight)
             } else {
-                if groups.count > 1 { agentSwitcher }
-                summary
-                ForEach(shown) { s in
-                    SessionRow(session: s, state: states[s.id] ?? .idle, expanded: expanded.contains(s.id),
-                               onToggle: { withAnimation(spring) { toggle(s.id) } },
-                               onCache: { run(s, "cache") },
-                               onWhole: { withAnimation(spring) { states[s.id] = .confirmWhole } },
-                               onConfirmWhole: { run(s, "whole") },
-                               onCancel: { withAnimation(spring) { states[s.id] = .idle } },
-                               onKeep: { run(s, "keep") },
-                               onPin: { run(s, "pin") })
+                VStack(spacing: 2) {
+                    if listed.isEmpty {
+                        emptyState
+                    } else {
+                        header
+                        rows
+                    }
                 }
             }
         }
@@ -532,10 +536,44 @@ struct SessionsList: View {
         }
     }
 
+    private var emptyState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "rectangle.stack")
+                .font(.system(size: 18, weight: .light))
+                .foregroundColor(.secondary.opacity(0.45))
+            Text(care.isScanningSessions ? L("Проверяю сессии…") : L("Неактивных сессий нет"))
+                .font(.system(size: 11.5))
+                .foregroundColor(.secondary)
+                .pulseShimmer(care.isScanningSessions)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 56)
+    }
+
+    private var header: some View {
+        VStack(spacing: 4) {
+            if groups.count > 1 { agentSwitcher }
+            summary
+        }
+    }
+
+    @ViewBuilder private var rows: some View {
+        ForEach(shown) { s in
+            SessionRow(session: s, state: states[s.id] ?? .idle, expanded: expanded.contains(s.id),
+                       onToggle: { withAnimation(spring) { toggle(s.id) } },
+                       onCache: { run(s, "cache") },
+                       onWhole: { withAnimation(spring) { states[s.id] = .confirmWhole } },
+                       onConfirmWhole: { run(s, "whole") },
+                       onCancel: { withAnimation(spring) { states[s.id] = .idle } },
+                       onKeep: { run(s, "keep") },
+                       onPin: { run(s, "pin") })
+        }
+    }
+
     /// Переключатель агентов: «Все» и по сегменту на агента с числом сессий.
     private var agentSwitcher: some View {
         let chips = [SessionAgents.Group(id: SessionAgents.all, name: L("Все"), count: listed.count)] + groups
-        let row = HStack(spacing: 4) {
+        let row = HStack(spacing: 2) {
             ForEach(chips) { g in
                 let on = g.id == agent
                 Button {
@@ -547,21 +585,24 @@ struct SessionsList: View {
                             .foregroundColor(.secondary).fixedSize()
                     }
                     .foregroundColor(on ? .primary : .secondary)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 9)
                     .frame(height: 22)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(on ? Color.dpRaised : Color.clear))
-                    .contentShape(Rectangle())
+                    .background {
+                        if on { PulseGlassPill().matchedGeometryEffect(id: "agent", in: agentPill) }
+                    }
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
-            Spacer(minLength: 0)
         }
+        .padding(2)
+        .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.055)))
         return ViewThatFits(in: .horizontal) {
-            row
+            HStack { row; Spacer(minLength: 0) }
             ScrollView(.horizontal, showsIndicators: false) { row }
         }
-        .padding(.horizontal, 2)
+        .padding(.horizontal, 4)
+        .padding(.bottom, 2)
     }
 
     private var summary: some View {
@@ -586,7 +627,7 @@ struct SessionsList: View {
                     .help(backups)
                 Spacer(minLength: 4)
                 Button { care.scanSessions() } label: {
-                    if care.isScanningSessions { ProgressView().controlSize(.mini) } else { Image(systemName: "arrow.clockwise") }
+                    Image(systemName: "arrow.clockwise").pulseShimmer(care.isScanningSessions)
                 }
                 .buttonStyle(PulseIconButtonStyle(size: 22))
                 .disabled(care.isScanningSessions || sample != nil)
@@ -607,18 +648,15 @@ struct SessionsList: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(.horizontal, 2)
-        .padding(.bottom, 2)
+        .padding(.horizontal, 8)
+        .padding(.bottom, 6)
     }
 
     private func cleanAllButton(_ text: String) -> some View {
         Button { runAll() } label: {
-            HStack(spacing: 5) {
-                if allWorking { ProgressView().controlSize(.mini) }
-                Text(text).lineLimit(1).fixedSize()
-            }
+            Text(text).lineLimit(1).fixedSize()
         }
-        .buttonStyle(PulseButtonStyle(prominent: true, height: 22, expand: false))
+        .buttonStyle(PulseButtonStyle(prominent: true, height: 22, expand: false, busy: allWorking))
         .disabled(allWorking || report?.scan_id == nil || sample != nil)
         .help(SessionAgents.cleanHelp(agent: agent, sessions: shown))
     }
@@ -631,12 +669,9 @@ struct SessionsList: View {
         if wholeConfirm || wholeWorking || previewWholeConfirm {
             HStack(spacing: 6) {
                 Button { runAllWhole() } label: {
-                    HStack(spacing: 5) {
-                        if wholeWorking { ProgressView().controlSize(.mini) }
-                        Text(SessionAgents.wholeConfirm(count: count) + " · " + size).lineLimit(1).fixedSize()
-                    }
+                    Text(SessionAgents.wholeConfirm(count: count) + " · " + size).lineLimit(1).fixedSize()
                 }
-                .buttonStyle(PulseButtonStyle(prominent: true, height: 22, expand: false))
+                .buttonStyle(PulseButtonStyle(prominent: true, height: 22, expand: false, busy: wholeWorking))
                 .disabled(busy)
                 if !wholeWorking {
                     Button(L("Отмена")) { withAnimation(spring) { wholeConfirm = false } }

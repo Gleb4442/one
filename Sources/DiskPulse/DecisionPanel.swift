@@ -39,6 +39,13 @@ struct DecisionCard: View {
         VStack(alignment: .leading, spacing: 12) {
             header
 
+            if let title = Self.sessionTitle(decision) {
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+
             Text(Self.explain(decision))
                 .font(.system(size: 12))
                 .foregroundColor(.primary.opacity(0.88))
@@ -118,6 +125,12 @@ struct DecisionCard: View {
         }
     }
 
+    static func sessionTitle(_ decision: DiskDecision, language: InterfaceLanguage = .current) -> String? {
+        if let title = SessionLabels.readable(decision.session_title) { return title }
+        return ["jobs_cache_ask", "jobs_tmp_ask", "worktree_ask"].contains(decision.sweep)
+            ? L("Сессия без названия", language: language) : nil
+    }
+
     static func icon(_ sweep: String) -> String {
         switch sweep {
         case "caches_ask": return "shippingbox"
@@ -153,7 +166,12 @@ struct DecisionCard: View {
     }
 
     static func explain(_ d: DiskDecision, language: InterfaceLanguage = .current) -> String {
-        if language == .russian { return d.explain }
+        if language == .russian {
+            if ["jobs_cache_ask", "jobs_tmp_ask"].contains(d.sweep) {
+                return d.explain.replacingOccurrences(of: "Фоновая задача [A-Za-z0-9_-]+", with: "Задача", options: .regularExpression)
+            }
+            return d.explain
+        }
         if d.isMemory { return L("Занимает ≈\(size(d.bytes, language: language)) памяти.", language: language) }
         if d.isBuild { return L("На диске почти не осталось места, а сборка продолжает писать.", language: language) }
         let days = max(1, d.idle_s / 86_400)
@@ -195,7 +213,7 @@ struct DecisionCard: View {
             }
         case .working:
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
+                PulseActivityIndicator(size: 22)
                 Text(decision.isMemory || decision.isBuild ? L("Проверяю ещё раз…") : L("Проверяю ещё раз и удаляю…"))
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
@@ -289,7 +307,13 @@ final class DecisionPresenter {
             case .working, .done, .failed:
                 return   // идёт ответ — не перебивать
             case .ask:
-                if let fresh = list.first(where: { $0.id == current.id }), fresh.isFresh { return }
+                if let fresh = list.first(where: { $0.id == current.id }), fresh.isFresh {
+                    if fresh != current {
+                        self.current = fresh
+                        render(more: max(0, list.count - 1))
+                    }
+                    return
+                }
                 hide()   // вопрос снят (истёк, ответили из терминала)
             }
         }

@@ -7000,6 +7000,22 @@ def load_decisions():
     return d
 
 
+def job_session_title(job):
+    """Read the actual session title; never guess from other sessions in its cwd."""
+    name = context_text(job.get("name"), 120)
+    if name and not re.fullmatch(r"(?:agent-)?[a-fA-F0-9-]{8,}", name):
+        return name   # same label as Claude Agents, including user renames
+    transcript = {}
+    for path in claude_transcripts(ids=job.get("sessions") or ())[-CONTEXT_FILES:]:
+        transcript.update(transcript_context(path))
+    for value in (transcript.get("custom"), transcript.get("ai"),
+                  clean_title(transcript.get("first") or job.get("intent") or "")):
+        title = context_text(value, 120)
+        if title:
+            return title
+    return ""
+
+
 def decline_source(explicit=None):
     """Кто отказал: human / agent. Без явного --by: окружение агента — agent, иначе human
     (приложение и терминал человека этих переменных не задают)."""
@@ -7193,6 +7209,9 @@ def scan_decisions(free, now=None, ctx=None):
         if path not in old and not (free is not None and free < DECISION_FREE_GB * GB) and it.size < DECISION_BIG:
             continue   # места хватает — не дёргать по мелочи
         entry, same = _decision_entry(it, path, ident, old.get(path), now)
+        session_title = job_session_title(ctx.jobs.get(it.meta.get("job"), {})) if it.meta.get("job") else ""
+        if session_title:
+            entry["session_title"] = session_title
         pending.append(entry)
         if not same:
             new.append(entry)
@@ -9501,7 +9520,7 @@ def maybe_discover(state, level, now, force=False):
             pass   # поиск решений не должен ронять тик
     if new and not decisions_ui_alive() and config().get("notify", True):
         notify("Диск: нужно ваше решение",
-               f"{new[0]['title']} {new[0]['short']} — {fmt(new[0]['bytes'])}."
+               f"{new[0]['title']} {new[0].get('session_title') or new[0]['short']} — {fmt(new[0]['bytes'])}."
                f" Ответить: DiskPulse → «Глубже…» или `diskcare.py decisions`.")
     save_state(state)
     return disc
