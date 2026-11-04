@@ -51,6 +51,7 @@ def snap(load=1.0, ncpu=10, pressure=1, avail=8 * GB, swap_used=0, swap_total=8 
 # --- 1. config -------------------------------------------------------------------
 reset()
 cfg = arm.load_config()
+check("agent hooks default to a five-second queue budget", cfg["hook_max_wait_s"] == 5)
 check("defaults: compile limit 1..4 and ≤ max", 1 <= cfg["pools"]["compile"]["limit"] <= cfg["pools"]["compile"]["max"])
 check("defaults: build and test share the compile pool",
       arm.pool_of(cfg, "build") == arm.pool_of(cfg, "test") == "compile")
@@ -230,9 +231,13 @@ check("cancel running: SIGTERM forwarded, exit 143, outcome cancelled",
 # queue + cancel + timeout with a blocker holding the only slot
 write_cfg({"reserve_cores": -100, "pools": {"default": {"limit": 1, "min": 1, "max": 8}},
            "adaptive": {"enabled": False}, "poll_s": 0.1})
-blocker = subprocess.Popen([PY, ARM, "run", "--quiet", "--", PY, "-c", "import time; time.sleep(6)"],
+blocker = subprocess.Popen([PY, ARM, "run", "--quiet", "--", PY, "-c", "import sys; sys.stdin.read()"],
+                           stdin=subprocess.PIPE,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-time.sleep(0.6)
+for _ in range(50):
+    if any(l.get("pid") == blocker.pid and l.get("child_pid") for l in arm.leases()):
+        break
+    time.sleep(0.1)
 waiter = subprocess.Popen([PY, ARM, "run", "--", PY, "-c", "print('ran')"], stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True)
 for _ in range(50):
@@ -258,6 +263,7 @@ t = time.time()
 r = arm_cli("run", "--max-wait", "30", "--", PY, "-c", "print('ran')")
 check("emergency bypass (arm bypass on): runs at once", r.returncode == 0 and time.time() - t < 5)
 arm_cli("bypass", "off")
+blocker.stdin.close()
 blocker.wait(timeout=20)
 
 # stale ticket (stopped waiter) does not block the queue
@@ -339,6 +345,14 @@ write_cfg({"guard_gb": 10 ** 9, "adaptive": {"enabled": False}})
 code, out, err = arm.hook(json.dumps(dict(pre, tool_use_id="toolu_E6")))
 check("hook below guard_gb: exit 2 with a reason, no advice to run cleanup",
       code == 2 and "not started" in err and "clean --emergency" not in err)
+write_cfg({"guard_gb": 10 ** 9, "hook_max_wait_s": 0, "adaptive": {"enabled": False}})
+ahead = os.path.join(arm.QUEUE, "ahead.json")
+arm._write_json(ahead, {"id": "ahead", "pool": "compile", "pid": os.getpid(),
+                       "enqueued": time.time() - 1, "priority": 100})
+code, out, err = arm.hook(json.dumps(dict(pre, tool_use_id="toolu_E7")))
+check("hook behind another ticket still refuses critically low disk on timeout",
+      code == 2 and "not started" in err and not os.path.exists(os.path.join(arm.LEASES, "h-toolu_E7.json")))
+os.unlink(ahead)
 r = arm_cli("hook", stdin="not json")
 check("hook: garbage on stdin → exit 0 (never breaks the agent)", r.returncode == 0)
 arm.snapshot, arm.observed = _real_snapshot, _real_observed
@@ -391,6 +405,31 @@ class Plain:   # old-style fake without arm_roots (the engine tests use those)
 check("engine: fakes without arm_roots still work", dcm.arm_busy(Plain(), cache) is False)
 check("engine: broken arm module → no roots, no crash", isinstance(dcm.arm_active_paths(), list))
 
+binary = os.path.join(proj, ".build", "debug", "tool")
+os.makedirs(os.path.dirname(binary), exist_ok=True)
+open(binary, "a").close()
+r = arm_cli("artifact", "reserve", binary, "--ttl", "60")
+reservation = json.loads(r.stdout)
+check("artifact CLI: exact path survives across shell processes", r.returncode == 0
+      and reservation["paths"] == [binary] and FakeLive().busy(os.path.join(proj, ".build"))
+      and not FakeLive().busy(os.path.join(proj, ".build", "release")))
+check("artifact CLI: listed by ID", any(x["id"] == reservation["id"]
+      for x in json.loads(arm_cli("artifact", "list").stdout)["reservations"]))
+lock = dcm.Lock()
+assert lock.acquire()
+try:
+    r = arm_cli("artifact", "reserve", binary)
+    check("artifact CLI: registration never races an active cleanup", r.returncode == 1
+          and "retry" in r.stdout)
+finally:
+    lock.release()
+check("artifact CLI: release removes protection", arm_cli("artifact", "release", reservation["id"]).returncode == 0
+      and not FakeLive().busy(binary))
+reservation = arm.artifact_reserve(binary, ttl=1)
+check("artifact: expiry releases protection", binary not in arm.active_paths(now=reservation["expires"] + 1))
+check("artifact CLI: missing path rejected", arm_cli("artifact", "reserve", binary + ".missing").returncode == 1)
+
+
 # --- 8. adaptive controller (deterministic, fake clock) -------------------------------------------------
 cfg = arm.default_config()
 cfg["pools"]["compile"].update(limit=2, min=1, max=4)
@@ -405,8 +444,10 @@ def rec(t, wait=0, pressure=1, thermal=0, swap=4 * GB, outcome="ok"):
 
 
 st = {"pools": {}}
-st, ch = arm.adapt(cfg, "compile", now=T, records=[rec(T - 100, wait=60)], state=st, save=False)
-check("adaptive: first calm eval with demand → no change yet (needs two)", ch is None)
+short_timeout = dict(rec(T - 100, wait=5), source="hook", admission="timeout")
+st, ch = arm.adapt(cfg, "compile", now=T, records=[short_timeout], state=st, save=False)
+check("adaptive: a short hook timeout counts as demand, with no increase on the first evaluation",
+      ch is None and st["pools"]["compile"]["good"] == 1)
 st, ch = arm.adapt(cfg, "compile", now=T + 30, records=[rec(T - 100, wait=60)], state=st, save=False)
 check("adaptive: eval interval respected", ch is None and st["pools"]["compile"]["last_eval"] == T)
 st["pools"]["compile"]["last_change"] = T - 10_000
@@ -532,6 +573,22 @@ arm.hook(json.dumps({"hook_event_name": "PreToolUse", "turn_id": "t", "tool_inpu
 st = arm.agents_status(paths)
 check("agents: after Codex runs a hook → working, no approval needed", st["codex"]["working"]
       and not st["codex"]["needs_approval"])
+seen = os.path.join(arm.ARM_DIR, "seen-pre-codex")
+old = time.time() - 2 * 86400
+os.utime(seen, (old, old))
+records = arm._read_json(arm.INTEGRATIONS)
+records["codex"]["connected_at"] = old - 1
+arm._write_json(arm.INTEGRATIONS, records)
+st = arm.agents_status(paths)["codex"]
+check("agents: stale hook evidence does not imply working or awaiting approval",
+      st["complete"] and not st["working"] and not st["needs_approval"])
+codex_settings = arm._read_json(codex_file)
+pre_groups = codex_settings["hooks"].pop("PreToolUse")
+arm._write_json(codex_file, codex_settings)
+st = arm.agents_status(paths)["codex"]
+check("agents: post hook alone is incomplete", st["connected"] and not st["complete"] and not st["working"])
+codex_settings["hooks"]["PreToolUse"] = pre_groups
+arm._write_json(codex_file, codex_settings)
 arm.integrate("codex", "disconnect", codex_file)
 check("codex disconnect: a file that only held ARM's hooks is removed", not os.path.exists(codex_file))
 arm._write_json(codex_file, {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine.sh"}]}]}})

@@ -63,6 +63,11 @@ public struct DiskCareStatus: Decodable, Sendable {
         public let installed: Bool
         public let notify: Bool
         public var deep: Bool? = nil
+        public var configured: Bool? = nil
+        public var idle_build_cache: Bool? = nil
+        public var pressure_loaded: Bool? = nil
+        public var pressure_fresh: Bool? = nil
+        public var pressure_active_policy: Bool? = nil
     }
 
     public let level: String
@@ -802,7 +807,23 @@ public final class DiskCareBridge: ObservableObject {
     }
 
     public func setAutoDeep(_ on: Bool) {
-        let args = [script, "configure", "--auto-deep", on ? "on" : "off", "--json"]
+        configureCleanup("--auto-deep", on)
+    }
+
+    public func setIdleBuildCleanup(_ on: Bool) {
+        configureCleanup("--auto-idle-build-cache", on)
+    }
+
+    public func setPressureMonitor(_ on: Bool) {
+        if on && AppLocation.isTemporary(Bundle.main.bundleURL) {
+            lastMessage = L("Сначала переместите DiskPulse в «Программы»")
+            return
+        }
+        runSchedule(["pressure", on ? "install" : "uninstall"])
+    }
+
+    private func configureCleanup(_ option: String, _ on: Bool) {
+        let args = [script, "configure", option, on ? "on" : "off", "--json"]
         Task.detached(priority: .utility) {
             do {
                 let data = try Self.runPython(args)
@@ -955,6 +976,7 @@ public struct AgentsStatus: Decodable, Equatable, Sendable {
         public let needs_approval: Bool
         public let path_ok: Bool
         public let last_seen: Double?
+        public let complete: Bool?
         public let error: String?
     }
     public static let names = ["claude", "codex"]
@@ -985,7 +1007,7 @@ public enum AgentsAdvice: Equatable, Sendable {
         for name in AgentsStatus.names {
             let a = status.agent(name)
             guard a.present, a.error == nil else { continue }
-            if a.connected && !a.path_ok { candidates.append(.reconnect(name)) }
+            if a.connected && (!a.path_ok || a.complete == false) { candidates.append(.reconnect(name)) }
             else if !a.connected { candidates.append(.connect(name)) }
         }
         if status.codex.needs_approval && status.codex.path_ok { candidates.append(.approveCodex) }

@@ -6,6 +6,8 @@ set -e
 LABEL="local.diskpulse.diskcare"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 STATE="$HOME/Library/Application Support/diskcare"
+PRESSURE_LABEL="local.diskpulse.pressure"
+PRESSURE_PLIST="$HOME/Library/LaunchAgents/$PRESSURE_LABEL.plist"
 
 echo "Stopping DiskPulse..."
 killall DiskPulse 2>/dev/null || true
@@ -15,6 +17,9 @@ if [ -f "$PLIST" ]; then
     rm -f "$PLIST"
     echo "Background cleanup removed."
 fi
+
+launchctl bootout "gui/$(id -u)/$PRESSURE_LABEL" 2>/dev/null || true
+rm -f "$PRESSURE_PLIST"
 
 if [ -d "/Applications/DiskPulse.app" ]; then
     rm -rf "/Applications/DiskPulse.app"

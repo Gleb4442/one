@@ -8,6 +8,17 @@ GB, H = dc.GB, dc.HOUR
 now = 1_800_000_000
 check = Checks()
 
+# Runtime registration is distinct from a leftover plist or stale heartbeat.
+from unittest.mock import patch
+with patch.object(dc, "run", return_value=None), patch.object(dc, "pressure_section") as pressure:
+    auto = dc.maintenance_status({}, now)
+    check("unloaded services are reported off", not auto["installed"] and not auto["pressure_loaded"]
+          and not pressure.called)
+with patch.object(dc, "run", return_value="service"), patch.object(dc, "pressure_section", return_value={"stale": True}):
+    auto = dc.maintenance_status({"auto_idle_build_cache": True}, now)
+    check("loaded monitor with stale heartbeat is distinct from healthy",
+          auto["installed"] and auto["pressure_loaded"] and not auto["pressure_fresh"] and auto["idle_build_cache"])
+
 # тренд: −6 ГБ/ч за 30 мин
 st = {"samples": [[now - 1800 + i * 300, int(30 * GB - i * 0.5 * GB)] for i in range(7)]}
 r = dc.fill_rate(st, now)

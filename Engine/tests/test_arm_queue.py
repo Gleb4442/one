@@ -264,6 +264,16 @@ with open(arm.CONFIG_FILE, "w") as fh:
     json.dump(dict(c2, guard_gb=5), fh)
 code, _, err = arm.hook(hook_in("s3"), sleep=lambda s: None)
 check("on: вместо мгновенного отказа — ожидание и понятный красный", code == 2 and "красный" in err)
+parked_id = next(t["queue_id"] for t in arm.tickets() if t.get("parked_until"))
+check("red hook includes exact ticket for waiting", f"wait-space --ticket {parked_id}" in err)
+check("wait-space: parked ticket stays red until there is room",
+      not arm.wait_space(CWD, timeout=0, ticket_id=parked_id)["ready"])
+free_box[0] = 40 * GB
+check("wait-space: parked ticket turns green without consuming its place",
+      arm.wait_space(CWD, timeout=0, ticket_id=parked_id)["ready"]
+      and any(t.get("queue_id") == parked_id for t in arm.tickets()))
+check("wait-space: expired ticket cannot give a false green",
+      not arm.wait_space(CWD, timeout=0, ticket_id="expired")["ready"])
 check("on + вытеснение в shadow: красный не обещает, что место расчищается",
       "расчищается" not in err and "сам движок место не освобождает" in err)
 with open(arm.ENGINE_CONFIG, "w") as fh:
@@ -283,6 +293,18 @@ with open(arm.CONFIG_FILE, "w") as fh:
     json.dump(dict(c2, guard_gb=0), fh)
 code, _, _ = arm.hook(hook_in("o1"), sleep=lambda s: None)
 check("off: очереди нет", code == 0 and not os.path.exists(arm.QUEUE_LOG))
+write_cfg = dict(c2, guard_gb=5)
+with open(arm.CONFIG_FILE, "w") as fh:
+    json.dump(write_cfg, fh)
+check("wait-space: ordinary guard reports low disk", not arm.wait_space(CWD, timeout=0)["ready"])
+free_box[0] = int(5.25 * GB)
+check("wait-space: requires headroom before giving the green light", not arm.wait_space(CWD, timeout=0)["ready"])
+
+def space_returned(_delay):
+    free_box[0] = 7 * GB
+
+check("wait-space: ordinary guard becomes ready in the same call",
+      arm.wait_space(CWD, timeout=10, sleep=space_returned)["ready"])
 mode("on")
 code, _, _ = arm.hook(json.dumps({"hook_event_name": "PreToolUse", "tool_input": {"command": "ls -la"}, "cwd": CWD}), sleep=lambda s: None)
 check("лёгкая команда не затрагивается", code == 0)

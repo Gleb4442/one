@@ -55,8 +55,6 @@ PL
   uninstall)
     launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
     rm -f "$PLIST"
-    launchctl bootout "gui/$(id -u)/$PRESSURE_LABEL" 2>/dev/null || true
-    rm -f "$PRESSURE_PLIST"
     "$PY" "$SCRIPT" status >/dev/null 2>&1 || true   # статус узнает, что автоуборки больше нет
     echo "Снято: $LABEL"
     ;;

@@ -27,6 +27,7 @@ import json
 import os
 import random
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -63,6 +64,7 @@ RESERVATION_TTL = 45              # s: hook grant until the process shows up in 
 RESERVATION_KEEP = 6 * 3600       # s: an unanswered reservation file is dropped after this
 OBSERVED_TTL = 2.0                # s: waiters share one ps scan
 SCHED_LOCK_WAIT = 10.0
+HOOK_MAX_WAIT = 5                 # s: briefly wait for a slot before returning to the agent
 TICKET_STALE = 30.0               # s without a waiter heartbeat: skipped for queue order            # s: longer means a bug, so fail open
 EX_TEMPFAIL = 75                  # exit code for rejected or cancelled `arm run`
 
@@ -84,7 +86,7 @@ def default_config():
         "v": V,
         "enabled": True,
         "max_wait_s": 1800,           # arm run: longest wait in the queue
-        "hook_max_wait_s": 540,       # PreToolUse hook (Claude's default hook timeout is 600 s)
+        "hook_max_wait_s": HOOK_MAX_WAIT,
         "on_timeout": "run",          # run | fail: what to do when the wait runs out
         "reserve_cores": 2,           # left for macOS and the agents themselves
         "aging_s": 300,               # +1 priority per 5 minutes of waiting
@@ -983,6 +985,11 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
                     g = disk_gate(cfg, ticket, tickets(now) + [ticket], None, now)
                     if g.get("light") == RED:
                         d = dict(d, disk_red=True, gate=g, reason=g["reason"])
+                elif source == "hook" and disk_mode != "on" and cfg["pools"][pool].get("disk"):
+                    # A hook behind another ticket might never have checked its volume.
+                    why = disk_check(cfg, cwd, snapshot())
+                    if why:
+                        return "rejected", None, dict(d, decision=REJECTED, reason=why), info
                 return "timeout", None, d, info
             # Back off to 3 s while waiting long; jitter so waiters don't align.
             step = min(3.0, poll * (1 + (now - t0) / 60.0)) * random.uniform(0.8, 1.2)
@@ -1146,7 +1153,8 @@ def adapt(cfg, pool, now=None, records=None, state=None, save=True):
                 ps["last_change"] = now
                 ps["freeze_until"] = now + 2 * a.get("freeze_s", 1800)
                 change = {"pool": pool, "to": ps["limit"], "why": "the last increase did not raise throughput"}
-        demand = sum(1 for r in recs if r.get("wait_s", 0) >= a.get("demand_wait_s", 30))
+        demand = sum(1 for r in recs if r.get("wait_s", 0) >= a.get("demand_wait_s", 30)
+                     or (r.get("source") == "hook" and r.get("admission") == "timeout"))
         if change is None and demand and ps["limit"] < pcfg.get("max", ps["limit"]) and not ps.get("trial") \
                 and now >= ps.get("freeze_until", 0) and now - ps.get("last_change", 0) >= a.get("up_cooldown_s", 900):
             ps["good"] = ps.get("good", 0) + 1
@@ -1543,9 +1551,40 @@ def clearing_text(modes=None):
 
 def red_text(ticket, gate, wait_s, modes=None):
     return (f"ARM: красный свет, «{ticket.get('label')}» не запущена. Вы {gate.get('position')}-й в очереди на диск. "
-            f"Причина: {gate.get('reason')}. Подождали {wait_s:.0f} с; {clearing_text(modes)}. Ничего делать не нужно: "
-            f"повторите эту же команду, номер сохранён на {int(max(0, ticket.get('parked_for', 900)) // 60)} мин. "
-            f"Уборку сами не запускайте и в цикле df не ждите. Подробно: arm.py why {ticket.get('queue_id') or ticket.get('id')}")
+            f"Причина: {gate.get('reason')}. Подождали {wait_s:.0f} с; {clearing_text(modes)}. "
+            f"Место в очереди сохранено на {int(max(0, ticket.get('parked_for', 900)) // 60)} мин. "
+            f"Дождитесь места через arm.py wait-space --ticket {ticket.get('queue_id') or ticket.get('id')}, "
+            f"затем повторите исходную команду.")
+
+
+def wait_space(cwd, timeout=600, ticket_id=None, sleep=time.sleep):
+    """Wait for disk admission. A fresh hook check is still required when retrying."""
+    headroom = GB // 2
+    deadline = time.monotonic() + timeout
+    while True:
+        cfg = load_config()
+        free = _free_now()
+        if free is None:
+            reason = "free space could not be measured"
+        elif queue_mode() == "on":
+            now = time.time()
+            waiting = tickets(now)
+            ticket = next((t for t in waiting if t.get("queue_id") == ticket_id), None) if ticket_id else None
+            if ticket is None:
+                return {"ready": False, "reason": "disk queue ticket missing or expired; retry the original command"}
+            gate = disk_gate(cfg, ticket, waiting, observed(), now, free=free)
+            reason = None if gate["light"] == GREEN and not gate.get("error") else gate["reason"]
+            if reason is None and gate["left"] < gate["floor"] + headroom:
+                reason = "waiting for 0.5 GB of headroom above the disk queue floor"
+        else:
+            retry_cfg = dict(cfg, guard_gb=float(cfg["guard_gb"]) + headroom / GB)
+            reason = disk_check(retry_cfg, cwd, {"volumes": [{"path": DATA_VOLUME, "free": free}]})
+        if not reason:
+            return {"ready": True, "free_bytes": free}
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return {"ready": False, "free_bytes": free, "reason": reason}
+        sleep(min(10, left))
 
 
 def clear_demand(cfg, free, sessions=0, now=None):
@@ -1803,7 +1842,8 @@ def hook(stdin_text, sleep=time.sleep):
     event = data.get("hook_event_name") or "PreToolUse"
     tool_input = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
     command = tool_input.get("command")
-    _seen("codex" if "turn_id" in data else "claude")
+    if event == "PreToolUse":
+        _seen("codex" if "turn_id" in data else "claude")
     if isinstance(command, list):   # some Codex shells send argv
         command = " ".join(_shellquote(str(a)) for a in command)
     if not isinstance(command, str):
@@ -1823,7 +1863,7 @@ def hook(stdin_text, sleep=time.sleep):
     use_id = str(data.get("tool_use_id") or uuid.uuid4().hex)
     # The reservation is named after tool_use_id so that PostToolUse finds it.
     outcome, lease, d, info = acquire(cfg, cls, cwd=cwd, label=cmdclass.heavy_command(command) or cls,
-                                      source="hook", max_wait=cfg.get("hook_max_wait_s", 540),
+                                      source="hook", max_wait=cfg.get("hook_max_wait_s", HOOK_MAX_WAIT),
                                       reservation_ttl=RESERVATION_TTL, task_id=_hook_id(use_id),
                                       queue_key=_queue_key(data, cwd, cmdclass.heavy_command(command) or cls),
                                       extra={"session": str(data.get("session_id") or ""),
@@ -1880,7 +1920,7 @@ def _refusal(why, command):
     what = cmdclass.heavy_command(command) or "heavy command"
     return (f"ARM: «{what}» not started: {why}. See who is using the space: `diskcare.py status`; "
             f"free it with the DiskPulse button, where a person sees the plan. Do not run cleanup yourself: "
-            f"it would hit other agents' caches. Retry when there is space.")
+            f"it would hit other agents' caches. Run arm.py wait-space in the same folder, then retry when ready.")
 
 
 def _hook_post(data, event, command):
@@ -1945,6 +1985,8 @@ def session_heartbeat(sid):
     data = _read_json(path)
     if data is None:
         return None
+    if data.get("agent") == "artifact":
+        return None
     data["beat"] = time.time()
     _write_json(path, data)
     return data
@@ -1952,6 +1994,40 @@ def session_heartbeat(sid):
 
 def session_end(sid):
     _unlink(os.path.join(SESSIONS, sid + ".json"))
+
+
+def artifact_reserve(path, ttl=3600):
+    """Protect an existing file or directory between shell calls, independently of a PID."""
+    if not path.strip():
+        raise ValueError("artifact path is required")
+    if not 1 <= ttl <= 86400:
+        raise ValueError("TTL must be between 1 and 86400 seconds")
+    path = os.path.realpath(os.path.expanduser(path))
+    if _too_broad(path):
+        raise ValueError("reserve a concrete artifact or build directory")
+    _ensure_dirs()
+    # Register between cleanup passes. A failed registration must be retried by the caller.
+    with open(os.path.join(STATE_DIR, "lock"), "a+") as cleanup, \
+            open(os.path.join(STATE_DIR, "pressure-pass.lock"), "a+") as pressure:
+        for fh in (cleanup, pressure):
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("cleanup is in progress; retry the reservation") from exc
+        if not os.path.exists(path):
+            raise ValueError("artifact does not exist")
+        now = time.time()
+        token = "artifact-" + uuid.uuid4().hex
+        data = {"v": V, "id": token, "agent": "artifact", "paths": [path],
+                "ttl": ttl, "started": now, "beat": now, "expires": now + ttl}
+        _write_json(os.path.join(SESSIONS, token + ".json"), data)
+    return data
+
+
+def artifact_release(token):
+    if not re.fullmatch(r"artifact-[a-f0-9]{32}", token):
+        raise ValueError("invalid artifact reservation ID")
+    session_end(token)
 
 
 # --- status / cancel --------------------------------------------------------------------
@@ -2036,7 +2112,7 @@ def _hook_command():
 
 def claude_hooks(cfg=None):
     cfg = cfg or load_config()
-    t = int(cfg.get("hook_max_wait_s", 540)) + 60
+    t = int(cfg.get("hook_max_wait_s", HOOK_MAX_WAIT)) + 60
     cmd = _hook_command()
     return {
         "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": cmd, "timeout": t,
@@ -2168,7 +2244,7 @@ def _seen(agent):
     """Hooks touch arm/seen-<agent> on every call (cheap): proof that the agent really runs them."""
     try:
         os.makedirs(ARM_DIR, mode=0o700, exist_ok=True)
-        path = os.path.join(ARM_DIR, f"seen-{agent}")
+        path = os.path.join(ARM_DIR, f"seen-pre-{agent}")
         with open(path, "a"):
             pass
         os.utime(path, None)
@@ -2180,32 +2256,54 @@ def agents_status(paths=None):
     """For the app's onboarding: is each agent installed, connected, actually running
     the hooks, and does Codex still wait for the user's approval (/hooks)?"""
     paths = paths or {}
+    now = time.time()
     records = _read_json(INTEGRATIONS) or {}
     out = {"v": V}
     for tool in AGENTS:
         path = _agent_file(tool, paths.get(tool))
         data, err = _load_hooks_file(path)
-        cmds = []
-        for groups in ((data or {}).get("hooks") or {}).values():
-            for g in groups if isinstance(groups, list) else []:
-                if isinstance(g, dict):
-                    cmds += _commands(g)
-        arm_cmds = [c for c in cmds if _is_arm_cmd(c)]
-        engines = [w for c in arm_cmds for w in re.findall(r"(/\S*arm\.py)", c.replace("'", ""))]
+        hooks = (data or {}).get("hooks") or {}
+        if not isinstance(hooks, dict):
+            hooks, err = {}, "invalid hooks configuration"
+
+        def commands(event):
+            groups = hooks.get(event)
+            return [c for g in groups if isinstance(g, dict) and g.get("matcher") == "Bash"
+                    for c in _commands(g)] if isinstance(groups, list) else []
+
+        pre = commands("PreToolUse")
+        post = commands("PostToolUse")
+        arm_cmds = [c for c in pre + post if _is_arm_cmd(c)]
+        engines = []
+        for command in arm_cmds:
+            try:
+                parts = shlex.split(command)
+            except ValueError:
+                continue
+            if len(parts) == 3 and parts[2] == "hook":
+                engines.append(parts[1])
         connected = bool(arm_cmds)
+        complete = any(map(_is_arm_cmd, pre)) and any(map(_is_arm_cmd, post))
+        path_ok = bool(len(engines) == len(arm_cmds) and all(os.path.isfile(e) for e in engines))
         try:
-            seen = os.stat(os.path.join(ARM_DIR, f"seen-{tool}")).st_mtime
+            seen = os.stat(os.path.join(ARM_DIR, f"seen-pre-{tool}")).st_mtime
         except OSError:
             seen = None
         since = (records.get(tool) or {}).get("connected_at", 0)
-        working = bool(connected and seen and seen >= since)
+        verified = bool(seen and seen >= since)
+        try:
+            previously_seen = os.stat(os.path.join(ARM_DIR, f"seen-{tool}")).st_mtime >= since
+        except OSError:
+            previously_seen = False
+        working = bool(complete and path_ok and verified and 0 <= now - seen <= 86400)
         out[tool] = {
             "present": os.path.isdir(os.path.dirname(path)),
             "connected": connected,
             "working": working,
-            "needs_approval": tool == "codex" and connected and not working,
-            "path_ok": all(os.path.exists(e) for e in engines) if engines else True,
-            "legacy_guard": any(_is_guard_cmd(c) for c in cmds),
+            "needs_approval": tool == "codex" and complete and path_ok and not (verified or previously_seen),
+            "path_ok": path_ok,
+            "complete": complete,
+            "legacy_guard": any(_is_guard_cmd(c) for c in pre),
             "last_seen": round(seen) if seen else None,
             "error": err,
         }
@@ -2403,9 +2501,11 @@ USAGE = """usage: arm.py <command> [options]
   status [--json]        resources, pools, leases, queue
   snapshot [--json]      raw system snapshot (read-only, no processes started)
   policy --class C [--cwd D] [--json]   would a task start now?
+  wait-space [--cwd D] [--ticket ID] [--timeout SECONDS]  wait for disk before retrying a blocked command
   metrics [--hours H] [--json]          completed tasks/hour, waits, failures
   cancel ID              cancel a queued task, or SIGTERM a running managed task
   session register --agent NAME [--cwd D] [--pid P] [--ttl S] [--path P]... | heartbeat ID | end ID
+  artifact reserve PATH [--ttl SECONDS] | list | release ID
   hook                   Claude Code / Codex hook handler (JSON on stdin)
   task-end-snippet       print a settings fragment: drop a worktree's build when its task ends
   mcp                    MCP server on stdio
@@ -2474,6 +2574,15 @@ def main(argv=None):
         d = policy_check(_opt(args, "--class", "default"), _opt(args, "--cwd"))
         print(json.dumps(d, ensure_ascii=False, indent=1) if as_json else f"{d['decision']}: {d['reason']}")
         return 0
+    if cmd == "wait-space":
+        cwd = _opt(args, "--cwd", os.getcwd())
+        ticket_id = _opt(args, "--ticket")
+        timeout = _opt(args, "--timeout", 600, int)
+        if args or not 0 <= timeout <= 3600:
+            raise SystemExit("wait-space [--cwd DIR] [--ticket ID] [--timeout 0..3600]")
+        result = wait_space(cwd, timeout, ticket_id)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result["ready"] else EX_TEMPFAIL
     if cmd == "metrics":
         m = metrics(_opt(args, "--hours", 24.0, float))
         if as_json:
@@ -2492,6 +2601,22 @@ def main(argv=None):
         r = cancel(args[0])
         print(json.dumps(r, ensure_ascii=False))
         return 0 if r.get("ok") else 1
+    if cmd == "artifact":
+        try:
+            if args[:1] == ["reserve"] and (len(args) == 2 or (len(args) == 4 and args[2] == "--ttl")):
+                result = artifact_reserve(args[1], int(args[3]) if len(args) == 4 else 3600)
+            elif len(args) == 2 and args[0] == "release":
+                artifact_release(args[1])
+                result = {"id": args[1]}
+            elif args == ["list"]:
+                result = {"reservations": [s for s in sessions() if s.get("agent") == "artifact"]}
+            else:
+                raise ValueError("artifact reserve PATH [--ttl SECONDS] | list | release ID")
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"ok": False, "reason": str(exc)}, ensure_ascii=False))
+            return 1
+        print(json.dumps(dict(result, ok=True), ensure_ascii=False))
+        return 0
     if cmd == "session":
         sub = args[0] if args else ""
         rest = args[1:]

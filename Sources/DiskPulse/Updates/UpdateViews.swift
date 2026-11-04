@@ -146,7 +146,19 @@ struct UpdateBanner: View {
                             .buttonStyle(PulseButtonStyle(prominent: false, height: 24, expand: false))
                     }
                 }
-                ProgressView(value: UpdateText.progress(updates.phase) ?? 0).tint(.dpInk)
+                if let progress = UpdateText.progress(updates.phase) {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.primary.opacity(0.12))
+                                .frame(height: 5)
+                            Capsule()
+                                .fill(Color.primary)
+                                .frame(width: max(5, geo.size.width * CGFloat(min(1.0, max(0.0, progress)))), height: 5)
+                        }
+                    }
+                    .frame(height: 5)
+                }
             }
         case .failed(let error):
             VStack(alignment: .leading, spacing: 8) {
@@ -231,7 +243,7 @@ struct UpdateSettingsRows: View {
                 Toggle(isOn: Binding(get: { updates.autoCheck ?? false }, set: { updates.setAutoCheck($0) })) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(L("Проверять автоматически")).font(.system(size: 12, weight: .medium))
-                        Text(L("Раз в день один запрос к GitHub, без данных о вас"))
+                        Text(L("Ежедневный запрос к GitHub"))
                             .font(.system(size: 10)).foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -286,21 +298,44 @@ struct UpdateWindowView: View {
                 }
             }
 
-            ScrollView {
-                if let notes, !notes.isEmpty {
-                    ReleaseNotesText(text: notes).padding(14)
+            Group {
+                if ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] != nil {
+                    if let notes, !notes.isEmpty {
+                        ReleaseNotesText(text: notes).padding(14)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    } else {
+                        Text(UpdateText.phase(updates)).font(.system(size: 12)).foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                    }
                 } else {
-                    Text(UpdateText.phase(updates)).font(.system(size: 12)).foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                    ScrollView {
+                        if let notes, !notes.isEmpty {
+                            ReleaseNotesText(text: notes).padding(14)
+                        } else {
+                            Text(UpdateText.phase(updates)).font(.system(size: 12)).foregroundColor(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .pulseSurface()
+            .background(Color.dpRaised.opacity(0.4))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             if let progress = UpdateText.progress(updates.phase) {
-                VStack(alignment: .leading, spacing: 5) {
-                    ProgressView(value: progress).tint(.dpInk)
-                    Text(UpdateText.phase(updates)).font(.system(size: 10.5)).foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.primary.opacity(0.12))
+                                .frame(height: 6)
+                            Capsule()
+                                .fill(Color.primary)
+                                .frame(width: max(6, geo.size.width * CGFloat(min(1.0, max(0.0, progress)))), height: 6)
+                        }
+                    }
+                    .frame(height: 6)
+                    Text(UpdateText.phase(updates)).font(.system(size: 11, weight: .medium, design: .rounded)).foregroundColor(.secondary)
                 }
             } else if case .failed = updates.phase {
                 Text(UpdateText.phase(updates)).font(.system(size: 11)).foregroundColor(.dpSignal)

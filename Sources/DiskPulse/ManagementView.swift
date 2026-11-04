@@ -5,7 +5,12 @@ import AppKit
 struct ManagementView: View {
     @ObservedObject var monitor: DiskMonitor
     /// 0 — обзор, 2 — очистка (та же панель, встроенная), 1 — настройки.
-    @State private var selectedPage = 0
+    @State private var selectedPage: Int
+
+    init(monitor: DiskMonitor, initialPage: Int = 0) {
+        self.monitor = monitor
+        self._selectedPage = State(initialValue: initialPage)
+    }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var scheme
@@ -41,7 +46,7 @@ struct ManagementView: View {
                 .frame(width: 360)
             }
 
-            ScrollView {
+            if ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] != nil {
                 switch selectedPage {
                 case 2:
                     ContentView(monitor: monitor, onClose: { selectedPage = 0 }, isEmbedded: true)
@@ -54,8 +59,23 @@ struct ManagementView: View {
                 default:
                     overview
                 }
+            } else {
+                ScrollView {
+                    switch selectedPage {
+                    case 2:
+                        ContentView(monitor: monitor, onClose: { selectedPage = 0 }, isEmbedded: true)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .pulseSurface(radius: 18)
+                    case 1:
+                        SettingsView(care: monitor.care, standalone: false)
+                            .frame(maxWidth: .infinity)
+                    default:
+                        overview
+                    }
+                }
+                .scrollIndicators(.never)
             }
-            .scrollIndicators(.never)
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

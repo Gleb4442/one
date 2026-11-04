@@ -75,8 +75,8 @@ struct AgentsSettingsRows: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(L("Тяжёлые команды агентов ждут свободного слота, лёгкие проходят сразу"))
-                .font(.system(size: 10)).foregroundColor(.secondary)
+            Text(L("Балансировка фоновых очередей и сборок"))
+                .font(.system(size: 10.5)).foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(AgentsStatus.names, id: \.self) { name in
                 row(name)
@@ -90,11 +90,11 @@ struct AgentsSettingsRows: View {
         HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(AgentsStatus.displayName(name)).font(.system(size: 12, weight: .medium))
-                StatusChip(text: state(agent), attention: agent?.needs_approval == true || agent?.path_ok == false)
+                StatusChip(text: state(agent), attention: agent?.needs_approval == true || agent?.path_ok == false || agent?.complete == false)
             }
             Spacer()
             if let agent, agent.present {
-                if agent.connected && agent.path_ok {
+                if agent.connected && agent.path_ok && agent.complete != false {
                     Button(L("Отключить")) { care.setAgent(name, connected: false) }
                         .buttonStyle(PulseButtonStyle(prominent: false, height: 24, expand: false))
                 } else {
@@ -107,10 +107,18 @@ struct AgentsSettingsRows: View {
 
     private func state(_ agent: AgentsStatus.Agent?) -> String {
         guard let agent else { return "…" }
+        if agent.error != nil { return L("Не удалось прочитать настройки хуков") }
         if !agent.present { return L("Не установлен") }
         if !agent.connected { return L("Не подключён") }
         if !agent.path_ok { return L("Путь к DiskPulse изменился — подключите заново") }
+        if agent.complete == false { return L("Подключены не все хуки") }
         if agent.needs_approval { return L("Ждёт одобрения в Codex (/hooks)") }
-        return agent.working ? L("Подключён и работает") : L("Подключён, ждёт первой команды")
+        if let lastSeen = agent.last_seen {
+            let date = Date(timeIntervalSince1970: lastSeen)
+            let relative = date.formatted(.relative(presentation: .named)
+                .locale(Locale(identifier: InterfaceLanguage.current.rawValue)))
+            return L("Последний вызов хука: \(relative)")
+        }
+        return L("Подключён, ждёт первой команды")
     }
 }

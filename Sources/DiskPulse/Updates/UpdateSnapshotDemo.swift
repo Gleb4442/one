@@ -45,4 +45,10 @@ enum UpdateSnapshotDemo {
         await controller.waitForWork()
         return controller
     }
+
+    static func downloadingController() async -> UpdateController {
+        let controller = await controller()
+        controller.setPhaseForTesting(.downloading(0.68))
+        return controller
+    }
 }

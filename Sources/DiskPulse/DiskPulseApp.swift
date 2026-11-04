@@ -270,6 +270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             let demo = await UpdateSnapshotDemo.controller()
+            let demoDownloading = await UpdateSnapshotDemo.downloadingController()
             care.refreshAgentsNow()
             for dark in [false, true] {
                 let snapshotScheme: ColorScheme = dark ? .dark : .light
@@ -277,9 +278,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 save(UpdateBanner(updates: demo).frame(width: 408).padding(16)
                         .background(Color.dpWindow).environment(\.colorScheme, snapshotScheme),
                      path.replacingOccurrences(of: ".png", with: "-update-banner" + snapshotSuffix))
+                save(UpdateBanner(updates: demoDownloading).frame(width: 408).padding(16)
+                        .background(Color.dpWindow).environment(\.colorScheme, snapshotScheme),
+                     path.replacingOccurrences(of: ".png", with: "-update-banner-downloading" + snapshotSuffix))
                 save(UpdateWindowView(updates: demo).frame(width: 520, height: 520)
                         .environment(\.colorScheme, snapshotScheme),
                      path.replacingOccurrences(of: ".png", with: "-update-window" + snapshotSuffix))
+                save(UpdateWindowView(updates: demoDownloading).frame(width: 520, height: 520)
+                        .environment(\.colorScheme, snapshotScheme),
+                     path.replacingOccurrences(of: ".png", with: "-update-downloading" + snapshotSuffix))
                 let mover = MoveToApplicationsController(bundle: URL(fileURLWithPath: "/Volumes/DiskPulse/DiskPulse.app"),
                                                          original: URL(fileURLWithPath: "/Volumes/DiskPulse/DiskPulse.app"))
                 save(MoveToApplicationsView(controller: mover).environment(\.colorScheme, snapshotScheme),
@@ -310,6 +317,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 save(ManagementView(monitor: monitor).frame(width: 760, height: 720)
                         .environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-management" + suffix))
+                save(ManagementView(monitor: monitor, initialPage: 1).frame(width: 760, height: 720)
+                        .environment(\.colorScheme, scheme),
+                     path.replacingOccurrences(of: ".png", with: "-management-settings" + suffix))
                 save(ContentView(monitor: monitor).environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-panel" + suffix))
                 // Каждый раздел выбранным: счётчики не должны слипаться с соседями.

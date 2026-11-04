@@ -1617,6 +1617,47 @@ dd = xcode_dd(os.path.join(tmp, "DD"), 2 * 3600)
 log = touch(os.path.join(tmp, "logs/build.log"), 2 * 3600)
 evictor().run_pass(4 * GB, None)
 check("законченная задача: DD удалён вытеснителем, логи задачи на месте", not os.path.exists(dd) and os.path.exists(log))
+# Автономная политика применяет только разрешённые части и измеряет место между действиями.
+b, wt = ask_world()
+check("idle cache: сначала есть ручной вопрос", len(dc.scan_live_build_decisions(5 * GB)) == 1)
+write_config(auto_idle_build_cache=True)
+check("idle cache: политика снимает прежний вопрос",
+      dc.scan_live_build_decisions(5 * GB) == [] and not live_asks())
+part = os.path.join(b, "arm64-apple-macosx")
+old_du = dc.du
+
+def measured_du(path, timeout=300):
+    dc.MEASURED_IDENTITIES[dc.canonical(path)] = dc.identity(os.lstat(path))
+    return GB
+
+dc.du = measured_du
+dc.free_bytes = lambda: 5 * GB
+from unittest.mock import patch
+
+reserved = ARMQ.artifact_reserve(os.path.join(part, "debug", "obj.o"))
+world.arm_roots = ARMQ.active_paths()
+with patch.object(dc, "collect", return_value=[]), patch.object(dc, "reap_orphans", return_value=[]):
+    _, results, _, _ = dc.run_clean({}, "watch", "watch", budget=300)
+check("idle cache: agent reservation protects build outputs", not results.get("idle_build_cache")
+      and os.path.isdir(part))
+ARMQ.artifact_release(reserved["id"])
+world.arm_roots = ARMQ.active_paths()
+with patch.object(dc, "collect", return_value=[]), patch.object(dc, "reap_orphans", return_value=[]):
+    _, results, _, _ = dc.run_clean({}, "watch", "watch", budget=300)
+check("idle cache: обычная автоуборка запускает последний этап", results.get("idle_build_cache") == GB)
+check("idle cache: удалены продукты; исходники, пакеты и состояние SwiftPM на месте",
+      not os.path.exists(part) and os.path.isfile(os.path.join(wt, "Sources/main.swift"))
+      and os.path.isdir(os.path.join(b, "checkouts")) and os.path.isfile(os.path.join(b, "workspace-state.json")))
+b, wt = ask_world(build_age=10 * MIN)
+write_config(auto_idle_build_cache=True)
+check("idle cache: свежая сборка пропускается",
+      not list(dc.idle_build_cache_items(dc.Ctx("watch", emergency=True))) and os.path.isdir(b))
+b, wt = ask_world()
+write_config(auto_idle_build_cache=True)
+dc.free_bytes = lambda: 15 * GB
+check("idle cache: при достижении цели оставляет сборку",
+      not list(dc.idle_build_cache_items(dc.Ctx("watch", emergency=True))) and os.path.isdir(b))
+dc.du = old_du
 dc.Live.__init__ = _real_live_init
 
 # Диск не трогали: никакой путь не вышел из песочницы.

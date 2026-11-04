@@ -47,6 +47,10 @@ public final class UpdateController: ObservableObject {
     @Published public private(set) var autoCheck: Bool?
     @Published public private(set) var skippedVersion: String?
     @Published public private(set) var history: [UpdateRecord] = []
+
+    internal func setPhaseForTesting(_ phase: Phase) {
+        self.phase = phase
+    }
     @Published public private(set) var justUpdated: UpdateRecord?
     @Published public private(set) var bannerSnoozed = false
     @Published private var consentDeferredAt: Date?

@@ -51,9 +51,18 @@ struct SettingsView: View {
 
     private var cleanupGroup: some View {
         group(L("Автоуборка")) {
-            row(L("Убирать в фоне"), L("Раз в 5 минут, даже когда DiskPulse закрыт"),
+            row(L("Периодическая уборка"), periodicStatus,
                 Binding(get: { care.status?.auto.installed ?? false },
                         set: { care.setAuto($0) }))
+            divider
+            row(L("Аварийный монитор"), pressureStatus,
+                Binding(get: { care.status?.auto.pressure_loaded ?? false },
+                        set: { care.setPressureMonitor($0) }))
+            divider
+            row(L("Автоочистка сборок"), L("При свободном месте <8 ГБ · только кэш"),
+                Binding(get: { care.status?.auto.idle_build_cache ?? false },
+                        set: { care.setIdleBuildCleanup($0) }))
+                .disabled(care.status?.auto.installed != true)
             divider
             row(L("Глубокая автоочистка"), L("Только при запасе <20 ГБ; потребует пересборки"),
                 Binding(get: { care.status?.auto.deep ?? false }, set: { care.setAutoDeep($0) }))
@@ -62,6 +71,21 @@ struct SettingsView: View {
                 Binding(get: { care.status?.auto.notify ?? true },
                         set: { care.setNotify($0) }))
         }
+    }
+
+    private var periodicStatus: String {
+        guard let auto = care.status?.auto else { return L("Проверяем состояние…") }
+        if auto.installed { return L("Работает · каждые 5 минут") }
+        return auto.configured == true ? L("Настроена, но служба не загружена") : L("Выключена")
+    }
+
+    private var pressureStatus: String {
+        guard let auto = care.status?.auto, let loaded = auto.pressure_loaded else {
+            return L("Проверяем состояние…")
+        }
+        guard loaded else { return L("Служба не запущена") }
+        guard auto.pressure_fresh == true else { return L("Служба загружена · нет свежих данных") }
+        return auto.pressure_active_policy == true ? L("Работает · может очищать кэш") : L("Работает · наблюдение")
     }
 
     private var panelGroup: some View {
@@ -77,7 +101,7 @@ struct SettingsView: View {
                 Spacer()
                 languagePicker
             }
-            .padding(.vertical, 10)
+            .padding(.vertical, 8)
             divider
             row(L("Открывать при входе"), L("DiskPulse появится в строке меню после перезагрузки"),
                 Binding(get: { openAtLogin }, set: { LoginItem.set($0); openAtLogin = LoginItem.isEnabled }))
@@ -106,43 +130,28 @@ struct SettingsView: View {
     }
 
     private var footer: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                footerButtons
-                Spacer(minLength: 12)
-                footerNote
+        HStack(spacing: 12) {
+            Button {
+                NSWorkspace.shared.open(URL(fileURLWithPath: care.reportPath))
+            } label: {
+                Label(L("Открыть отчёт уборки"), systemImage: "doc.text")
             }
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) { footerButtons }
-                footerNote
+            .buttonStyle(PulseButtonStyle(prominent: false, height: 30, expand: false))
+
+            Button {
+                NotificationCenter.default.post(name: Notification.Name("DiskPulse.showWelcome"), object: nil)
+            } label: {
+                Label(L("Показать знакомство"), systemImage: "hand.wave")
             }
-        }
-    }
+            .buttonStyle(PulseButtonStyle(prominent: false, height: 30, expand: false))
 
-    @ViewBuilder private var footerButtons: some View {
-        Button {
-            NSWorkspace.shared.open(URL(fileURLWithPath: care.reportPath))
-        } label: {
-            Label(L("Открыть отчёт уборки"), systemImage: "doc.text")
+            Spacer()
         }
-        .buttonStyle(PulseButtonStyle(prominent: false, height: 28, expand: false))
-
-        Button(L("Показать знакомство")) {
-            NotificationCenter.default.post(name: Notification.Name("DiskPulse.showWelcome"), object: nil)
-        }
-        .buttonStyle(PulseButtonStyle(prominent: false, height: 28, expand: false))
-    }
-
-    private var footerNote: some View {
-        Label(L("Очистка, закрытие вкладок и завершение процессов всегда требуют подтверждения."),
-              systemImage: "lock.shield")
-            .font(.system(size: 11))
-            .foregroundColor(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+        .padding(.top, 4)
     }
 
     private var divider: some View {
-        Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 1)
+        Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
     }
 
     @ViewBuilder private var languagePicker: some View {
@@ -168,16 +177,18 @@ struct SettingsView: View {
     }
 
     private func group<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             Text(title)
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundColor(.primary.opacity(0.85))
-                .padding(.leading, 4)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.secondary)
+                .textCase(.uppercase)
+                .padding(.leading, 2)
             VStack(spacing: 0) { content() }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 2)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .pulseSurface(radius: 14)
+                .background(Color.dpRaised.opacity(scheme == .dark ? 0.45 : 0.5))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
     }
 
@@ -185,12 +196,14 @@ struct SettingsView: View {
         Toggle(isOn: isOn) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(.system(size: 12.5, weight: .medium))
-                Text(hint).font(.system(size: 11)).foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                if !hint.isEmpty {
+                    Text(hint).font(.system(size: 10.5)).foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .toggleStyle(PulseSwitchStyle())
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
     }
 
     private var currentLanguageName: String {

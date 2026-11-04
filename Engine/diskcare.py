@@ -56,6 +56,7 @@ import glob
 import hashlib
 import uuid
 import json
+from itertools import chain
 import os
 import plistlib
 import re
@@ -176,6 +177,7 @@ def load_config():
       agent_sim_prefix        str   имена симуляторов, которые создают агенты
                                     (например "myapp-"); без него удаляются только
                                     симуляторы с id завершённой задачи Claude в имени
+      auto_idle_build_cache   bool  разрешить последний этап очистки кэшей живых сборок (false)
       auto_deep               bool  глубокая автоочистка при <20 ГБ (false)
       emergency_deep          bool  глубокая очистка при аварии <3 ГБ (true)
       guard_gb                число Bash-хук guard не пускает тяжёлые команды ниже (5)
@@ -212,7 +214,7 @@ def load_config():
         if not isinstance(data, dict):
             raise ValueError("config must be an object")
         for key in ("notify", "auto_deep", "emergency_deep", "erase_idle_simulators",
-                    "evict_paused_job_builds"):
+                    "evict_paused_job_builds", "auto_idle_build_cache"):
             if key in data and not isinstance(data[key], bool):
                 raise ValueError("invalid boolean")
         for key in ("protect", "orphan_patterns"):
@@ -314,6 +316,7 @@ DEV_ROOTS = [os.path.realpath(os.path.expanduser(p)) for p in
              (os.environ.get("DISKCARE_DEV_ROOTS") or H("Developer")).split(os.pathsep) if p]
 
 THRESHOLD_GB = 20      # ниже — deep, если разрешён auto_deep
+IDLE_BUILD_START_GB = 8
 EMERGENCY_GB = 3       # ниже — audit советует --emergency
 
 TERMINAL_STATES = {
@@ -5878,6 +5881,7 @@ REPORT = os.path.join(STATE_DIR, "report.md")
 LOCK = os.path.join(STATE_DIR, "lock")
 AGENT_LABEL = "local.diskpulse.diskcare"   # тот же, что в schedule.sh
 AGENT_PLIST = H(f"Library/LaunchAgents/{AGENT_LABEL}.plist")
+PRESSURE_LABEL = "local.diskpulse.pressure"
 
 WATCH_OK_GB = 30              # выше и место не тает — «ok»
 WATCH_HORIZON_H = 1.0         # чистить заранее, если до EMERGENCY_GB меньше часа
@@ -6444,6 +6448,10 @@ def decide(state, level, free, eta_h, now, rate=None, mem=None):
         if since >= urgent_wait:
             return "emergency", f"до {EMERGENCY_GB} ГБ ~{max(1, round(eta_h * 60))} мин — аварийная чистка заранее"
         return None, f"обвал, до аварии ~{max(1, round(eta_h * 60))} мин; прошлая чистка {age(since)} назад"
+    if CFG.get("auto_idle_build_cache") is True and free is not None and free < IDLE_BUILD_START_GB * GB:
+        if since >= urgent_wait:
+            return "clean", f"свободно {fmt(free)} — меньше {IDLE_BUILD_START_GB} ГБ"
+        return None, f"мало места, прошлая чистка {age(since)} назад"
     fast = rate is not None and rate <= -FAST_MELT
     blocked = blocked_summary(state.get("last_clean"), now) is not None
     if level in ("low", "refilling"):
@@ -6660,6 +6668,29 @@ def maybe_notify(state, level, head, now):
         state["notified"] = {"ts": int(now), "level": level}
 
 
+def maintenance_status(cfg, now):
+    domain = f"gui/{os.getuid()}"
+
+    def loaded(label):
+        return run(["/bin/launchctl", "print", f"{domain}/{label}"], timeout=2) is not None
+
+    monitor = loaded(PRESSURE_LABEL)
+    pressure = pressure_section(now) if monitor else None
+    return {
+        "installed": loaded(AGENT_LABEL),
+        "configured": os.path.exists(AGENT_PLIST),
+        "interval_s": 300,
+        "notify": cfg.get("notify", True),
+        "deep": cfg.get("auto_deep", False),
+        "emergency_deep": cfg.get("emergency_deep", True),
+        "idle_build_cache": cfg.get("auto_idle_build_cache", False),
+        "pressure_loaded": monitor,
+        "pressure_fresh": bool(pressure and not pressure["stale"]),
+        "pressure_active_policy": any(heuristic_mode(key, cfg) == "on"
+                                      for key in ("pressure_evict", "pressure_crisis")),
+    }
+
+
 def write_status(state, free, rate, level, eta_h, act, note=None, running=None, persist=True):
     now = time.time()
     cfg = config()
@@ -6667,11 +6698,11 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None, 
         total = shutil.disk_usage(DATA_VOLUME if os.path.isdir(DATA_VOLUME) else HOME).total
     except OSError:
         total = None
-    agent = os.path.exists(AGENT_PLIST)
+    auto = maintenance_status(cfg, now)
     disc = live_discovery(state.get("discovery"))
     last = state.get("last_clean")
     blocked = blocked_summary(last, now)
-    head = headline(level, free, rate, act, auto=agent, disc=disc, blocked=blocked)
+    head = headline(level, free, rate, act, auto=auto["installed"], disc=disc, blocked=blocked)
     mem = memory_section()
     offers = fresh_offers(state, now)
     tips = advice(level, act, rate, disc=disc, blocked=blocked, offers=offers, mem=mem)
@@ -6698,9 +6729,7 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None, 
         "offers": offers,
         "history": state.get("history", [])[-10:],
         "cooldown_s": state.get("cooldown", CLEAN_COOLDOWN),
-        "auto": {"installed": agent, "interval_s": 300, "notify": cfg.get("notify", True),
-                 "deep": cfg.get("auto_deep", False),
-                 "emergency_deep": cfg.get("emergency_deep", True)},
+        "auto": auto,
         "unaccounted": disc if disc and time.time() - disc.get("ts", 0) <= 12 * HOUR else None,
         "memory": mem,
         "throttle": _throttle_status(cfg),
@@ -6898,8 +6927,47 @@ def status_snapshot():
             lock.release()
     cached = _read_json(STATUS, {})
     if cached.get("headline") and isinstance(cached.get("activity"), dict):
+        cached["auto"] = maintenance_status(config(), time.time())
         return cached
     return refresh_status(load_state(), persist=False)
+
+
+def idle_build_cache_items(ctx):
+    """Последний этап автоуборки: только пересобираемые части SwiftPM и Xcode."""
+    import pressure
+
+    declined = load_decisions()["declined"]
+    live = guard_live(fresh=True)
+    candidates = []
+    for cand, data, why in pressure.ask_candidates(_ModuleView(), live, time.time()):
+        if ctx.out_of_time():
+            break
+        if (why or cand.kind not in ("checkout_build", "worktree_build", "derived")
+                or any(job["id"] in PIN_JOBS for job in data["owner"]["jobs"])):
+            continue
+        if pressure.declined_reason(_ModuleView(), cand, declined, time.time()):
+            continue
+        paths = [p for p in tmp_build_parts(cand.root)
+                 if os.path.basename(p) not in ("plugins", "Logs") and not os.path.islink(p)
+                 and permitted(p) and second_key(p)]
+        size = sum(du(p) for p in paths)
+        if size >= ASK_MIN and all(canonical(p) in MEASURED_IDENTITIES for p in paths):
+            candidates.append((data["idle"], size, cand, paths))
+
+    def clean(cand, paths):
+        why = pressure.ask_recheck(_ModuleView(), cand)
+        if why:
+            raise Skipped(why)
+        remove_each(ctx, paths)
+
+    target = pressure.target_from(CFG) * GB
+    for idle, size, cand, paths in sorted(candidates, key=lambda row: (-row[0], -row[1])):
+        free = free_bytes()
+        if free is None or free >= target:
+            break
+        yield Item("idle_build_cache", "safe",
+                   f"кэш сборки {short(cand.root)} — не менялся {age(idle)}, пересоберётся",
+                   size, lambda c=cand, p=paths: clean(c, p), target=cand.root, key=cand.root)
 
 
 def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
@@ -6950,6 +7018,17 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
         for k in killed:
             print(f"  ✓ завершён сирота pid {k['pid']} ({k['why']}, {age(k['age_s'])}): {k['cmd'][:90]}")
     free_after = free_bytes()
+    if (mode == "watch" and only is None and skip is None and reap
+            and CFG.get("auto_idle_build_cache") is True and not ctx.failed
+            and not ctx.out_of_time() and free_after is not None and free_after < IDLE_BUILD_START_GB * GB):
+        completed = ctx.completed_items
+        # Сначала собираем первый пункт: apply_items проверяет правила при непустом списке.
+        items = iter(idle_build_cache_items(ctx))
+        first = next(items, None)
+        if first is not None:
+            results.update(apply_items(ctx, chain((first,), items), quiet=quiet))
+            ctx.completed_items += completed
+            free_after = free_bytes()
     log_run(ctx, results, free_after)
     rec = record_clean(state, ctx, results, free_after, trigger, killed)
     if mode == "clean" and free_after is not None and free_after < THRESHOLD_GB * GB:
@@ -6958,7 +7037,7 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
         except Exception:
             pass   # предложение человеку не должно ронять чистку
     status = refresh_status(state, procs=ctx.live.procs, jobs=ctx.jobs)
-    if trigger not in ("decision", "session"):
+    if trigger not in ("decision", "session") and not (mode == "watch" and CFG.get("auto_idle_build_cache") is True):
         maybe_notify_blocked(state, rec, time.time())
     if not quiet and rec.get("blocked_bytes", 0) >= USELESS_FREED:
         print(f"\nЗаблокировано проверками: {fmt(rec['blocked_bytes'])} (это не «мусора нет»):")
@@ -7124,11 +7203,21 @@ def _decision_entry(it, path, ident, prev, now):
     return entry, same
 
 
+def clear_live_build_questions():
+    if any(x.get("sweep") == "live_build_ask" for x in load_decisions()["pending"]):
+        def clear(fresh):
+            fresh["pending"] = [x for x in fresh["pending"] if x.get("sweep") != "live_build_ask"]
+        update_decisions(clear)
+
+
 def scan_live_build_decisions(free, crisis=False, now=None, ctx=None):
     """Сборки живых владельцев → вопросы человеку (heuristics.ask_live_builds). Зовёт постоянный
     процесс pressure.py ниже 8 ГБ или в кризисе, не чаще раза в 5 мин. Только читает и пишет
     decisions.json: удаляет лишь `decide --approve`. shadow — только строка в журнал shadow."""
     now = now or time.time()
+    if config().get("auto_idle_build_cache") is True:
+        clear_live_build_questions()
+        return []
     mode = heuristic_mode("ask_live_builds", config())
     if mode == "off":
         return []
@@ -9494,7 +9583,8 @@ def maybe_discover(state, level, now, force=False):
     disc = discover(budget=20, prev=state.get("discovery")) if due else None
     if disc is not None:
         state["discovery"] = disc
-    pending = disc and pending_decision(disc)
+    autonomous = CFG.get("auto_idle_build_cache") is True
+    pending = disc and pending_decision(disc) if not autonomous else None
     if pending and level in ("low", "refilling", "critical") and config().get("notify", True):
         sent = state.get("discovery_notified") or {}
         if sent.get("path") != pending[1] or now - sent.get("ts", 0) >= DISCOVER_NOTIFY_EVERY:
@@ -9504,7 +9594,7 @@ def maybe_discover(state, level, now, force=False):
             state["discovery_notified"] = {"ts": int(now), "path": pending[1]}
     offers = fresh_offers(state, now)
     total = sum(o["bytes"] for o in (offers or {}).get("items", []))
-    if offers and total >= 2 * GB and level in ("low", "refilling", "critical") and config().get("notify", True):
+    if not autonomous and offers and total >= 2 * GB and level in ("low", "refilling", "critical") and config().get("notify", True):
         sent = state.get("offers_notified") or {}
         if now - sent.get("ts", 0) >= DISCOVER_NOTIFY_EVERY:
             top = ", ".join(f"{o['label']} {fmt(o['bytes'])}" for o in offers["items"][:3])
@@ -9518,7 +9608,7 @@ def maybe_discover(state, level, now, force=False):
             new = scan_decisions(free_bytes(), now)
         except Exception:
             pass   # поиск решений не должен ронять тик
-    if new and not decisions_ui_alive() and config().get("notify", True):
+    if not autonomous and new and not decisions_ui_alive() and config().get("notify", True):
         notify("Диск: нужно ваше решение",
                f"{new[0]['title']} {new[0].get('session_title') or new[0]['short']} — {fmt(new[0]['bytes'])}."
                f" Ответить: DiskPulse → «Глубже…» или `diskcare.py decisions`.")
@@ -10551,6 +10641,8 @@ def watch():
     lock = Lock()
     if not lock.acquire():
         return   # чистит кто-то другой; его статус и так свежий
+    if CFG.get("auto_idle_build_cache") is True:
+        clear_live_build_questions()
     state = load_state()   # только под блокировкой: иначе читаем состояние до чужой записи
     now = time.time()
     free = free_bytes()
@@ -10572,6 +10664,8 @@ def watch():
             shadow_log("memory_link", now, would=alt_mode, actual=mode, why=alt_why,
                        free_bytes=free, memory=(mem or {}).get("level"))
     if mode is None:
+        if free is not None and free >= IDLE_BUILD_START_GB * GB:
+            state.pop("idle_build_help", None)
         maybe_discover(state, level, now)   # статус ниже подхватит находку
         try:
             maybe_warm_plan(state, level, now)
@@ -10594,6 +10688,15 @@ def watch():
         state, trigger, "watch", deep=soon_deep, emergency=(mode == "emergency"), budget=budget)
     print(f"  {fmt(status['last_clean']['free_before'])} → {fmt(free_after)}, "
           f"найдено {fmt(sum(results.values()))}; уровень {status['level']}", flush=True)
+    if CFG.get("auto_idle_build_cache") is True and free_after is not None:
+        if free_after >= IDLE_BUILD_START_GB * GB:
+            state.pop("idle_build_help", None)
+        elif not state.get("idle_build_help") and CFG.get("notify", True):
+            notify("Диск: нужно ваше решение",
+                   f"После автоуборки свободно {fmt(free_after)}. До запаса в {IDLE_BUILD_START_GB} ГБ не хватает "
+                   f"{fmt(IDLE_BUILD_START_GB * GB - free_after)}. Откройте DiskPulse → «Глубже…», чтобы проверить оставшиеся варианты.")
+            state["idle_build_help"] = True
+        save_state(state)
     disc = maybe_discover(state, status["level"], time.time(), force=(mode == "routine"))
     if mode in ("routine", "clean"):
         try:
@@ -12115,6 +12218,7 @@ def main():
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--cache-path", action="append", default=None)
     ap.add_argument("--auto-deep", choices=["on", "off"])
+    ap.add_argument("--auto-idle-build-cache", choices=["on", "off"])
     ap.add_argument("--notify", choices=["on", "off"])
     ap.add_argument("--pin", help="configure: закрепить путь или id задачи (не трогать никогда)")
     ap.add_argument("--unpin", help="configure: снять закрепление")
@@ -12318,25 +12422,32 @@ def main():
             print("Чистка уже идёт (launchd, DiskPulse или хук сессии) — статус: diskcare.py status")
         return
     if args.cmd == "configure":
-        assert_config()
-        if args.auto_deep is None and args.notify is None and not args.pin and not args.unpin:
-            ap.error("configure needs --auto-deep, --notify, --pin or --unpin")
-        cfg = dict(CFG)
-        if args.auto_deep is not None: cfg["auto_deep"] = args.auto_deep == "on"
-        if args.notify is not None: cfg["notify"] = args.notify == "on"
-        pins = list(cfg.get("pin") or [])
-        if args.pin:
-            if pin_kind(args.pin)[0] is None:
-                raise Refused("pin: нужен абсолютный путь (или ~/...) либо id задачи")
-            if args.pin.strip() not in pins:
-                pins.append(args.pin.strip())
-        if args.unpin:
-            pins = [p for p in pins if p != args.unpin.strip()]
-        if args.pin or args.unpin:
-            cfg["pin"] = pins
-        if not _write_atomic(CONFIG, json.dumps(cfg, ensure_ascii=False)):
-            raise Refused("Не удалось сохранить настройки")
-        print(json.dumps(refresh_status(load_state()), ensure_ascii=False))
+        if args.auto_deep is None and args.auto_idle_build_cache is None and args.notify is None and not args.pin and not args.unpin:
+            ap.error("configure needs --auto-deep, --auto-idle-build-cache, --notify, --pin or --unpin")
+        lock = _flock(os.path.join(STATE_DIR, "config.lock"), blocking=True)
+        if lock is None:
+            raise Refused("Не удалось заблокировать настройки")
+        with lock:
+            cfg = load_config()
+            if cfg.get("invalid"):
+                raise Refused("Настройки повреждены")
+            for key in ("auto_deep", "auto_idle_build_cache", "notify"):
+                value = getattr(args, key)
+                if value is not None:
+                    cfg[key] = value == "on"
+            if args.pin or args.unpin:
+                pins = list(cfg.get("pin") or [])
+                if args.pin:
+                    if pin_kind(args.pin)[0] is None:
+                        raise Refused("pin: нужен абсолютный путь (или ~/...) либо id задачи")
+                    if args.pin.strip() not in pins:
+                        pins.append(args.pin.strip())
+                if args.unpin:
+                    pins = [p for p in pins if p != args.unpin.strip()]
+                cfg["pin"] = pins
+            if not _write_atomic(CONFIG, json.dumps(cfg, ensure_ascii=False)):
+                raise Refused("Не удалось сохранить настройки")
+        print(json.dumps(status_snapshot(), ensure_ascii=False))
         return
     if args.cmd == "terminate":
         if args.pid is None or not args.identity:
