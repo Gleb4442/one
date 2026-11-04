@@ -47,5 +47,19 @@ with tempfile.TemporaryDirectory(prefix="diskpulse-privacy-") as folder:
     (sources / "UpdateCore.swift").write_text("let s = URLSession.shared\n")
     refused = subprocess.run([sys.executable, str(checker)], cwd=folder, capture_output=True)
     assert refused.returncode == 1 and b"UpdateCore.swift" in refused.stdout, "network elsewhere must fail"
+    (sources / "UpdateCore.swift").unlink()
+
+    # Upstream awareness: only unpushed commits are evaluated against author privacy
+    git("remote", "add", "origin", "http://example.com/repo.git")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("branch", "--set-upstream-to=origin/main", "main")
+    (root / "unpushed.txt").write_text("unpushed safe")
+    git("add", "."); git("commit", "-qm", "safe unpushed commit", email=neutral)
+    unpushed_safe = subprocess.run([sys.executable, str(checker), "--authors"], cwd=folder, capture_output=True)
+    assert unpushed_safe.returncode == 0, "safe unpushed commit must pass even if upstream had synthetic merge"
+    (root / "unpushed2.txt").write_text("unpushed unsafe")
+    git("add", "."); git("commit", "-qm", "unsafe unpushed commit", email=private)
+    unpushed_unsafe = subprocess.run([sys.executable, str(checker), "--authors"], cwd=folder, capture_output=True)
+    assert unpushed_unsafe.returncode == 1, "unsafe unpushed commit must be rejected"
 print("PASS network allow-list (updater transport only)")
 print("PASS default author protection, PR revision selection, and merged-tree file protection")

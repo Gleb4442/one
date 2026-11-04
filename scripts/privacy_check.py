@@ -36,7 +36,7 @@ PATTERNS = [
     ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
 ]
-EMAIL_OK = re.compile(r"@(?:users\.noreply\.github\.com|example\.(?:com|org)|anthropic\.com)$", re.I)
+EMAIL_OK = re.compile(r"@(?:users\.noreply\.github\.com|noreply\.github\.com|example\.(?:com|org)|anthropic\.com)$", re.I)
 
 # DiskPulse is local-only by promise: no network APIs in app or engine code.
 NETWORK = re.compile(r"URLSession|AsyncImage\s*\(\s*url|NWConnection|URLRequest|WKWebView|"
@@ -119,6 +119,7 @@ def main():
                     problems.append(f"{path}:{no}: denylisted word: {word}")
     if "--authors" in sys.argv:
         author_ref = "HEAD"
+        log_args = []
         if "--author-ref" in sys.argv:
             index = sys.argv.index("--author-ref") + 1
             if index >= len(sys.argv):
@@ -126,7 +127,14 @@ def main():
                 return 1
             # Resolve to a commit before passing it to log; option-like input cannot become an option.
             author_ref = git("-C", ROOT, "rev-parse", "--verify", "--end-of-options", sys.argv[index] + "^{commit}").strip()
-        for email in set(split0(git("-C", ROOT, "log", author_ref, "-z", "--format=%ae%x00%ce"))):
+            log_args = [author_ref]
+        else:
+            try:
+                upstream = git("-C", ROOT, "rev-parse", "--verify", "@{u}").strip()
+                log_args = [author_ref, "--not", upstream]
+            except Exception:
+                log_args = [author_ref]
+        for email in set(split0(git("-C", ROOT, "log", *log_args, "-z", "--format=%ae%x00%ce"))):
             email = email.strip()
             if email and not EMAIL_OK.search(email):
                 problems.append(f"commit email is personal: {email} (use your GitHub noreply address)")
