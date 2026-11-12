@@ -1557,7 +1557,7 @@ def _shellquote(s):
 # heuristics.arm_disk_queue (engine config.json): off / shadow (default: writes what it would
 # decide, delays nothing) / on.
 
-DISK_DEFAULTS = {"floor_gb": 8, "backfill": "shadow", "cleanup": "shadow", "park_ttl_s": 900, "margin": 1.25, "min_need_gb": 0.3,
+DISK_DEFAULTS = {"floor_gb": 8, "floor_idle_gb": 6, "backfill": "shadow", "cleanup": "shadow", "park_ttl_s": 900, "margin": 1.25, "min_need_gb": 0.3,
                  # Without history: about the p90–max of 578 finished tasks on the development
                  # Mac (swift test p90 1.5, max 7.4 GB; xcodebuild p90 1.8, max 5.4 GB). A build in
                  # a folder with no build output yet is taken at this value or more.
@@ -1717,18 +1717,25 @@ def disk_order(cfg, all_tickets, now):
 
 
 def disk_gate(cfg, ticket, all_tickets, obs, now, free=None):
-    """Green only if free − reserves − what those ahead need − own need stays above the floor.
-    Those ahead are held for, so someone behind can pass only when it does not delay them.
+    """Green only if free − reserves − what the head of the line needs − own need stays above the floor.
+    Only the head is held for (13.11): summing every waiter ahead asked the fourth in line for
+    floor + 3 × 3 GB + its own, so on a Mac hovering at 9–12 GB free nothing ever started and the
+    queue stood for hours with no build running. The head still cannot be overtaken by anyone who
+    would delay it, and each waiter becomes the head in its turn (aging).
+    With no build running or reserved, the lower idle floor applies: a lone build may start.
     Missing measurements and errors deny admission in enforced mode."""
     try:
         floor = float(disk_cfg(cfg)["floor_gb"]) * GB
+        idle_floor = float(disk_cfg(cfg).get("floor_idle_gb", disk_cfg(cfg)["floor_gb"])) * GB
         free = _free_now() if free is None else free
         order = disk_order(cfg, all_tickets, now)
         ids = [t["id"] for t in order]
         pos = ids.index(ticket["id"]) + 1 if ticket["id"] in ids else len(ids) + 1
         ahead = order[:pos - 1]
-        ahead_need = sum(int(t.get("need") or 0) for t in ahead)
+        ahead_need = int(ahead[0].get("need") or 0) if ahead else 0
         res_items, res = reserves(cfg, now, obs)
+        if not res and not ahead:
+            floor = min(floor, idle_floor)
         need = int(ticket.get("need") or 0)
         out = {"position": pos, "waiting": len(order), "free": free, "reserves": res, "need": need,
                "ahead_need": ahead_need, "floor": int(floor), "need_why": ticket.get("need_why"),
@@ -1743,7 +1750,7 @@ def disk_gate(cfg, ticket, all_tickets, obs, now, free=None):
         if res:
             parts.append(f"идущие сборки держат {_gb(res)}")
         if ahead_need:
-            parts.append(f"впереди стоящим нужно {_gb(ahead_need)}")
+            parts.append(f"первому в очереди нужно {_gb(ahead_need)}")
         parts.append(f"вам нужно ~{_gb(need)}")
         parts.append(f"пол {_gb(floor)}")
         return dict(out, light=RED, reason=", ".join(parts))

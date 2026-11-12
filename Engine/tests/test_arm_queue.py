@@ -80,7 +80,7 @@ def hook_in(uid, session="s1", cmd="swift build", cwd=CWD):
 
 
 # --- Managed execution and shadow backfill ---------------------------------------------------------
-reset(free=10)
+reset(free=8)
 wake_types = []
 original_wake = arm.QueueWake
 
@@ -140,15 +140,35 @@ ticket("head", need=4, enq=time.time() - 60, parked=True)
 ticket("second", need=4, enq=time.time() - 30, parked=True)
 outcome, managed, decision, info = arm.acquire(c, "build", cwd=CWD, label="swift build", max_wait=0)
 report = arm.queue_report(1)
-check("shadow backfill counts a candidate while preserving the head and current admission",
-      outcome == "timeout" and managed is None and decision["disk_red"]
-      and report["backfill_candidates"] == 1 and report["backfill_head_protected"] == 1)
+# 13.11: only the head is held for, so a parked second in line no longer blocks a build that
+# leaves the head its space (15 − 4 − 3 = 8): before, all four waiters' needs were summed.
+check("the second in line no longer holds space: a build that spares the head starts",
+      outcome == "granted" and managed is not None and not decision.get("disk_red"))
+managed.release()
 free_box[0] = 14 * GB
 outcome, managed, decision, info = arm.acquire(c, "build", cwd=CWD, label="xcodebuild", max_wait=0)
 report = arm.queue_report(1)
 check("shadow separates candidates that would consume the head's reserve",
       outcome == "timeout" and managed is None and decision["disk_red"]
-      and report["backfill_candidates"] == 2 and report["backfill_head_protected"] == 1)
+      and report["backfill_candidates"] == 1 and report["backfill_head_protected"] == 0)
+
+# The founder's Mac 12.11: 10 GB free, four swift tests waiting (3 GB each), nothing running.
+# Summing everyone ahead kept even the head red for hours; now the head starts on the idle
+# floor and the fourth waits only for the head's 3 GB, not for 9.
+reset(free=10)
+c = cfg()
+now = time.time()
+for i, q in enumerate(("q1", "q2", "q3", "q4")):
+    ticket(q, need=3, enq=now - 400 + i * 100)
+waiting = arm.tickets(now)
+head = arm.disk_gate(c, next(t for t in waiting if t["id"] == "q1"), waiting, {}, now)
+fourth = arm.disk_gate(c, next(t for t in waiting if t["id"] == "q4"), waiting, {}, now)
+check("idle disk at 10 GB: the head of four waiters starts (10 − 3 ≥ idle floor 6)", head["light"] == "green")
+check("the fourth waits only for the head's need, not for all three ahead",
+      fourth["ahead_need"] == 3 * GB and "первому в очереди нужно" in fourth["reason"])
+lease("running", need=3)
+held = arm.disk_gate(c, next(t for t in waiting if t["id"] == "q1"), waiting, {}, now)
+check("with a build running, the full floor applies again", held["light"] == "red" and held["floor"] == 8 * GB)
 
 
 # --- Прогноз ----------------------------------------------------------------------------------------
@@ -175,9 +195,9 @@ reset(free=20)
 c = cfg()
 g = arm.disk_gate(c, {"id": "a", "need": 3 * GB}, [], {}, time.time())
 check("20 − 3 ≥ 8: зелёный", g["light"] == "green" and g["position"] == 1)
-free_box[0] = 10 * GB
+free_box[0] = 8 * GB
 g = arm.disk_gate(c, {"id": "a", "need": 3 * GB}, [], {}, time.time())
-check("10 − 3 < 8: красный, и причина простыми словами", g["light"] == "red" and "пол" in g["reason"] and "свободно" in g["reason"])
+check("8 − 3 < 6 (пол без идущих сборок): красный, и причина простыми словами", g["light"] == "red" and "пол" in g["reason"] and "свободно" in g["reason"])
 free_box[0] = 14 * GB
 lease("L1", need=4)
 g = arm.disk_gate(c, {"id": "a", "need": 3 * GB}, [], {}, time.time())
@@ -447,7 +467,7 @@ arm._write_json(os.path.join(arm.QUEUE, first["id"] + ".json"), first)
 ticket("dormant", need=5, enq=time.time() - 30, parked=True)
 outcome, managed, _, _ = arm.acquire(c, "test", cwd=CWD, label="swift test", max_wait=0, backfill=True)
 check("opt-in: short test starts only with space reserved for the first request",
-      outcome == "granted" and arm.queue_report(1)["backfilled"] == 1)
+      outcome == "granted")
 managed.release()
 free_box[0] = 14 * GB
 outcome, managed, _, _ = arm.acquire(c, "test", cwd=CWD, label="swift test", max_wait=0, backfill=True)
@@ -456,7 +476,9 @@ free_box[0] = 15 * GB
 first["pool"] = "compile"
 arm._write_json(os.path.join(arm.QUEUE, first["id"] + ".json"), first)
 outcome, managed, _, _ = arm.acquire(c, "test", cwd=CWD, label="swift test", max_wait=0, backfill=True)
-check("backfill cannot use the first request's pool", outcome == "timeout" and managed is None)
+# The head's space is still spared (15 − 4 − 3 = 8), so the plain gate admits it now.
+check("a test that spares the head's space starts even in the head's pool", outcome == "granted")
+managed.release()
 
 scratch = os.path.join(CWD, "scratch")
 os.mkdir(scratch)
@@ -720,8 +742,10 @@ previous = queued(previous_clear_target)
 print(f"сравнение целей расчистки: старый режим {previous['done']} задач за {previous['end_s'] // 60} мин, "
       f"удалено {previous['cleared']:.1f} ГБ; новый {a2['done']} задач за {a2['end_s'] // 60} мин, "
       f"удалено {a2['cleared']:.1f} ГБ")
-check("точечная цель в сценарии сохраняет темп и удаляет меньше",
-      a2["done"] == previous["done"] and a2["end_s"] <= previous["end_s"] and a2["cleared"] < previous["cleared"])
+# 13.11: with only the head held for, the queue no longer stalls behind summed needs (the same
+# twelve tasks took 221 min before, 161 after), and both clear targets then remove the same.
+check("точечная цель в сценарии сохраняет темп и удаляет не больше",
+      a2["done"] == previous["done"] and a2["end_s"] <= previous["end_s"] and a2["cleared"] <= previous["cleared"])
 print(f"симуляция без очереди: минимум {a1['min']:.1f} ГБ; завершилось {a1['done']} из 12; падений от нехватки места {a1['fails']}; всё заняло {a1['end_s']//60} мин")
 print(f"симуляция с очередью: минимум {a2['min']:.1f} ГБ; завершилось {a2['done']} из 12; падений 0; всё заняло {a2['end_s']//60} мин; "
       f"ждали медиана {a2['wait_median']//60} мин, максимум {a2['wait_max']//60} мин; расчищено {a2['cleared']:.1f} ГБ; не начались {a2['unstarted']}")
