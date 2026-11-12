@@ -1335,6 +1335,209 @@ def git_head(cwd):
     return head if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) else None
 
 
+# --- Hung builds (13.11) -----------------------------------------------------------------------------
+# A build that hangs holds a pool slot, and the agent who started it sits blocked in its tool call:
+# nothing can be said to it until the command returns. So the wrapper is the one place that can act.
+# Hung = far longer than this label usually takes AND its process tree has spent no CPU for a while.
+# If others are queued, the wrapper warns, waits a grace period, then stops the command and leaves a
+# plain explanation in its output; the agent's tool call returns and it reads why. If nobody waits,
+# it only warns. heuristics in arm.json → watchdog.mode: off / shadow (warn only) / on.
+WATCHDOG_DEFAULTS = {"mode": "on", "factor": 3, "min_s": 900, "no_history_s": 1800, "idle_s": 300,
+                     "idle_cpu_s": 2.0, "grace_s": 90, "tick_s": 20, "history_days": 30, "min_samples": 5}
+
+
+def watchdog_cfg(cfg):
+    return _merge(WATCHDOG_DEFAULTS, (cfg or {}).get("watchdog") or {})
+
+
+def typical_run_s(label, now=None, days=30, min_samples=5):
+    """p90 of how long this label ran when it finished on its own; None without enough history."""
+    now = now or time.time()
+    runs = sorted(float(t["run_s"]) for t in read_tasks(now - days * 86400)
+                  if t.get("label") == label and t.get("outcome") in ("ok", "fail") and (t.get("run_s") or 0) > 0)
+    if len(runs) < min_samples:
+        return None
+    return runs[min(len(runs) - 1, int(len(runs) * 0.9))]
+
+
+def parse_cputime(text):
+    """ps TIME: [[dd-]hh:]mm:ss[.xx] → seconds."""
+    text = text.strip()
+    days = 0
+    if "-" in text:
+        d, text = text.split("-", 1)
+        days = int(d)
+    parts = [float(x) for x in text.split(":")]
+    secs = 0.0
+    for x in parts:
+        secs = secs * 60 + x
+    return days * 86400 + secs
+
+
+def tree_cpu_s(root):
+    """CPU seconds spent by a process and all its descendants, or None."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,time="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    kids, cpu = {}, {}
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) < 3:
+            continue
+        try:
+            pid, ppid = int(f[0]), int(f[1])
+            cpu[pid] = parse_cputime(f[2])
+        except ValueError:
+            continue
+        kids.setdefault(ppid, []).append(pid)
+    if root not in cpu:
+        return None
+    total, stack = 0.0, [root]
+    while stack:
+        pid = stack.pop()
+        total += cpu.get(pid, 0.0)
+        stack.extend(kids.get(pid, []))
+    return total
+
+
+def tree_pids(root):
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return [root]
+    kids = {}
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) == 2 and f[0].isdigit() and f[1].isdigit():
+            kids.setdefault(int(f[1]), []).append(int(f[0]))
+    seen, stack = [], [root]
+    while stack:
+        pid = stack.pop()
+        seen.append(pid)
+        stack.extend(kids.get(pid, []))
+    return seen
+
+
+def hang_limit_s(wd, typical):
+    return max(wd["min_s"], wd["factor"] * typical) if typical else max(wd["min_s"], wd["no_history_s"])
+
+
+def hang_verdict(wd, elapsed, typical, samples, waiting):
+    """None, "warn" (looks hung, nobody waits or shadow mode) or "stop".
+    samples: [(t, cpu_s)] oldest first, the last one now."""
+    if wd["mode"] == "off" or elapsed < hang_limit_s(wd, typical) or len(samples) < 2:
+        return None
+    now_t, now_cpu = samples[-1]
+    window = [s for s in samples if now_t - s[0] >= wd["idle_s"]]
+    if not window:
+        return None   # not watched long enough to call it idle
+    then_t, then_cpu = window[-1]
+    if now_cpu - then_cpu > wd["idle_cpu_s"]:
+        return None
+    return "stop" if waiting and wd["mode"] == "on" else "warn"
+
+
+def _minutes(s):
+    return f"{max(1, round(s / 60))} мин"
+
+
+class HangWatch:
+    """Watches one managed command from the wrapper. Never touches anything but that command's tree."""
+
+    def __init__(self, cfg, child, label, t_start, quiet=False, clock=time.time, cpu=tree_cpu_s,
+                 waiting=None, say=None):
+        self.wd = watchdog_cfg(cfg)
+        self.child, self.label, self.t_start, self.quiet = child, label, t_start, quiet
+        self.clock, self.cpu = clock, cpu
+        self.waiting = waiting or (lambda: len(disk_order(cfg, tickets(self.clock()), self.clock())))
+        self.say = say or _say
+        self.typical = typical_run_s(label, days=self.wd["history_days"], min_samples=self.wd["min_samples"])
+        self.samples, self.warned_at, self.stopped = [], None, False
+        self.stop_event = threading.Event()
+        self.thread = None
+
+    def tick(self):
+        """One check; returns the verdict acted on."""
+        now = self.clock()
+        cpu = self.cpu(self.child.pid)
+        if cpu is None:
+            return None
+        self.samples.append((now, cpu))
+        # Keep the newest sample at least idle_s old (the comparison point) and everything after it.
+        older = [i for i, s in enumerate(self.samples) if now - s[0] >= self.wd["idle_s"]]
+        if older:
+            self.samples = self.samples[older[-1]:]
+        elapsed = now - self.t_start
+        waiting = self.waiting()
+        verdict = hang_verdict(self.wd, elapsed, self.typical, self.samples, waiting)
+        if verdict is None:
+            self.warned_at = None
+            return None
+        usual = f"обычно ~{_minutes(self.typical)}" if self.typical else "истории ещё нет"
+        idle = _minutes(self.wd["idle_s"])
+        if self.warned_at is None:
+            self.warned_at = now
+            queue_log({"event": "hang_suspected", "label": self.label, "elapsed_s": int(elapsed),
+                       "typical_s": self.typical, "waiting": waiting, "verdict": verdict})
+            tail = (f"в очереди ждут {waiting}; если за {int(self.wd['grace_s'])} с ничего не изменится, ARM её прервёт"
+                    if verdict == "stop" else "никто не ждёт, ARM её не трогает")
+            self.say(f"«{self.label}» идёт {_minutes(elapsed)} ({usual}) и {idle} не тратит процессор — "
+                     f"похоже, зависла; {tail}.")
+            return verdict
+        if verdict == "stop" and now - self.warned_at >= self.wd["grace_s"] and not self.stopped:
+            self.stopped = True
+            queue_log({"event": "hang_stopped", "label": self.label, "elapsed_s": int(elapsed),
+                       "typical_s": self.typical, "waiting": waiting})
+            self.terminate()
+        return verdict
+
+    def terminate(self):
+        pids = tree_pids(self.child.pid)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            for pid in reversed(pids):
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and self.child.poll() is None:
+                time.sleep(0.5)
+            if self.child.poll() is not None:
+                return
+
+    def report(self, elapsed):
+        usual = f"обычно такая команда идёт ~{_minutes(self.typical)}" if self.typical else "истории у этой команды ещё нет"
+        return (f"ARM прервал «{self.label}»: она шла {_minutes(elapsed)} ({usual}), {_minutes(self.wd['idle_s'])} "
+                f"не тратила процессор и держала место в очереди, где ждали другие сборки. Скорее всего, завис тест "
+                f"или процесс ждёт ввода. Посмотри вывод выше: на каком тесте или шаге встало; почини причину и "
+                f"запусти снова. Повторить как есть без проверки — скорее всего, зависнет опять.")
+
+    def start(self):
+        if self.wd["mode"] == "off":
+            return
+
+        def loop():
+            while not self.stop_event.wait(self.wd["tick_s"]):
+                if self.child.poll() is not None:
+                    return
+                try:
+                    self.tick()
+                except Exception as exc:   # the watch must never break the build
+                    log_error("hang watch", exc)
+                    return
+                if self.stopped:
+                    return
+
+        self.thread = threading.Thread(target=loop, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout=5)
+
+
 def run(argv, cls=None, cwd=None, priority=None, nice=None, max_wait=None, paths=None, quiet=False, retry_ticket=None):
     """Admission + managed execution. Returns the command's exit code."""
     if not argv:
@@ -1445,6 +1648,14 @@ def run(argv, cls=None, cwd=None, priority=None, nice=None, max_wait=None, paths
         except OSError:
             pass
 
+    watch = None
+    if lease is not None and cfg:
+        try:
+            watch = HangWatch(cfg, child, label, t_start, quiet=quiet)
+            watch.start()
+        except Exception as exc:
+            log_error("hang watch start", exc)
+            watch = None
     old = {}
     for s in (signal.SIGTERM, signal.SIGHUP):
         old[s] = signal.signal(s, forward)
@@ -1457,6 +1668,8 @@ def run(argv, cls=None, cwd=None, priority=None, nice=None, max_wait=None, paths
             except InterruptedError:
                 continue
     finally:
+        if watch is not None:
+            watch.stop()
         if sampler is not None:
             stop_sampling.set()
             sampler.join()
@@ -1464,6 +1677,9 @@ def run(argv, cls=None, cwd=None, priority=None, nice=None, max_wait=None, paths
             signal.signal(s, h)
     code = rc if rc >= 0 else 128 + (-rc)
     outcome = "ok" if rc == 0 else ("cancelled" if rc < 0 else "fail")
+    if watch is not None and watch.stopped:
+        outcome = "hung"
+        _say(watch.report(time.time() - t_start))
     if cfg:
         allocated_after = allocated_bytes(scratch) if allocated_before is not None else None
         extra = ({"scratch_growth_bytes": allocated_after - allocated_before}
