@@ -219,52 +219,53 @@ public struct ContentView: View {
         VStack(spacing: 0) {
             if !isEmbedded {
                 topWindowBar
-                    .padding(.horizontal, 20)
-                    .padding(.top, 12)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 10)
             }
 
             // Обновление и агенты появляются, только когда есть что сказать.
             if hasTopBanner {
-                VStack(spacing: 8) {
+                VStack(spacing: 6) {
                     UpdateBanner()
                     AgentsBanner(care: care)
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 8)
+                .padding(.top, 6)
             }
 
             storageHero
-                .padding(.horizontal, 20)
-                .padding(.top, isEmbedded ? 4 : 8)
+                .padding(.horizontal, 18)
+                .padding(.top, isEmbedded ? 4 : 6)
 
             DiskCareCard(care: care, onAction: triggerAction, deepRunning: deepRunning,
                          onShowDiskSections: {
-                             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
-                                 pickedTab = autoTab == 1 ? 2 : autoTab
-                             }
+                             pickedTab = autoTab == 1 ? 2 : autoTab
                          })
-                .padding(.horizontal, 20)
-                .padding(.top, 14)
+                .padding(.horizontal, 18)
+                .padding(.top, 9)
 
             Rectangle()
                 .fill(Color.primary.opacity(0.07))
                 .frame(height: 1)
-                .padding(.top, 14)
+                .padding(.top, 9)
 
             sectionTabs
                 .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 6)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
 
             // Встроенный вид делит прокрутку со страницей.
             // В панели короткий список занимает только нужную высоту.
-            if isEmbedded {
-                resourceRows
-            } else if selectedTab == 3 {
-                SessionsList(care: care, pinnedHeight: Self.listHeight)
-            } else {
-                PulseCappedScroll(height: Self.listHeight) { resourceRows }
+            Group {
+                if isEmbedded {
+                    resourceRows
+                } else if selectedTab == 3 {
+                    SessionsList(care: care, pinnedHeight: Self.listHeight)
+                } else {
+                    PulseCappedScroll(height: Self.listHeight) { resourceRows }
+                }
             }
+            .clipped()
 
             if let msg = monitor.statusMessage ?? care.lastMessage {
                 HStack(spacing: 7) {
@@ -277,14 +278,14 @@ public struct ContentView: View {
                     Spacer()
                 }
                 .help(msg)
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 18)
                 .padding(.top, 6)
             }
 
             footerSection
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
-                .padding(.bottom, isEmbedded ? 4 : 12)
+                .padding(.horizontal, 18)
+                .padding(.top, 6)
+                .padding(.bottom, isEmbedded ? 4 : 10)
         }
         .frame(width: isEmbedded ? nil : 440)
         .frame(maxWidth: isEmbedded ? .infinity : nil)
@@ -305,7 +306,7 @@ public struct ContentView: View {
         withAnimation(sheetAnimation) { care.closeSpaceChecklist() }
     }
 
-    static let listHeight: CGFloat = 268
+    static let listHeight: CGFloat = 236
 
     private func dismissAction() {
         care.resetPlan()
@@ -434,18 +435,18 @@ public struct ContentView: View {
         let trend = EnginePresentation.trend(care.status)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 1) {
                     Text(monitor.diskInfo.freeFormatted)
-                        .font(.system(size: 38, weight: .semibold, design: .rounded))
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
                         .monospacedDigit()
-                        .tracking(-0.5)
+                        .tracking(-0.4)
                         .foregroundColor(.primary)
                         .help(monitor.diskInfo.purgeableBytes > 0
                               ? L("+\(monitor.diskInfo.purgeableFormatted) может освободить macOS") + "\n"
                                 + L("Очищаемое место: macOS освобождает его сама, когда место нужно")
                               : "")
                     Text(L("свободно из \(monitor.diskInfo.totalFormatted)"))
-                        .font(.system(size: 12))
+                        .font(.system(size: 11))
                         .foregroundColor(.secondary)
                         .monospacedDigit()
                 }
@@ -463,27 +464,27 @@ public struct ContentView: View {
                         .frame(width: max(4, geo.size.width * used))
                 }
             }
-            .frame(height: 4)
-            .padding(.top, 10)
+            .frame(height: 3.5)
+            .padding(.top, 6)
             .accessibilityHidden(true)
 
             if reason != nil || trend != nil {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2) {
                     if let reason {
                         Text(reason)
-                            .font(.system(size: 12))
+                            .font(.system(size: 11.5))
                             .foregroundColor(.primary.opacity(0.75))
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     if let trend {
                         Text(trend)
-                            .font(.system(size: 11))
+                            .font(.system(size: 10.5))
                             .foregroundColor(.secondary)
                             .monospacedDigit()
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 8)
+                .padding(.top, 5)
             }
         }
     }

@@ -140,9 +140,7 @@ struct PulseSegmented: View {
             ForEach(items) { item in
                 let on = item.id == selection
                 Button {
-                    withAnimation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.32, dampingFraction: 0.84)) {
-                        selection = item.id
-                    }
+                    selection = item.id
                 } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(item.title)
@@ -175,6 +173,7 @@ struct PulseSegmented: View {
         }
         .padding(3)
         .background(Capsule(style: .continuous).fill(Color.primary.opacity(scheme == .dark ? 0.08 : 0.055)))
+        .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.86), value: selection)
     }
 }
 

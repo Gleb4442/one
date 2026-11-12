@@ -640,27 +640,50 @@ struct SessionsList: View {
             let detail = manual > 0 ? " " + L("Вне автоматического срока: \(DecisionCard.size(manual)).") : ""
             return L("Без активности \(Int(report?.idle_hours ?? 24)) ч и никем не заняты. Бэкапы: \(DecisionCard.size($0.bytes)), срок для автоматических копий \(Int($0.days)) дн.") + detail
         } ?? ""
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text(onlyViewing ? L("\(DecisionCard.size(occupied)) занимают сессии")
-                                 : DecisionCard.size(freeable) + " " + L("можно освободить"))
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .help(backups)
-                Spacer(minLength: 4)
-                Button { care.scanSessions() } label: {
-                    Image(systemName: "arrow.clockwise").pulseShimmer(care.isScanningSessions)
-                }
-                .buttonStyle(PulseIconButtonStyle(size: 22))
-                .disabled(care.isScanningSessions || sample != nil)
-                .help(L("Проверить заново"))
-            }
-            if (cacheAll > 0 || allWorking) && !(wholeConfirm || wholeWorking || previewWholeConfirm) {
-                // Один клик: кэш (или временные файлы) у всех сессий выбранного агента.
+        let summaryText = Text(onlyViewing ? L("\(DecisionCard.size(occupied)) занимают сессии")
+                                         : DecisionCard.size(freeable) + " " + L("можно освободить"))
+            .font(.system(size: 10.5))
+            .foregroundColor(.secondary)
+            .lineLimit(1)
+            .help(backups)
+        let refreshBtn = Button { care.scanSessions() } label: {
+            Image(systemName: "arrow.clockwise").pulseShimmer(care.isScanningSessions)
+        }
+        .buttonStyle(PulseIconButtonStyle(size: 22))
+        .disabled(care.isScanningSessions || sample != nil)
+        .help(L("Проверить заново"))
+        let showCacheBtn = (cacheAll > 0 || allWorking) && !(wholeConfirm || wholeWorking || previewWholeConfirm)
+        let cacheSize = DecisionCard.size(cacheAll)
+
+        return VStack(alignment: .leading, spacing: 5) {
+            if showCacheBtn {
                 ViewThatFits(in: .horizontal) {
-                    cleanAllButton(allLabel + " · " + DecisionCard.size(cacheAll))
-                    cleanAllButton(allShort + " · " + DecisionCard.size(cacheAll))
+                    HStack(spacing: 6) {
+                        summaryText.fixedSize()
+                        Spacer(minLength: 4)
+                        cleanAllButton(allLabel + " · " + cacheSize)
+                        refreshBtn
+                    }
+                    HStack(spacing: 6) {
+                        summaryText.fixedSize()
+                        Spacer(minLength: 4)
+                        cleanAllButton(allShort + " · " + cacheSize)
+                        refreshBtn
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            summaryText
+                            Spacer(minLength: 4)
+                            refreshBtn
+                        }
+                        cleanAllButton(allShort + " · " + cacheSize)
+                    }
+                }
+            } else {
+                HStack(spacing: 6) {
+                    summaryText
+                    Spacer(minLength: 4)
+                    refreshBtn
                 }
             }
             if (!whole.isEmpty || wholeWorking) && !allWorking {
@@ -672,7 +695,7 @@ struct SessionsList: View {
             }
         }
         .padding(.horizontal, 8)
-        .padding(.bottom, 6)
+        .padding(.bottom, 5)
     }
 
     private func cleanAllButton(_ text: String) -> some View {

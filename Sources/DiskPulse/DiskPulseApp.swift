@@ -452,14 +452,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let oldFrame = window.frame
         let contentSize = NSSize(width: ceil(size.width), height: ceil(size.height))
         let frameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize)).size
-        guard oldFrame.size != frameSize else { return }
+        guard abs(oldFrame.width - frameSize.width) > 0.5 || abs(oldFrame.height - frameSize.height) > 0.5 else { return }
 
         var origin = NSPoint(x: oldFrame.midX - frameSize.width / 2, y: oldFrame.maxY - frameSize.height)
         if window.isVisible, let bounds = window.screen?.visibleFrame {
             origin.x = max(bounds.minX, min(origin.x, bounds.maxX - frameSize.width))
             origin.y = max(bounds.minY, min(origin.y, bounds.maxY - frameSize.height))
         }
-        window.setFrame(NSRect(origin: origin, size: frameSize), display: window.isVisible)
+        let targetFrame = NSRect(origin: origin, size: frameSize)
+        if window.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                window.animator().setFrame(targetFrame, display: true)
+            }
+        } else {
+            window.setFrame(targetFrame, display: window.isVisible)
+        }
     }
 
     private func setupPanel() {
@@ -470,6 +479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in
                     if let p { Self.fit(p, to: size) }
                 }
+                .frame(maxHeight: .infinity, alignment: .top)
         })
         hosting.sizingOptions = []
         p.contentViewController = hosting

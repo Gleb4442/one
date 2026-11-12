@@ -13,7 +13,7 @@ struct DiskCareCard: View {
     @State private var showDetails = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 7) {
             if care.engineMissing {
                 Label(L("Движок автоуборки не найден — переустанови DiskPulse через ./install.sh"),
                       systemImage: "exclamationmark.triangle.fill")
@@ -39,18 +39,20 @@ struct DiskCareCard: View {
 
     /// Под кнопками — одна тихая строка: чем кончилась прошлая чистка; если фон выключен — как включить.
     private var caption: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             Text(lastCleanLine)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(lastCleanLine)
             if care.status != nil, care.status?.auto.installed == false, !care.isBusy {
                 Text("·")
                 Button(L("Убирать в фоне")) { care.setAuto(true) }
                     .buttonStyle(PulseLinkStyle())
+                    .fixedSize()
                     .help(L("Фоновая уборка раз в 5 минут через launchd — работает и при закрытом DiskPulse, без токенов"))
             }
         }
-        .font(.system(size: 11))
+        .font(.system(size: 10.5))
         .foregroundColor(.secondary)
         .accessibilityElement(children: .combine)
     }
@@ -140,7 +142,7 @@ struct DiskCareCard: View {
         let streak = EnginePresentation.emptyCleanStreak(s)
         if streak >= 2, s.level != "ok", onShowDiskSections != nil { return .nothingFound(streak) }
         if !s.activity.orphans.isEmpty { return .orphans(s.activity.orphans.count) }
-        if ["low", "refilling", "critical"].contains(s.level), let first = s.advice.first, !first.isEmpty {
+        if ["refilling", "critical"].contains(s.level), let first = s.advice.first, !first.isEmpty {
             return .advice(EnginePresentation.advice(s, original: first))
         }
         return nil
@@ -225,14 +227,14 @@ struct DiskCareCard: View {
                 onAction(.cleanAll)
             } label: {
                 Text(care.isBusy && !deepRunning ? L("Чищу…") : L("Почистить"))
-                    .frame(minWidth: 84)
+                    .frame(minWidth: 80)
             }
-            .buttonStyle(PulseButtonStyle(prominent: true, height: 32, expand: false, busy: care.isBusy && !deepRunning))
+            .buttonStyle(PulseButtonStyle(prominent: true, height: 28, expand: false, busy: care.isBusy && !deepRunning))
             .disabled(care.isBusy)
             .help(L("Только мусор по белому списку — пересоздаётся сам"))
 
             Button(care.isBusy && deepRunning ? L("Чищу…") : L("Глубже…")) { onAction(.cleanDeep) }
-                .buttonStyle(PulseButtonStyle(prominent: false, height: 32, expand: false, busy: care.isBusy && deepRunning))
+                .buttonStyle(PulseButtonStyle(prominent: false, height: 28, expand: false, busy: care.isBusy && deepRunning))
                 .disabled(care.isBusy)
                 .help(L("Ещё сборки неактивных воркtree и симуляторы завершённых задач"))
 
@@ -243,7 +245,7 @@ struct DiskCareCard: View {
             } label: {
                 Image(systemName: "clock.arrow.circlepath")
             }
-            .buttonStyle(PulseIconButtonStyle(size: 30))
+            .buttonStyle(PulseIconButtonStyle(size: 28))
             .pulseHelp(L("История чисток и фоновые процессы"))
             .popover(isPresented: $showDetails, arrowEdge: .bottom) {
                 details
