@@ -12,7 +12,7 @@ sent = []
 starts = {}
 dc._throttle_signal = lambda pid, sig: sent.append((pid, sig)) or True
 dc.proc_start = lambda pid: starts.get(pid)
-dc.notify = lambda t, x: notes.append((t, x))
+dc.notify = lambda t, x, **kwargs: notes.append((t, x))
 notes = []
 
 
@@ -59,7 +59,7 @@ check("Simulator.app и чужой uid не тронуты", all(p not in (203, 
 saved = json.load(open(dc.THROTTLE_FILE))["paused"]
 check("запись: pid + старт + потомки", saved[0]["pid"] == 200 and saved[0]["start"] == starts[200]
       and [c["pid"] for c in saved[0]["children"]] == [201, 202])
-check("уведомление «приостановлена»", notes and "приостановлена" in notes[-1][0])
+check("уведомление «приостановлена»", not notes)
 check("статус показывает приостановленную", dc.throttle_summary()["paused"][0]["pid"] == 200)
 
 # следующий проход: работают 100 и 300 — приостановить 300 (моложе 100)
@@ -79,11 +79,12 @@ check("6 ГБ (гистерезис) — ничего", r["action"] is None and 
 r = dc.throttle_tick(free=9 * GB, procs=world(stopped={200, 201, 202, 300}))
 check("9 ГБ → resume старейшей 300", r["action"] == "resume" and r["target"]["pid"] == 300 and sent == [(300, signal.SIGCONT)])
 sent.clear()
+dc.config = lambda: {"notify_build_ready": True}
 r = dc.throttle_tick(free=9 * GB, procs=world(stopped={200, 201, 202}))
 check("затем 200: потомки и корень", r["action"] == "resume" and sorted(p for p, _ in sent) == [200, 201, 202]
       and all(s == signal.SIGCONT for _, s in sent))
 check("очередь пуста", dc.load_throttle() == [])
-check("уведомление «продолжена»", "продолжена" in notes[-1][0])
+check("уведомление «продолжена»", len(notes) == 1 and "продолжилась" in notes[-1][0])
 
 # работающих не осталось, но места нет — не продолжать: иначе последняя сборка добивает диск
 sent.clear()
@@ -159,5 +160,28 @@ with open(dc.THROTTLE_LOCK, "a+") as fh:
             % (os.path.dirname(os.path.abspath(__file__)), dc.STATE_DIR, dc.THROTTLE_LOCK))
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True).stdout.strip()
 check("занятая блокировка → busy", out == "True")
+
+import arm
+from unittest.mock import patch
+
+dc._save_throttle([], {})
+sent.clear()
+binding = {"class": "build", "source": "run", "child_pid": 200, "child_start": starts[200]}
+limits = {"throttle_pause_gb": 9, "throttle_resume_gb": 11}
+with patch.object(arm, "leases", return_value=[binding]):
+    rep = dc.throttle_tick(free=8 * GB, cfg=limits, managed=True, procs=world())
+    check("reserve breach pauses the sole verified managed build", rep["action"] == "pause"
+          and sent == [(200, signal.SIGSTOP), (201, signal.SIGSTOP), (202, signal.SIGSTOP)])
+    sent.clear()
+    restarted = load({})
+    restarted.STATE_DIR = dc.STATE_DIR
+    restarted.THROTTLE_FILE, restarted.THROTTLE_LOCK = dc.THROTTLE_FILE, dc.THROTTLE_LOCK
+    restarted.proc_start, restarted._throttle_signal = dc.proc_start, dc._throttle_signal
+    stopped = world(stopped={200, 201, 202})
+    rep = restarted.throttle_tick(free=10 * GB, cfg=limits, managed=True, procs=stopped)
+    check("restart leaves the build paused below the recovery threshold", rep["action"] is None and not sent)
+    rep = restarted.throttle_tick(free=12 * GB, cfg=limits, managed=True, procs=stopped)
+    check("restart resumes only the journaled process tree", rep["action"] == "resume"
+          and sent == [(201, signal.SIGCONT), (202, signal.SIGCONT), (200, signal.SIGCONT)])
 
 sys.exit(check.done())

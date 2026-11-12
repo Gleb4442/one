@@ -467,7 +467,11 @@ try:
     write(os.path.join(old, "manifest.json"), "{}")
     removed = dc.prune_backups()
     check("old backups pruned, fresh kept", removed == ["2000-01-01"] and dc.find_backup(art["id"]))
+    manual = os.path.join(dc.BACKUP_ROOT, "2000-01-01-manual", "manual-backup")
+    write(os.path.join(manual, "manifest.json"), "{}")
+    check("manual backups are outside automatic pruning", not dc.prune_backups() and os.path.isdir(manual))
     summary = dc.backups_summary()
+    check("manual backup size is reported", summary["manual_count"] == 1 and summary["manual_bytes"] > 0)
     check("backups counted in used space", summary["bytes"] > 0 and summary["count"] >= 3)
 
     # --- Настройки ---------------------------------------------------------------

@@ -130,9 +130,17 @@ public final class DiskMonitor: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 3_000_000_000) // 3 seconds
                 guard !Task.isCancelled, let self = self else { break }
-                self.refreshQuickStats()
-                PulseNotificationManager.shared.drainQueue()
                 counter += 1
+                // Keep the fast path while visible or at critically low space.
+                // Hidden dashboards refresh on the same cadence as the memory probe.
+                if self.dashboardVisible || self.diskInfo.freeBytes < 8 * 1024 * 1024 * 1024 || counter % 5 == 0 {
+                    self.refreshQuickStats()
+                }
+                // Deliver queued messages promptly, but refresh the idle heartbeat
+                // every 15 seconds (the engine considers it fresh for 30).
+                if counter % 5 == 0 || FileManager.default.fileExists(atPath: EngineConfig.notifyQueuePath) {
+                    PulseNotificationManager.shared.drainQueue()
+                }
                 self.pollMemory(counter: counter)
                 // Expensive scans only while visible; low space gets a shorter interval.
                 let interval = self.diskInfo.freeBytes < 20 * 1024 * 1024 * 1024 ? 10 : 20
@@ -244,8 +252,8 @@ public final class DiskMonitor: ObservableObject {
     // Раньше здесь стиралось содержимое всего DerivedData, складов SPM и медиа
     // Telegram — в том числе под идущими сборками параллельных сессий. Теперь
     // это делает diskcare.py по белому списку.
-    public func cleanAllSafe(deep: Bool = false) {
-        care.clean(deep: deep)
+    public func cleanAllSafe(deep: Bool = false, selection: CleanupPlan.Selection) {
+        care.clean(deep: deep, selection: selection)
     }
     
     // MARK: - Menu Bar Visuals
@@ -284,10 +292,10 @@ public final class DiskMonitor: ObservableObject {
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: url.path)
     }
     
-    public func cleanAppCache(app: AppResourceItem) {
+    public func cleanAppCache(app: AppResourceItem, selection: CleanupPlan.Selection) {
         let paths = supportedCachePaths(app.cachePaths)
         guard !paths.isEmpty else { showStatus(L("Очистка через настройки приложения")); return }
-        care.clean(cachePaths: paths)
+        care.clean(cachePaths: paths, selection: selection)
     }
 
     public func supportedCachePaths(_ roots: [String]) -> [String] {
@@ -307,14 +315,14 @@ public final class DiskMonitor: ObservableObject {
         return DiskScanner.uniqueRoots(paths)
     }
 
-    public func cleanDevCache(item: DeveloperCacheItem) {
+    public func cleanDevCache(item: DeveloperCacheItem, selection: CleanupPlan.Selection) {
         guard !item.isProtected else { return }
         if item.cleanedByEngine {
-            care.clean(only: ["derived_orphans", "pif", "module_cache"])
+            care.clean(only: ["derived_orphans", "pif", "module_cache"], selection: selection)
         } else if DiskScanner.isCleanableCache(item.path) {
-            care.clean(cachePaths: [item.path])
+            care.clean(cachePaths: [item.path], selection: selection)
         } else if item.path == NSHomeDirectory() + "/.npm" {
-            care.clean(only: ["tool_caches"])
+            care.clean(only: ["tool_caches"], selection: selection)
         } else { showStatus(L("Этот каталог доступен только для просмотра")) }
     }
 

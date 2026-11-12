@@ -58,23 +58,7 @@ check("пауза не больше 4 ч", s6["cooldown"] == 4 * H)
 dc.record_clean(s6, ctx, {"jobs_tmp": 5 * GB}, 15 * GB, "watch", [])
 check("полезная → пауза 30 мин", s6["cooldown"] == 1800)
 
-# уведомления: гистерезис
-sent = []
 orig_notify = dc.notify
-dc.notify = lambda t, x: sent.append(t)
-dc.config = lambda: {"notify": True}
-s7 = {"level": "ok"}
-dc.maybe_notify(s7, "low", "h", now); s7["level"] = "low"
-dc.maybe_notify(s7, "tight", "h", now + 60); s7["level"] = "tight"
-dc.maybe_notify(s7, "low", "h", now + 120); s7["level"] = "low"
-check("low↔tight не спамит (1 уведомление)", len(sent) == 1)
-dc.maybe_notify(s7, "refilling", "h", now + 180); s7["level"] = "refilling"
-check("хуже → новое уведомление", len(sent) == 2)
-dc.maybe_notify(s7, "refilling", "h", now + 240)
-check("то же через минуту — тихо", len(sent) == 2)
-dc.maybe_notify(s7, "refilling", "h", now + 180 + 2 * H)
-check("то же через 2 ч — напомнить", len(sent) == 3)
-dc.notify = orig_notify
 
 # сироты карантинных копий
 procs = [(11, 1, 2 * H, "/private/var/folders/x/T/AppTranslocation/ABC/d/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper"),
@@ -199,26 +183,31 @@ check("память не в порядке → совет про своп не �
       not any("Своп" in t for t in dc.advice("low", actm, None, mem=crit)))
 
 
-# доставка уведомлений: когда DiskPulse запущен — в очередь notify-queue.json, иначе osascript
-orig_is_running = dc.is_diskpulse_running
-orig_run = dc.run
-try:
-    dc.is_diskpulse_running = lambda: True
-    q_file = os.path.join(dc.STATE_DIR, "notify-queue.json")
-    if os.path.exists(q_file): os.unlink(q_file)
+# Both foreground and background events use the same native delivery queue.
+from unittest.mock import patch
+q_file = dc.NOTIFY_QUEUE
+if os.path.exists(q_file):
+    os.unlink(q_file)
+with patch.object(dc, "run") as run, patch.object(dc, "is_diskpulse_running", return_value=False):
     dc.notify("Тест заголовок", "Тест текст")
-    check("DiskPulse запущен: уведомление попало в notify-queue.json", os.path.exists(q_file))
-    q_data = dc._read_json(q_file, [])
-    check("содержимое очереди валидно", len(q_data) == 1 and q_data[0]["title"] == "Тест заголовок")
-    
-    osascript_calls = []
-    dc.is_diskpulse_running = lambda: False
-    dc.run = lambda args, **kw: osascript_calls.append(args) or ""
-    dc.notify("Фоллбэк", "Без приложения")
-    check("DiskPulse выключен: вызов osascript в фоллбэке", len(osascript_calls) == 1 and osascript_calls[0][0] == "osascript")
-finally:
-    dc.is_diskpulse_running = orig_is_running
-    dc.run = orig_run
+    check("app closed: event remains in the native queue", dc._read_json(q_file, [])[0]["kind"] == "review")
+    check("never dispatches through osascript", not run.called)
+    check("one action per disk episode", dc.notify_space(3 * GB, 8 * GB)
+          and not dc.notify_space(2 * GB, 8 * GB))
+    queued = dc._read_json(q_file, [])[-1]
+    check("space event includes the delivery threshold", queued["kind"] == "space" and queued["limit"] == 8 * GB)
+    dc.reset_space_notice(8 * GB)
+    with patch.object(dc, "load_decisions", return_value={"pending": [
+        {"id": "current", "sweep": "live_build_ask", "bytes": 6 * GB, "expires": dc.time.time() + 60},
+        {"id": "expired", "sweep": "live_build_ask", "bytes": 9 * GB, "expires": dc.time.time() - 60},
+    ]}):
+        check("recovery allows a new episode", dc.notify_space(2 * GB, 8 * GB))
+    queued = dc._read_json(q_file, [])[-1]
+    check("the banner points to the current decision and explains rebuild cost",
+          queued["decision"] == "current" and queued["amount"] == 6 * GB and "заново" in queued["text"])
+with patch.object(dc, "config", return_value={"notify": False}):
+    check("user can turn off action notifications", not dc.notify("off", "off"))
+    check("one-shot ready is independent", dc.notify("ready", "retry", kind="ready-once"))
 
 # --- 2026-10-17: план 24,6 ГБ заблокирован проверками ≠ «мусора нет» -----------
 # Было: clean пропускал всё, а watch писал «мусора нет», удваивал паузу до 4 ч
@@ -253,13 +242,6 @@ check("заголовок: план заблокирован проверкам�
       "заблокирован" in head and "6.0 ГБ" in head and "свежие записи" in head and "мусора нет" not in head)
 check("совет называет заблокированный пункт", any("Заблокировано" in t for t in dc.advice(lb, act0, rb, blocked=bsum)))
 dc.config = lambda: {"notify": True}
-sent_b = []
-dc.notify = lambda t, x: sent_b.append((t, x))
-dc.save_state = lambda st: None
-check("уведомление о блокировке отправлено", dc.maybe_notify_blocked(sb2, sb2["last_clean"], now) and len(sent_b) == 1)
-check("повтор того же набора через минуту — тихо", not dc.maybe_notify_blocked(sb2, sb2["last_clean"], now + 60))
-check("через 2 ч — напомнить", dc.maybe_notify_blocked(sb2, sb2["last_clean"], now + 2 * H + 1))
-dc.notify = orig_notify
 status = {"level": lb, "headline": head, "updated": "t", "activity": act0, "rate_bytes_per_hour": int(rb * H),
           "eta_hours_to_critical": eb, "last_clean": sb2["last_clean"], "blocked": bsum, "note": None,
           "advice": [], "auto": {"installed": True}, "running": None}

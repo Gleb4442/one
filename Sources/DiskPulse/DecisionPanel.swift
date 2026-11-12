@@ -36,18 +36,38 @@ struct DecisionCard: View {
     var onReveal: () -> Void = {}
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        Group {
+            switch state {
+            case .ask:
+                askBody
+                    .frame(width: 340)
+            case .working:
+                workingBody
+                    .frame(width: 308)
+            case .done(let message):
+                doneBody(message)
+                    .frame(width: 308)
+            case .failed(let message):
+                failedBody(message)
+                    .frame(width: 320)
+            }
+        }
+        .pulseSurface(radius: 16)
+    }
+
+    private var askBody: some View {
+        VStack(alignment: .leading, spacing: 10) {
             header
 
             if let title = Self.sessionTitle(decision) {
                 Text(title)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
 
             Text(Self.explain(decision))
-                .font(.system(size: 12))
+                .font(.system(size: 11.5))
                 .foregroundColor(.primary.opacity(0.88))
                 .lineSpacing(1.5)
                 .fixedSize(horizontal: false, vertical: true)
@@ -68,50 +88,79 @@ struct DecisionCard: View {
                 .foregroundColor(.secondary)
                 .help(L("Показать в Finder"))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
             .background(Color.dpRaised.opacity(0.55))
-            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "checkmark.shield")
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5))
                 Text(Self.safe(decision))
                     .font(.system(size: 10.5))
                     .fixedSize(horizontal: false, vertical: true)
             }
             .foregroundColor(.secondary)
 
-            footer
+            HStack(spacing: 8) {
+                Button(decision.isBuild ? L("Не трогать") : L("Оставить"), action: onKeep)
+                    .buttonStyle(PulseButtonStyle(prominent: false, height: 30))
+                Button(Self.verb(decision) + (decision.isBuild ? "" : " · " + Self.size(decision.bytes)), action: onDelete)
+                    .buttonStyle(PulseButtonStyle(prominent: true, height: 30))
+            }
         }
-        .padding(16)
-        .frame(width: 340)
-        .pulseSurface(radius: 16)
+        .padding(14)
     }
 
-    private var header: some View {
-        HStack(alignment: .top, spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.dpRaised)
-                    .frame(width: 32, height: 32)
-                Image(systemName: Self.icon(decision.sweep))
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.primary)
-            }
+    private var workingBody: some View {
+        HStack(spacing: 10) {
+            PulseActivityIndicator(size: 20)
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Circle().fill(Color.dpSignal).frame(width: 5, height: 5)
-                    Text("DiskPulse · " + L("нужно ваше решение") + (more > 0 ? " · " + L("ещё \(more)") : ""))
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(.secondary)
-                }
-                Text(Self.title(decision))
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.primary)
+                Text(decision.isMemory || decision.isBuild ? L("Проверяю ещё раз…") : L("Проверяю ещё раз и удаляю…"))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .pulseShimmer(true)
+                Text(Self.sessionTitle(decision) ?? decision.short)
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
             Spacer(minLength: 0)
-            if state == .ask {
+        }
+        .padding(14)
+    }
+
+    private func doneBody(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 16))
+                .foregroundColor(.primary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(message)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                if let target = Self.sessionTitle(decision) {
+                    Text(target)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+    }
+
+    private func failedBody(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 13))
+                    .foregroundColor(.dpSignal)
+                Text(Self.sessionTitle(decision) ?? Self.title(decision))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
                 Button(action: onLater) {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .bold))
@@ -122,6 +171,47 @@ struct DecisionCard: View {
                 .foregroundColor(.secondary)
                 .help(L("Спросить позже"))
             }
+            Text(message)
+                .font(.system(size: 11))
+                .foregroundColor(.dpSignal)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(L("Понятно"), action: onLater)
+                .buttonStyle(PulseButtonStyle(prominent: false, height: 28))
+        }
+        .padding(14)
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 9) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.dpRaised)
+                    .frame(width: 28, height: 28)
+                Image(systemName: Self.icon(decision.sweep))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.primary)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Circle().fill(Color.dpSignal).frame(width: 5, height: 5)
+                    Text(L("нужно ваше решение") + (more > 0 ? " · " + L("ещё \(more)") : ""))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(.secondary)
+                }
+                Text(Self.title(decision))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(.primary)
+            }
+            Spacer(minLength: 0)
+            Button(action: onLater) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .frame(width: 20, height: 20)
+                    .background(Circle().fill(Color.dpRaised))
+            }
+            .buttonStyle(.plain)
+            .foregroundColor(.secondary)
+            .help(L("Спросить позже"))
         }
     }
 
@@ -201,43 +291,6 @@ struct DecisionCard: View {
         let text = gb >= 1 ? String(format: "%.1f ГБ", gb) : String(format: "%.0f МБ", gb * 1024)
         return text.replacingOccurrences(of: ".", with: ",")
     }
-
-    @ViewBuilder private var footer: some View {
-        switch state {
-        case .ask:
-            HStack(spacing: 8) {
-                Button(decision.isBuild ? L("Не трогать") : L("Оставить"), action: onKeep)
-                    .buttonStyle(PulseButtonStyle(prominent: false, height: 32))
-                Button(Self.verb(decision) + (decision.isBuild ? "" : " · " + Self.size(decision.bytes)), action: onDelete)
-                    .buttonStyle(PulseButtonStyle(prominent: true, height: 32))
-            }
-        case .working:
-            HStack(spacing: 8) {
-                PulseActivityIndicator(size: 22)
-                Text(decision.isMemory || decision.isBuild ? L("Проверяю ещё раз…") : L("Проверяю ещё раз и удаляю…"))
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.secondary)
-            }
-            .frame(height: 32)
-        case .done(let message):
-            HStack(spacing: 7) {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundColor(.primary)
-                Text(message)
-                    .font(.system(size: 11.5, weight: .medium))
-            }
-            .frame(height: 32)
-        case .failed(let message):
-            VStack(alignment: .leading, spacing: 8) {
-                Text(message)
-                    .font(.system(size: 11))
-                    .foregroundColor(.dpSignal)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button(L("Закрыть"), action: onLater)
-                    .buttonStyle(PulseButtonStyle(prominent: false, height: 30))
-            }
-        }
-    }
 }
 
 /// Панель без фокуса: клик по кнопке не уводит из текущего окна.
@@ -268,12 +321,8 @@ final class DecisionPresenter {
     private let window = DecisionWindow()
     private var current: DiskDecision?
     private var state: DecisionState = .ask
-    /// «Спросить позже»: id → когда спросить снова (только в памяти, до перезапуска).
-    private var snoozed: [String: Date] = [:]
     private var subscription: AnyCancellable?
     private var retry: Task<Void, Never>?
-
-    static let snooze: TimeInterval = 2 * 3600
 
     init(care: DiskCareBridge, anchor: @escaping () -> NSStatusBarButton?) {
         self.care = care
@@ -281,8 +330,7 @@ final class DecisionPresenter {
         subscription = care.$decisions
             .receive(on: RunLoop.main)
             .sink { [weak self] list in self?.update(list) }
-        // Отложенные вопросы возвращаются сами, даже если файл не менялся;
-        // отметка «панель жива» — иначе движок спросит уведомлением.
+        // Keep the compatibility marker fresh and hide any expired decision.
         Self.heartbeat()
         retry = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -317,9 +365,21 @@ final class DecisionPresenter {
                 hide()   // вопрос снят (истёк, ответили из терминала)
             }
         }
-        let now = Date()
-        guard let next = list.first(where: { $0.isFresh && (snoozed[$0.id] ?? .distantPast) <= now }) else { return }
-        show(next, waiting: list.count - 1)
+    }
+
+    func openNextDecision() {
+        guard let next = care.decisions.first(where: \.isFresh) else { return }
+        _ = openDecision(next.id)
+    }
+
+    func openDecision(_ id: String) -> Bool {
+        guard let decision = care.decisions.first(where: { $0.id == id && $0.isFresh }) else { return false }
+        switch state {
+        case .working: return false
+        default: break
+        }
+        show(decision, waiting: care.decisions.count - 1)
+        return true
     }
 
     private func show(_ decision: DiskDecision, waiting: Int) {
@@ -417,7 +477,6 @@ final class DecisionPresenter {
     }
 
     private func later() {
-        if let id = current?.id, state == .ask { snoozed[id] = Date().addingTimeInterval(Self.snooze) }
         hide()
         update(care.decisions)
     }

@@ -62,6 +62,7 @@ public struct DiskCareStatus: Decodable, Sendable {
     public struct Auto: Decodable, Sendable {
         public let installed: Bool
         public let notify: Bool
+        public var notify_build_ready: Bool? = nil
         public var deep: Bool? = nil
         public var configured: Bool? = nil
         public var idle_build_cache: Bool? = nil
@@ -117,6 +118,7 @@ public struct SpaceOptions: Decodable, Sendable, Equatable {
         public let safety: String
     }
     public let header: String
+    public let plan_id: String
     public let free_bytes: Int64?
     public var need_bytes: Int64? = nil
     public let items: [Item]
@@ -305,6 +307,7 @@ public struct SessionsReport: Decodable, Sendable, Equatable {
         public let bytes: Int64
         public let count: Int
         public let days: Double
+        public let manual_bytes: Int64?
     }
     public var scan_id: String? = nil
     public let updated_epoch: Double
@@ -339,6 +342,11 @@ public struct DecisionReply: Decodable, Sendable {
 }
 
 public struct CleanupPlan: Decodable, Sendable {
+    public struct Selection {
+        let planID: String
+        let indices: Set<Int>
+    }
+
     public struct Item: Decodable, Sendable, Identifiable {
         public var id: String { sweep + "|" + (key ?? description) }
         public let sweep: String
@@ -423,7 +431,6 @@ public final class DiskCareBridge: ObservableObject {
     @Published public private(set) var isApplyingSpace = false
     @Published public private(set) var spaceError: String?
     /// Эпизод кризиса, для которого окно уже открывалось само: второй раз не навязываем.
-    private var spaceShownForCrisis: Double?
     private var planGeneration = UUID()
     private var planCancellation: ReadOnlyProcessCancellation?
     private struct PlanRequest { let deep: Bool; let only: [String]; let cachePaths: [String] }
@@ -502,19 +509,11 @@ public final class DiskCareBridge: ObservableObject {
         PulseNotificationManager.shared.drainQueue()
     }
 
-    /// Кризис начался (crisis_explain с флагом space_checklist) — один раз за эпизод открыть окно «Что удалить».
-    private func offerSpaceChecklistIfCrisis() {
-        guard let crisis = status?.crisis_explain, crisis.space_checklist == true else { return }
-        let episode = crisis.since ?? 0
-        guard spaceShownForCrisis != episode else { return }
-        spaceShownForCrisis = episode
-        spaceChecklistOpen = true
-    }
-
     /// Найти всё, что можно освободить (только читает: du, lsof, ps, docker system df). До пары минут.
     public func loadSpaceOptions() {
         guard !engineMissing, !isLoadingSpace, !isApplyingSpace else { return }
         isLoadingSpace = true
+        spaceOptions = nil
         spaceError = nil
         spaceReport = nil
         let args = [script, "space-options", "--json"]
@@ -531,10 +530,12 @@ public final class DiskCareBridge: ObservableObject {
 
     /// Исполнить отмеченное: движок перепроверяет каждую строку прямо перед действием.
     public func applySpace(ids: [String]) {
-        guard !engineMissing, !isApplyingSpace, !ids.isEmpty else { return }
+        guard !engineMissing, !isApplyingSpace, !isLoadingSpace, !ids.isEmpty,
+              let spaceOptions else { return }
         isApplyingSpace = true
         spaceError = nil
-        let args = [script, "space-apply", "--ids", ids.joined(separator: ","), "--json"]
+        let args = [script, "space-apply", "--ids", ids.joined(separator: ","),
+                    "--plan-id", spaceOptions.plan_id, "--json"]
         Task.detached(priority: .userInitiated) {
             do {
                 let data = try Self.runPython(args, timeout: 1200)
@@ -567,7 +568,7 @@ public final class DiskCareBridge: ObservableObject {
         let directory = EngineConfig.stateDir
         let snapshot = await Task.detached(priority: .utility) {
             var next = previous
-            next.read(directory: directory)
+            next.read(directory: directory, titleRefreshInterval: 60)
             return next
         }.value
         guard !Task.isCancelled else { return }
@@ -584,7 +585,6 @@ public final class DiskCareBridge: ObservableObject {
         if snapshot.sessions != sessions { sessions = snapshot.sessions }
         if snapshot.decisions != decisions { decisions = snapshot.decisions }
         diskSnapshot = snapshot
-        offerSpaceChecklistIfCrisis()
     }
 
     public func loadSessions() { loadFromDisk() }
@@ -725,16 +725,22 @@ public final class DiskCareBridge: ObservableObject {
     }
 
     /// deep = true — ещё и сборки неактивных воркtree и симуляторы мёртвых задач.
-    public func clean(deep: Bool = false, only: [String] = [], cachePaths: [String] = []) {
+    public func clean(deep: Bool = false, only: [String] = [], cachePaths: [String] = [],
+                      selection: CleanupPlan.Selection) {
         guard !engineMissing, !isCleaning else { return }
-        guard let plan, plan.isFresh else { lastMessage = L("Обновите план перед очисткой"); return }
+        guard let plan, plan.isFresh, plan.id == selection.planID, !selection.indices.isEmpty,
+              selection.indices.allSatisfy(plan.items.indices.contains) else {
+            lastMessage = L("Обновите план перед очисткой")
+            return
+        }
         isCleaning = true
         lastMessage = nil
         var args = [script, "clean", "--trigger", "app", "--json"]
         if deep { args.append("--deep") }
         if !only.isEmpty { args += ["--only", only.joined(separator: ",")] }
         for path in cachePaths { args += ["--cache-path", path] }
-        args += ["--plan-id", plan.id]
+        args += ["--plan-id", plan.id, "--plan-selection",
+                 selection.indices.sorted().map { String($0) }.joined(separator: ",")]
         Task.detached(priority: .userInitiated) {
             let out: Data
             do { out = try Self.runPython(args) }
@@ -865,7 +871,13 @@ public final class DiskCareBridge: ObservableObject {
         runSchedule([on ? "install" : "uninstall"])
     }
 
+    public func setBuildReadyNotifications(_ on: Bool) {
+        if on { PulseNotificationManager.shared.requestPermission() }
+        configureCleanup("--notify-build-ready", on)
+    }
+
     public func setNotify(_ on: Bool) {
+        if on { PulseNotificationManager.shared.requestPermission() }
         runSchedule(["notify", on ? "on" : "off"])
     }
 

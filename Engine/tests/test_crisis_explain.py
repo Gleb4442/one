@@ -95,18 +95,14 @@ check("программы — только совет, DiskPulse их не за�
 check("что сделано: «ничего»", "DiskPulse уже: ничего" in text)
 check("сказано, что пауза продолжится сама от 8 ГБ", "продолжу сам, когда свободно станет 8 ГБ" in text)
 check("секция для status.json", dc.crisis_explain_section()["headline"] == sec["headline"])
-check("одно уведомление с кем и что делать",
-      len(notes) == 1 and "150 МБ" in notes[0][0] and "Пишут 3 сб." in notes[0][1] and "своп 9.0 ГБ" in notes[0][1])
-
-# --- вопросы: «поставить на паузу» каждой ----------------------------------------------------
-pend = pending()
-pause = [x for x in pend if x["sweep"] == "build_pause"]
+check("сводка в приложении без баннера", not notes)
+pause = [x for x in pending() if x["sweep"] == "build_pause"]
 check("вопрос о паузе для каждой из трёх сборок", sorted(x["target"]["pid"] for x in pause) == [100, 200, 300])
 check("кнопка «Поставить на паузу», в тексте — что продолжу от 8 ГБ",
       all(x["verb"] == "Поставить на паузу" and "8 ГБ" in x["safe"] and "не завершается" in x["safe"] for x in pause))
 tick()
 check("повтор — без нового уведомления и с теми же id",
-      len(notes) == 1 and sorted(x["id"] for x in pending() if x["sweep"] == "build_pause")
+      not notes and sorted(x["id"] for x in pending() if x["sweep"] == "build_pause")
       == sorted(x["id"] for x in pause))
 
 # вопросы о живых сборках к удалению остаются в том же списке
@@ -197,9 +193,7 @@ sent.clear()
 quiet = dict(dc.config(), notify=False)   # так зовёт кризисный сценарий
 r = dc.throttle_tick(free=3 * GB, procs=world(), cfg=quiet, eta_s=200)
 check("очередь поставила на паузу молодую 300", r["action"] == "pause" and r["target"]["pid"] == 300)
-check("уведомление есть даже при тихом сценарии: что, почему, когда продолжу",
-      notes and "приостановлена" in notes[-1][0] and "Почему: свободно 3.0 ГБ" in notes[-1][1]
-      and "Продолжу сам" in notes[-1][1] and "Ничего не удалено" in notes[-1][1])
+check("автопауза без баннера", not notes)
 summ = dc.throttle_summary()
 check("строка статуса: что, почему, когда",
       "сборка xcodebuild Beta" in summ["paused"][0]["text"] and "Почему" in summ["paused"][0]["text"]

@@ -11,9 +11,11 @@ struct EngineStateSnapshot: Sendable {
     private var decisionsData: Data?
     private var rawDecisions: [DiskDecision] = []
     private var titles: [String: String] = [:]
+    private var lastTitleScan: TimeInterval?
     private(set) var decisions: [DiskDecision] = []
 
-    mutating func read(directory: String, jobsRoot: URL = SessionLabels.jobsRoot) {
+    mutating func read(directory: String, jobsRoot: URL = SessionLabels.jobsRoot,
+                       titleRefreshInterval: TimeInterval = 0) {
         let fm = FileManager.default
         if let data = fm.contents(atPath: directory + "/status.json"), data != statusData,
            let decoded = try? JSONDecoder().decode(DiskCareStatus.self, from: data) {
@@ -28,11 +30,16 @@ struct EngineStateSnapshot: Sendable {
         if decisionBytes != decisionsData {
             rawDecisions = decisionBytes.flatMap { try? JSONDecoder().decode(Decisions.self, from: $0).pending } ?? []
             decisionsData = decisionBytes
+            relabel = true
         }
-        // One inventory for both lists; no job reads at all when neither needs labels.
-        let newTitles = (rawSessions?.sessions.isEmpty == false || !rawDecisions.isEmpty)
-            ? SessionLabels.jobTitles(jobsRoot: jobsRoot) : [:]
-        if newTitles != titles { titles = newTitles; relabel = true }
+        // Refresh immediately on a new report and periodically for job-only changes.
+        let now = ProcessInfo.processInfo.systemUptime
+        if relabel || lastTitleScan.map({ now - $0 >= titleRefreshInterval }) != false {
+            let newTitles = (rawSessions?.sessions.isEmpty == false || !rawDecisions.isEmpty)
+                ? SessionLabels.jobTitles(jobsRoot: jobsRoot) : [:]
+            if newTitles != titles { titles = newTitles; relabel = true }
+            lastTitleScan = now
+        }
         if relabel, var report = rawSessions {
             report.sessions = report.sessions.map { original in
                 var session = original

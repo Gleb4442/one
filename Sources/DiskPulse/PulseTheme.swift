@@ -524,3 +524,20 @@ struct PulseActivityIndicator: View {
         .accessibilityHidden(true)
     }
 }
+
+
+/// Short content takes its intrinsic height. Longer content scrolls within the limit.
+struct PulseCappedScroll<Content: View>: View {
+    let height: CGFloat
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            content.fixedSize(horizontal: false, vertical: true)
+            ScrollView { content }
+                .frame(height: height)
+        }
+        .frame(maxHeight: height)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}

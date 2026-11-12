@@ -161,6 +161,22 @@ check("changed config refuses preview", raises(dc.Refused, lambda: dc.consume_pl
 write_plan(plan)
 check("valid preview consumed", dc.consume_plan("approved", request)["id"] == "approved")
 check("preview cannot be reused", raises(dc.Refused, lambda: dc.consume_plan("approved", request)))
+entries = [
+    {"sweep": "caches_ask", "key": "/one", "description": "one", "tier": "ask"},
+    {"sweep": "caches_ask", "key": "/two", "description": "two", "tier": "ask"},
+    {"sweep": "derived_orphans", "key": "/three", "description": "three", "tier": "safe"},
+]
+write_plan(dict(plan, items=entries))
+for invalid in ("", "-1", "3", "0,missing", "0,"):
+    check("invalid selection refuses cleanup: " + repr(invalid),
+          raises(dc.Refused, lambda: dc.consume_plan("approved", request, invalid)))
+approved = dc.consume_plan("approved", request, "1")
+check("selection keeps only the explicitly selected entry", approved["items"] == [entries[1]])
+ctx = dc.Ctx("app")
+candidates = [dc.Item(e["sweep"], e["tier"], e["description"], 1, lambda: None, key=e["key"])
+              for e in entries]
+check("unselected siblings and sweeps are excluded before deletion",
+      dc.filter_approved(ctx, candidates, approved) == [candidates[1]])
 with patch.object(dc, "Live") as live, patch.object(dc, "load_jobs", return_value={}):
     live.return_value.ps_ok = True
     live.return_value.lsof_ok = False

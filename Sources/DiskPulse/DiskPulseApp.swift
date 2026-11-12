@@ -106,6 +106,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: Notification.Name("DiskPulse.openQuickPanel"), object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(openSessions),
             name: Notification.Name("DiskPulse.openSessions"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(openDecisions),
+            name: Notification.Name("DiskPulse.openDecisions"), object: nil)
         setupNotifications()
         setupUpdates()
         startFirstRunFlow()
@@ -153,13 +155,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func presentFirstRunWindow<V: View>(title: String, _ view: V) {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 500),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 240),
                               styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         window.title = title
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isReleasedWhenClosed = false
-        window.contentViewController = NSHostingController(rootView: LocalizedRoot { view })
+        let hosting = NSHostingController(rootView: LocalizedRoot { [weak window] in
+            view.fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in
+                    if let window { Self.fit(window, to: size) }
+                }
+        })
+        hosting.sizingOptions = []
+        window.contentViewController = hosting
         window.center()
         welcomeWindow = window
         window.makeKeyAndOrderFront(nil)
@@ -221,14 +230,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func openUpdateWindow() {
         closePanel()
         if updateWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 520),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 220),
                                   styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
             window.title = L("Обновление DiskPulse")
             window.isReleasedWhenClosed = false
-            window.minSize = NSSize(width: 480, height: 440)
-            window.contentViewController = NSHostingController(rootView: LocalizedRoot { [weak self] in
-                UpdateWindowView(onClose: { self?.updateWindow?.close() })
+            window.contentMinSize.width = 480
+            let hosting = NSHostingController(rootView: LocalizedRoot { [weak window] in
+                UpdateWindowView(onClose: { [weak window] in window?.close() })
+                    .frame(maxWidth: .infinity)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+                        guard let window else { return }
+                        window.contentMinSize.height = ceil(height)
+                        Self.fit(window, to: CGSize(width: window.contentLayoutRect.width, height: height))
+                    }
+                    .frame(maxHeight: .infinity, alignment: .top)
             })
+            hosting.sizingOptions = []
+            window.contentViewController = hosting
             window.center()
             updateWindow = window
         }
@@ -243,13 +262,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupNotifications() {
         PulseNotificationManager.shared.setup()
-        PulseNotificationManager.shared.onNotificationClicked = { [weak self] in
+        PulseNotificationManager.shared.onNotificationClicked = { [weak self] kind, decision in
             guard let self else { return }
-            // Уведомление о кризисе места ведёт сразу в окно «Что удалить».
-            if self.monitor.care.status?.crisis_explain?.space_checklist == true {
-                self.monitor.care.spaceChecklistOpen = true
+            if kind == "space" {
+                self.monitor.care.loadFromDisk()
+                let care = self.monitor.care
+                if let decision,
+                   let pending = care.decisions.first(where: { $0.id == decision && $0.isFresh }),
+                   pending.isBuild || pending.isMemory || care.status?.crisis_explain?.space_checklist == false,
+                   self.decisions?.openDecision(decision) == true { return }
+                care.spaceChecklistOpen = true
+            } else {
+                self.showCentered()
             }
-            self.showCentered()
         }
         PulseNotificationManager.shared.drainQueue()
     }
@@ -281,10 +306,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 save(UpdateBanner(updates: demoDownloading).frame(width: 408).padding(16)
                         .background(Color.dpWindow).environment(\.colorScheme, snapshotScheme),
                      path.replacingOccurrences(of: ".png", with: "-update-banner-downloading" + snapshotSuffix))
-                save(UpdateWindowView(updates: demo).frame(width: 520, height: 520)
+                save(UpdateWindowView(updates: demo).frame(width: 520)
                         .environment(\.colorScheme, snapshotScheme),
                      path.replacingOccurrences(of: ".png", with: "-update-window" + snapshotSuffix))
-                save(UpdateWindowView(updates: demoDownloading).frame(width: 520, height: 520)
+                save(UpdateWindowView(updates: demoDownloading).frame(width: 520)
                         .environment(\.colorScheme, snapshotScheme),
                      path.replacingOccurrences(of: ".png", with: "-update-downloading" + snapshotSuffix))
                 let mover = MoveToApplicationsController(bundle: URL(fileURLWithPath: "/Volumes/DiskPulse/DiskPulse.app"),
@@ -337,12 +362,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             approximate: true, rebuild: "При возвращении к проекту потребуется пересборка")],
                         skipped: ["Chrome запущен — его кэш подождёт, пока программа закрыта"], failed: [])
                     save(ConfirmSheet(action: action, activity: care.status?.activity, plan: samplePlan,
-                                      onCancel: {}, onConfirm: {})
+                                      onCancel: {}, onConfirm: { _ in })
                             .padding(40)
                             .background(Color(NSColor.windowBackgroundColor).overlay(Color.black.opacity(0.32)))
                             .environment(\.colorScheme, scheme),
                          path.replacingOccurrences(of: ".png", with: "-sheet-\(name)" + suffix))
                 }
+                save(ConfirmSheet(action: .cleanAll, activity: care.status?.activity, plan: nil,
+                                  isPlanning: true, onCancel: {}, onConfirm: { _ in })
+                        .padding(40)
+                        .background(Color(NSColor.windowBackgroundColor).overlay(Color.black.opacity(0.32)))
+                        .environment(\.colorScheme, scheme),
+                     path.replacingOccurrences(of: ".png", with: "-sheet-planning" + suffix))
             }
             // Вопрос «удалить или оставить?» у значка — образец без настоящих путей.
             let sample = DiskDecision(id: "snapshot", sweep: "tmp_ask", path: "/private/tmp/video-frames",
@@ -415,11 +446,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     
+    /// Keep the top edge and horizontal center stable as the visible content changes.
+    private static func fit(_ window: NSWindow, to size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        let oldFrame = window.frame
+        let contentSize = NSSize(width: ceil(size.width), height: ceil(size.height))
+        let frameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize)).size
+        guard oldFrame.size != frameSize else { return }
+
+        var origin = NSPoint(x: oldFrame.midX - frameSize.width / 2, y: oldFrame.maxY - frameSize.height)
+        if window.isVisible, let bounds = window.screen?.visibleFrame {
+            origin.x = max(bounds.minX, min(origin.x, bounds.maxX - frameSize.width))
+            origin.y = max(bounds.minY, min(origin.y, bounds.maxY - frameSize.height))
+        }
+        window.setFrame(NSRect(origin: origin, size: frameSize), display: window.isVisible)
+    }
+
     private func setupPanel() {
-        let p = FloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 450, height: 610))
-        let hosting = NSHostingController(rootView: LocalizedRoot { [weak self, monitor] in ContentView(monitor: monitor, onClose: { [weak self] in
-            self?.closePanel()
-        }) })
+        let p = FloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 340))
+        let hosting = NSHostingController(rootView: LocalizedRoot { [weak self, weak p, monitor] in
+            ContentView(monitor: monitor, onClose: { [weak self] in self?.closePanel() })
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in
+                    if let p { Self.fit(p, to: size) }
+                }
+        })
+        hosting.sizingOptions = []
         p.contentViewController = hosting
         p.onResignKey = { [weak self] in
             guard let self = self else { return }
@@ -530,6 +582,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Dock and Settings open a persistent management window; the menu item stays transient.
     @objc private func openQuickPanel() { showCentered() }
 
+    @objc private func openDecisions() { decisions?.openNextDecision() }
+
     @objc private func openManagement() { showManagement() }
 
     /// «Что удалить»: панель под значком (окно поверх неё рисует ContentView), если она ещё не открыта.
@@ -588,6 +642,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor.care.refresh()
         monitor.refreshQuickStats()
         monitor.refreshFullScan(forceTabs: true)
+        panel.contentView?.layoutSubtreeIfNeeded()
         panel.center()
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -600,6 +655,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor.refreshQuickStats()
         monitor.refreshFullScan(forceTabs: true)
         
+        panel.contentView?.layoutSubtreeIfNeeded()
         if let window = sender.window {
             let buttonRect = sender.convert(sender.bounds, to: nil)
             let screenRect = window.convertToScreen(buttonRect)
@@ -618,6 +674,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if origin.x < screenFrame.minX {
                     origin.x = screenFrame.minX + 8
                 }
+                origin.y = max(screenFrame.minY, origin.y)
             }
             
             panel.setFrameOrigin(origin)

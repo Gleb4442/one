@@ -21,6 +21,12 @@ struct DiskCareCard: View {
                     .foregroundColor(.dpSignal)
             } else {
                 crisisBlock
+                if care.decisions.contains(where: \.isFresh) {
+                    Button(L("Открыть решения")) {
+                        NotificationCenter.default.post(name: Notification.Name("DiskPulse.openDecisions"), object: nil)
+                    }
+                    .buttonStyle(PulseLinkStyle())
+                }
                 buttons
                 caption
                 notice
@@ -241,92 +247,93 @@ struct DiskCareCard: View {
             .pulseHelp(L("История чисток и фоновые процессы"))
             .popover(isPresented: $showDetails, arrowEdge: .bottom) {
                 details
-                    .frame(width: 400, height: 460)
+                    .frame(width: 380)
             }
         }
     }
 
     private var details: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(L("История чисток"))
-                        .font(.system(size: 18, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                     Text(lastCleanLine)
-                        .font(.system(size: 12))
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
                 Button { showDetails = false } label: { Image(systemName: "xmark") }
-                    .buttonStyle(PulseIconButtonStyle(size: 26))
+                    .buttonStyle(PulseIconButtonStyle(size: 24))
                     .accessibilityLabel(L("Закрыть подробности"))
             }
-            .padding(20)
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 12)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+            PulseCappedScroll(height: 300) {
+                VStack(alignment: .leading, spacing: 12) {
                     if care.status?.memory != nil || !(care.status?.activity.orphans.isEmpty ?? true) {
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 10) {
                             memoryLine
                             orphanList
                         }
-                        .padding(14)
+                        .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .pulseSurface()
                     }
 
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 10) {
                         Text(L("Последние чистки"))
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .semibold))
                         let rows = Array((care.status?.history ?? []).suffix(5).reversed())
                         if rows.isEmpty {
                             Text(L("Пока не было"))
-                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                                .font(.system(size: 11.5)).foregroundStyle(.secondary)
                         }
                         ForEach(Array(rows.enumerated()), id: \.offset) { index, clean in
                             if index > 0 { Divider().opacity(0.4) }
-                            HStack(alignment: .top, spacing: 16) {
-                                VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .top, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
                                     Text(Self.time(clean.ts))
-                                        .font(.system(size: 12, weight: .medium)).monospacedDigit()
+                                        .font(.system(size: 11.5, weight: .medium)).monospacedDigit()
                                     Text(Self.trigger(clean.trigger))
-                                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
                                 }
                                 Spacer(minLength: 4)
-                                VStack(alignment: .trailing, spacing: 4) {
+                                VStack(alignment: .trailing, spacing: 3) {
                                     Text(EnginePresentation.cleanResult(clean))
-                                        .font(.system(size: 12.5, weight: (clean.freed_estimate ?? 0) > 0 ? .semibold : .regular))
+                                        .font(.system(size: 12, weight: (clean.freed_estimate ?? 0) > 0 ? .semibold : .regular))
                                         .foregroundStyle((clean.freed_estimate ?? 0) > 0 ? Color.primary : Color.secondary)
                                         .monospacedDigit()
                                     if let free = clean.free_after {
                                         Text(L("Свободно") + ": " + DiskCareBridge.bytes(free))
-                                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                                            .font(.system(size: 10.5)).foregroundStyle(.secondary)
                                     }
                                 }
                             }
                         }
                     }
-                    .padding(16)
+                    .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .pulseSurface()
                 }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 16)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
             }
 
             Divider().opacity(0.4)
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    Text(L("Короткий отчёт для агента: что занимает диск и что уже сделано."))
-                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    Button(L("Скопировать отчёт")) { care.copyReportForAgent() }
-                        .buttonStyle(PulseButtonStyle(prominent: false, height: 30, expand: false))
-                }
+            HStack(spacing: 10) {
+                Text(L("Короткий отчёт для агента: что занимает диск и что уже сделано."))
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button(L("Скопировать отчёт")) { care.copyReportForAgent() }
+                    .buttonStyle(PulseButtonStyle(prominent: false, height: 28, expand: false))
             }
-            .padding(20)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
         .background(Color.dpWindow)
     }

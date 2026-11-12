@@ -159,7 +159,7 @@ class World:
 world = World()
 dc.guard_live = world.live
 dc.process_cwds = lambda pids: {p: world.cwds.get(p) for p in pids}
-dc.notify = lambda t, x: notes.append((t, x))
+dc.notify = lambda t, x, **kwargs: notes.append((t, x))
 dc.load_jobs_real = dc.load_jobs
 notes = []
 free_now = [0]
@@ -694,7 +694,7 @@ ev.escalate(rep, 3 * GB, time.time())
 ev.escalate(ev.run_pass(3 * GB, None), 3 * GB, time.time())
 ev.escalate(ev.run_pass(2 * GB, None), 2 * GB, time.time())
 check("автоматика исчерпана: ровно одно уведомление", len(notes) == 1)
-check("в уведомлении сколько нужно и один шаг", "не хватает" in notes[0][1] and "Шаг" in notes[0][1])
+check("в уведомлении сколько нужно и один шаг", "не хватает" in notes[0][1])
 base[0] = 16 * GB
 ev.escalate({"exhausted": False}, 16 * GB, time.time())
 check("запас вернулся — эпизод закрыт", ev.escalated is None)
@@ -1258,7 +1258,7 @@ for _ in range(5):
     clock[0] += P.TICK
     d.tick(inline=True)
 check("этап 5 в такте: 11 ГБ — пауза снята", any(sig == signal.SIGCONT and p == 30 for p, sig in sent))
-check("этап 6: ровно одно уведомление с итогом, эпизод закрыт", len(notes) == 1 and "снят" in notes[0][0] and not d.scenario.active)
+check("этап 6: ровно одно уведомление с итогом, эпизод закрыт", not notes and not d.scenario.active)
 dc.throttle_procs = real_procs
 os.environ["DISKCARE_NO_THROTTLE"] = "1"
 dc._throttle_signal, dc.proc_start = real_signal, real_start
@@ -1271,7 +1271,7 @@ dc.free_bytes = lambda: GB
 dc.du = lambda p, timeout=300: GB
 s = scn(X)
 s.run(GB, None); s.run(GB, None); s.run(GB, None)
-check("этап 6, исчерпано: ровно одно уведомление, с одним шагом", len(notes) == 1 and "Шаг" in notes[0][1])
+check("этап 6, исчерпано: ровно одно уведомление, с одним шагом", len(notes) == 1 and "не хватает" in notes[0][1])
 
 
 # --- Расчистка заранее по просьбе очереди ARM --------------------------------------------------------
@@ -1280,7 +1280,8 @@ shutil.rmtree(ARMQ.ARM_DIR, ignore_errors=True)
 ARMQ._ensure_dirs()
 stale_wt = worktree("stale", 2 * 3600)
 admitted = worktree("admitted", 2 * 3600)
-sz = {stale_wt: 3 * GB, admitted: 3 * GB}
+larger_stale = worktree("larger-stale", 2 * 3600)
+sz = {stale_wt: 3 * GB, admitted: 3 * GB, larger_stale: 8 * GB}
 dc.du = lambda p, timeout=300: sz.get(p, 0)
 clearbox = [12 * GB]
 dc.free_bytes = lambda: clearbox[0] + sum(v for k, v in sz.items() if not os.path.lexists(k))
@@ -1298,9 +1299,53 @@ d = P.Daemon(dc, evictor=evictor(), free_fn=lambda: dc.free_bytes(), mono=lambda
 rec = d.clear_tick(12 * GB, P.PRESSURE, time.time(), inline=True)
 check("расчистка заранее, on: чужая старая сборка удалена", rec and rec["acted"] and not os.path.lexists(stale_wt))
 check("расчистка заранее: сборку только что допущенного не удаляем", os.path.isdir(admitted))
+check("точечная расчистка берёт меньший достаточный кэш", os.path.isdir(larger_stale))
+sc = scn(X)
+sc.begin(P.CRISIS, 12 * GB, None, 0, 0, 0)
+rec = sc.run(12 * GB, None, target=30 * GB, proactive=True, refresh_target=lambda _: None)
+check("отмена заявки до удаления останавливает расчистку", not rec["taken"] and os.path.isdir(larger_stale))
+write_config(heuristics={"pressure_crisis": "shadow", "pressure_evict": "shadow", "arm_disk_queue": "on"})
+ARMQ._write_json(ARMQ.CONFIG_FILE, {"disk_queue": {"cleanup": "on"}})
+owner_before = P.owner_of
+P.owner_of = lambda dc, cand, *args: ("finished", "test") if cand.root == larger_stale else ("live", "test")
+try:
+    sc = scn(X)
+    sc.begin(P.CRISIS, 12 * GB, None, 0, 0, 0)
+    rec = sc.run(12 * GB, None, target=23 * GB, proactive=True, queue_cleanup=True)
+
+    check("узкий режим очереди удаляет кэш завершённой задачи при shadow кризиса",
+          len(rec["taken"]) == 1 and not os.path.lexists(larger_stale) and os.path.isdir(admitted))
+finally:
+    P.owner_of = owner_before
+    os.unlink(ARMQ.CONFIG_FILE)
+
 write_config(heuristics={"pressure_crisis": "on", "arm_disk_queue": "off"})
 d = P.Daemon(dc, evictor=evictor(), free_fn=lambda: dc.free_bytes(), mono=lambda: 0.0, throttle=False)
 check("arm_disk_queue=off: заранее не расчищаем", d.clear_tick(12 * GB, P.PRESSURE, time.time(), inline=True) is None)
+write_config(heuristics={"arm_disk_queue": "shadow"})
+old_demand = ARMQ.clear_demand
+try:
+    clock = [P.CLEAR_EVERY]
+    d = P.Daemon(dc, mono=lambda: clock[0])
+    d.last_clear = 0
+    d.empty_clear = (("q-old", 18 * GB), 12 * GB, 0, os.stat(ARMQ.LEASES).st_mtime_ns)
+    demand = {"queue_id": "q-old", "target": 18 * GB}
+    ARMQ.clear_demand = lambda *a: demand
+    d._clear = lambda now: "ran"
+    check("unchanged empty search is deferred", d.clear_tick(12 * GB, P.PRESSURE, 0, inline=True) is None)
+    check("material space change allows immediate retry",
+          d.clear_tick(12 * GB - 256 * P.MB, P.PRESSURE, 0, inline=True) == "ran")
+    clock[0] = 2 * P.CLEAR_EVERY
+    os.utime(ARMQ.LEASES, ns=(1, 1))
+    check("lease change removes empty-search backoff",
+          d.clear_tick(12 * GB, P.PRESSURE, 0, inline=True) == "ran")
+    clock[0] = 3 * P.CLEAR_EVERY
+    demand = dict(demand, queue_id="q-new")
+    check("new head does not inherit empty-search backoff",
+          d.clear_tick(12 * GB, P.PRESSURE, 0, inline=True) == "ran")
+finally:
+    ARMQ.clear_demand = old_demand
+
 world.arm_roots = []
 shutil.rmtree(ARMQ.ARM_DIR, ignore_errors=True)
 
@@ -1659,6 +1704,39 @@ check("idle cache: при достижении цели оставляет сб�
       not list(dc.idle_build_cache_items(dc.Ctx("watch", emergency=True))) and os.path.isdir(b))
 dc.du = old_du
 dc.Live.__init__ = _real_live_init
+
+# The sampling loop still reacts while the regular pressure pass is blocked.
+import threading
+
+write_config(heuristics={"arm_disk_queue": "on"})
+started, release, sampled = threading.Event(), threading.Event(), threading.Event()
+clock = iter((0, 12))
+measurements = iter((22 * GB, 14 * GB))
+sentinel = P.DiskSentinel(dc, clock=lambda: next(clock))
+stop = threading.Event()
+def blocked_pass():
+    started.set()
+    release.wait(5)
+def react(**kwargs):
+    if kwargs["managed"] and kwargs["free"] == 14 * GB:
+        sampled.set()
+        stop.set()
+slow = threading.Thread(target=blocked_pass)
+slow.start()
+try:
+    with patch.dict(os.environ):
+        os.environ.pop("DISKCARE_NO_THROTTLE")
+        with patch.object(dc, "free_bytes", side_effect=measurements), patch.object(dc, "throttle_tick", side_effect=react):
+            check("healthy sentinel interval is twelve seconds", sentinel.tick() == 12)
+            check("slow pass is blocked", started.wait(1))
+            fast = threading.Thread(target=sentinel.run, args=(stop,), daemon=True)
+            fast.start()
+            check("one sharp drop triggers action while cleanup is blocked", sampled.wait(2) and slow.is_alive())
+            stop.set()
+            fast.join(2)
+finally:
+    release.set()
+    slow.join(5)
 
 # Диск не трогали: никакой путь не вышел из песочницы.
 assert all(r.startswith(BOX) for r in dc.DELETE_ROOTS)

@@ -58,6 +58,14 @@ import Testing
     snapshot.read(directory: root.path, jobsRoot: jobs)
     #expect(snapshot.sessions?.sessions.first?.title == "Other title")
     #expect(snapshot.decisions.first?.session_title == "Other title")
+    try write(["name": "Cached title"], job.appendingPathComponent("state.json"))
+    snapshot.read(directory: root.path, jobsRoot: jobs, titleRefreshInterval: 60)
+    #expect(snapshot.sessions?.sessions.first?.title == "Other title")
+    var changedReport = report
+    changedReport["updated_epoch"] = 2
+    try write(changedReport, root.appendingPathComponent("sessions.json"))
+    snapshot.read(directory: root.path, jobsRoot: jobs, titleRefreshInterval: 60)
+    #expect(snapshot.sessions?.sessions.first?.title == "Cached title")
     // An interrupted writer must not discard the last readable session inventory.
     try Data("{".utf8).write(to: root.appendingPathComponent("sessions.json"))
     Thread.sleep(forTimeInterval: 0.25)

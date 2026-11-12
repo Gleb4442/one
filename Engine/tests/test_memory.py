@@ -356,14 +356,14 @@ with patch.object(dc, "notify", lambda t, x: notes.append((t, x))), \
           and {x["sweep"] for x in pend} <= {"mem_quit", "mem_docker", "mem_sim"}
           and all(x["verb"] and x["identity"][1] for x in pend))
     check("вопросы по убыванию памяти", pend[0]["short"] == "Google Chrome")
-    check("уведомление с предложением шагов", len(notes) == 1 and "Закрыть Google Chrome?" in notes[0][1])
+    check("решение видно в приложении без баннера", not notes)
     journal = [json.loads(line) for line in open(os.environ["DISKCARE_REMOVED_LOG"], encoding="utf-8")]
     check("действие в журнале", journal[-1]["sweep"] == "memory" and journal[-1]["tier"] == "safe")
     first_id = pend[0]["id"]
     dc.memory_tick(act=True, now=NOW + 120, snap=S(pct=12), procs=WORLD, jobs={}, sims={},
                    docker=lambda: True, reap=fake_reap)
     check("повторный тик: тот же вопрос, тот же id; уведомление не повторяется",
-          dc.load_decisions()["pending"][0]["id"] == first_id and len(notes) == 1)
+          dc.load_decisions()["pending"][0]["id"] == first_id and not notes)
     # человек ответил «оставить»
     res = dc.answer_decision(first_id, False)
     check("«оставить» — ничего не исполнено", res["ok"] and osa == [])
@@ -413,9 +413,9 @@ with patch.object(dc, "notify", lambda t, x: notes.append((t, x))), \
         patch.object(dc, "process_token", lambda pid: f"tok{pid}"), patch.object(dc, "run", guarded_run):
     dc.memory_tick(act=True, now=NOW + 900, snap=S(pct=5), procs=WORLD, jobs={}, sims={},
                    docker=lambda: True, reap=lambda dry: [])
-    check("старая панель: вопросов о памяти нет, только уведомление",
+    check("старая панель: вопросов о памяти и баннера нет",
           not any(dc.is_memory_decision(x) for x in dc.load_decisions()["pending"])
-          and notes[-1][0].startswith("Память: критично"))
+          and not notes)
     with open(dc.DECISIONS_UI, "w") as fh:
         fh.write("2")
     dc.memory_tick(act=True, now=NOW + 960, snap=S(pct=5), procs=WORLD, jobs={}, sims={},

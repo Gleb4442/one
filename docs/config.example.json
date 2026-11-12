@@ -1,5 +1,6 @@
 {
   "notify": true,
+  "notify_build_ready": false,
   "auto_deep": false,
   "auto_idle_build_cache": false,
   "emergency_deep": true,

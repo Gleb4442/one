@@ -69,6 +69,9 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+# The installed engine lives inside a signed app bundle.
+sys.dont_write_bytecode = True
+
 GB = 1024 ** 3
 MB = 1024 ** 2
 HOUR = 3600
@@ -133,7 +136,7 @@ CONFIG = os.path.join(STATE_DIR, "config.json")
 NOTIFY_QUEUE = os.path.join(STATE_DIR, "notify-queue.json")
 NOTIFY_LOCK = os.path.join(STATE_DIR, "notify-queue.lock")   # тот же файл блокирует и DiskPulse
 HEARTBEAT = os.path.join(STATE_DIR, "app-heartbeat")         # DiskPulse трогает его при каждом разборе очереди
-HEARTBEAT_FRESH = 30   # с: дольше — приложение не разбирает очередь, уведомлять через osascript
+HEARTBEAT_FRESH = 30   # с: дольше — приложение не разбирает очередь
 
 
 GUARD_GB = 5           # guard: тяжёлые команды ниже этого не запускаются
@@ -214,7 +217,7 @@ def load_config():
         if not isinstance(data, dict):
             raise ValueError("config must be an object")
         for key in ("notify", "auto_deep", "emergency_deep", "erase_idle_simulators",
-                    "evict_paused_job_builds", "auto_idle_build_cache"):
+                    "evict_paused_job_builds", "auto_idle_build_cache", "notify_build_ready"):
             if key in data and not isinstance(data[key], bool):
                 raise ValueError("invalid boolean")
         for key in ("protect", "orphan_patterns"):
@@ -787,15 +790,20 @@ TRASH_DIR = os.path.join(STATE_DIR, "trash")
 CRISIS_LOG = os.environ.get("DISKCARE_CRISIS_LOG") or H("Library/Logs/diskcare-crisis.jsonl")
 
 
-def quarantine(path, entry_dir, name="item"):
-    """rename path → entry_dir/name. Только при pressure_evict=on. Возвращает identity."""
+def quarantine(path, entry_dir, name="item", queue_cleanup=False):
+    """Move an allowed path into quarantine after checking the relevant cleanup mode."""
     if not isinstance(path, str) or not path.startswith("/"):
         raise Refused(str(path))
     if not permitted(path) or not second_key(path):
         raise Refused(path)
     cfg_now = load_config()
     if heuristic_mode("pressure_evict", cfg_now) != "on" and heuristic_mode("pressure_crisis", cfg_now) != "on":
-        raise Refused("pressure_evict и pressure_crisis не включены")
+        if not queue_cleanup:
+            raise Refused("pressure_evict и pressure_crisis не включены")
+        import arm
+        arm_cfg = arm.load_config()
+        if arm.queue_mode() != "on" or arm.disk_cfg(arm_cfg).get("cleanup") != "on":
+            raise Refused("расчистка дисковой очереди не включена")
     assert_config()
     real_entry = os.path.realpath(entry_dir)
     if os.path.dirname(real_entry) != os.path.realpath(TRASH_DIR):
@@ -891,12 +899,21 @@ def journal(ctx, item, paths, approved):
            "trigger": getattr(ctx, "trigger", None) or getattr(ctx, "mode", "?"), "sweep": item.sweep, "tier": item.tier,
            "why": item.desc, "bytes": item.size, "approximate": item.approx,
            "approved": approved, "n_paths": len(paths), "paths": [short(p) for p in paths[:40]]}
+    append_json_record(REMOVED_LOG, rec)
+
+
+def append_json_record(path, rec):
+    """Serialize append and rotation across watch, pressure and user actions."""
     try:
-        os.makedirs(os.path.dirname(REMOVED_LOG), exist_ok=True)
-        if os.path.exists(REMOVED_LOG) and os.path.getsize(REMOVED_LOG) > 4 * MB:
-            os.replace(REMOVED_LOG, REMOVED_LOG + ".1")
-        with open(REMOVED_LOG, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        lock = _flock(path + ".lock", blocking=True)
+        if lock is None:
+            return
+        with lock:
+            if os.path.exists(path) and os.path.getsize(path) > 4 * MB:
+                os.replace(path, path + ".1")
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
         pass
 
@@ -4167,15 +4184,7 @@ def _set_pending_repack(gitdir, entry):
 
 
 def _log_loud(event, **data):
-    """Громко: stderr, журнал фона и уведомление."""
-    print(f"  ✗ {event}: {data}", file=sys.stderr)
-    try:
-        os.makedirs(os.path.dirname(LOG), exist_ok=True)
-        with open(LOG, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ts": dt.datetime.now().isoformat(timespec="seconds"), "event": event, **data},
-                                ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+    append_json_record(LOG, {"ts": dt.datetime.now().isoformat(timespec="seconds"), "event": event, **data})
 
 
 def git_repack(gitdir, roots, label, expect, timeout=GIT_REPACK_TIMEOUT):
@@ -5304,11 +5313,20 @@ def plan_summary(ctx, items):
     }
 
 
-def consume_plan(plan_id, request):
+def consume_plan(plan_id, request, selection=None):
     plan = _read_json(os.path.join(STATE_DIR, "pending-plan.json"), {})
     if plan.get("id") != plan_id or plan.get("config") != CFG or plan.get("request") != request or \
             not 0 <= time.time() - plan.get("updated_epoch", 0) <= 120:
         raise Refused("План устарел или изменился — выполните проверку снова")
+    if selection is not None:
+        try:
+            indices = {int(value) for value in selection.split(",")}
+        except ValueError:
+            raise Refused("Неверный выбор пунктов очистки") from None
+        items = plan["items"]
+        if not indices or min(indices) < 0 or max(indices) >= len(items):
+            raise Refused("Выбранные пункты отсутствуют в плане очистки")
+        plan["items"] = [item for index, item in enumerate(items) if index in indices]
     os.unlink(os.path.join(STATE_DIR, "pending-plan.json"))
     return plan
 
@@ -5357,17 +5375,11 @@ def _summarize(kind, messages):
 
 
 def log_run(ctx, results, free_after):
-    try:
-        os.makedirs(os.path.dirname(LOG), exist_ok=True)
-        with open(LOG, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({
-                "ts": dt.datetime.now().isoformat(timespec="seconds"),
-                "mode": ctx.mode, "emergency": ctx.emergency, "deep": ctx.deep,
-                "free_before": ctx.free_before, "free_after": free_after,
-                "sweeps": results,
-            }, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+    append_json_record(LOG, {
+        "ts": dt.datetime.now().isoformat(timespec="seconds"),
+        "mode": ctx.mode, "emergency": ctx.emergency, "deep": ctx.deep,
+        "free_before": ctx.free_before, "free_after": free_after, "sweeps": results,
+    })
 
 
 def _block(ctx, item, reason):
@@ -5894,11 +5906,9 @@ ROUTINE_EVERY = 6 * HOUR      # плановая safe-чистка, даже к�
 USELESS_FREED = 512 * MB      # чистка нашла меньше — мусора нет, дело в живой работе
 BLOCKED_RETRY = 15 * 60       # план есть, но заблокирован проверками — повтор скоро, без отката
 FAST_MELT = 2 * GB / HOUR     # место тает быстрее — паузы 30 мин/4 ч не ждать, повтор через BLOCKED_RETRY
-BLOCKED_NOTIFY_EVERY = 2 * HOUR
 REFILL_WINDOW = 2 * HOUR
 HOOK_MIN_GAP = 10 * 60        # хук сессии чистит не чаще (кроме аварии)
 SAMPLE_KEEP = 6 * HOUR
-NOTIFY_REPEAT = 2 * HOUR
 
 LEVELS = ["ok", "tight", "low", "refilling", "critical"]
 
@@ -6602,7 +6612,7 @@ def is_diskpulse_running():
         return False
 
 
-def _enqueue_notification(title, text):
+def _enqueue_notification(title, text, *, kind="review", limit=None, decision=None, amount=None):
     """Чтение-изменение-запись очереди под flock: engine, watch и приложение не теряют записей."""
     import fcntl
     os.makedirs(STATE_DIR, exist_ok=True)
@@ -6617,55 +6627,65 @@ def _enqueue_notification(title, text):
                     return False
                 time.sleep(0.02)
         queue = _read_json(NOTIFY_QUEUE, [])
-        queue.append({"id": uuid.uuid4().hex, "title": title, "text": text, "ts": time.time()})
-        return _write_atomic(NOTIFY_QUEUE, json.dumps(queue[-10:], ensure_ascii=False))
+        if kind == "space":
+            queue = [item for item in queue if item.get("kind") != "space"]
+            episode = os.path.join(STATE_DIR, "space-notice")
+            if os.path.exists(episode):
+                return False
+        queue.append({"id": uuid.uuid4().hex, "title": title, "text": text, "ts": time.time(),
+                      "kind": kind, "limit": limit, "decision": decision, "amount": amount})
+        written = _write_atomic(NOTIFY_QUEUE, json.dumps(queue[-10:], ensure_ascii=False))
+        if written and kind == "space":
+            _write_atomic(episode, str(limit))
+        return written
 
 
-def notify(title, text):
-    if is_diskpulse_running():
-        try:
-            if _enqueue_notification(title, text):
-                return
-        except Exception:
-            pass
-    run(["osascript", "-e", "on run argv", "-e",
-         "display notification (item 2 of argv) with title (item 1 of argv)",
-         "-e", "end run", title, text], timeout=10, any_code=True)
-
-
-def maybe_notify_blocked(state, last, now):
-    """План ≥ 1 ГБ заблокирован проверками — сказать человеку, с причиной.
-    Не чаще BLOCKED_NOTIFY_EVERY для того же набора пунктов."""
-    if not last or (last.get("blocked_bytes") or 0) < GB or not config().get("notify", True):
+def notify(title, text, *, kind="review", limit=None, decision=None, amount=None):
+    """Only the signed app submits system notifications."""
+    if kind not in ("ready", "ready-once") and not config().get("notify", True):
         return False
-    key = hashlib.sha1("|".join(sorted(b["description"] for b in last.get("blocked") or [])).encode()).hexdigest()[:12]
-    sent = state.get("blocked_notified") or {}
-    if sent.get("key") == key and now - sent.get("ts", 0) < BLOCKED_NOTIFY_EVERY:
+    try:
+        if not _enqueue_notification(title, text, kind=kind, limit=limit, decision=decision, amount=amount):
+            return False
+        app = os.path.realpath(os.path.join(os.path.dirname(__file__), "../../.."))
+        if app.endswith("/DiskPulse.app") and os.path.isdir(app) and not is_diskpulse_running():
+            run(["/usr/bin/open", "-g", "-j", "-a", app], timeout=5, any_code=True)
+        return True
+    except (OSError, ValueError):
         return False
-    top = (last.get("blocked") or [{}])[0]
-    notify("Диск: уборка заблокирована проверками",
-           f"План {fmt(last['blocked_bytes'])} не удалён. Крупнее всего: {top.get('description', '?')}"
-           f" — {top.get('reason', '?')}. Подробно: `diskcare.py status`.")
-    state["blocked_notified"] = {"ts": int(now), "key": key}
-    save_state(state)
-    return True
 
 
-def maybe_notify(state, level, head, now):
-    """Только когда стало хуже, или плохое держится дольше NOTIFY_REPEAT."""
-    prev = state.get("level", "ok")
-    last = state.get("notified", {})
-    worse = LEVELS.index(level) > LEVELS.index(prev) if prev in LEVELS else False
-    bad = level in ("low", "refilling", "critical")
-    stale = now - last.get("ts", 0) >= NOTIFY_REPEAT
-    # Гистерезис: у порога 20 ГБ уровень дёргается low↔tight после каждой
-    # чистки — тот же уровень повторно объявляется не чаще NOTIFY_REPEAT.
-    worse = worse and (last.get("level") != level or stale)
-    repeat = bad and level != "low" and stale
-    if bad and (worse or repeat) and config().get("notify", True):
-        notify("Диск: " + {"low": "мало места", "refilling": "мусора нет, место занято работой",
-                           "critical": "авария"}[level], head)
-        state["notified"] = {"ts": int(now), "level": level}
+def reset_space_notice(free):
+    import fcntl
+    path = os.path.join(STATE_DIR, "space-notice")
+    if free is None or not os.path.exists(path):
+        return
+    try:
+        with open(NOTIFY_LOCK, "a+") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with open(path, encoding="utf-8") as fh:
+                target = int(fh.read())
+            if free >= target:
+                os.unlink(path)
+    except (OSError, ValueError):
+        pass
+
+
+def notify_space(free, target):
+    if free is None or free >= target:
+        return False
+    now = time.time()
+    pending = (item for item in load_decisions()["pending"] if item.get("expires", 0) > now
+               and item.get("bytes") and not is_memory_decision(item) and not is_build_decision(item))
+    decision = max(pending, key=lambda item: item["bytes"], default=None)
+    if decision:
+        build = decision.get("sweep") == "live_build_ask"
+        body = ("Если удалить эту сборку, её придётся собрать заново." if build
+                else "Проверьте, какие данные можно удалить.")
+        return notify("Можно освободить место", body,
+                      kind="space", limit=target, decision=decision["id"], amount=decision["bytes"])
+    return notify("Нужно освободить место", "После автоуборки места всё ещё не хватает.",
+                  kind="space", limit=target)
 
 
 def maintenance_status(cfg, now):
@@ -6681,6 +6701,7 @@ def maintenance_status(cfg, now):
         "configured": os.path.exists(AGENT_PLIST),
         "interval_s": 300,
         "notify": cfg.get("notify", True),
+        "notify_build_ready": cfg.get("notify_build_ready", False),
         "deep": cfg.get("auto_deep", False),
         "emergency_deep": cfg.get("emergency_deep", True),
         "idle_build_cache": cfg.get("auto_idle_build_cache", False),
@@ -6904,11 +6925,8 @@ def refresh_status(state, note=None, running=None, procs=None, jobs=None, persis
     level, eta_h = assess(state, free, rate, now)
     procs = procs if procs is not None else ps_procs()
     act = activity_snapshot(procs, jobs if jobs is not None else load_jobs())
-    head = headline(level, free, rate, act, disc=live_discovery(state.get("discovery")),
-                    blocked=blocked_summary(state.get("last_clean"), now))
     if persist:
-        tip = attribution_tip(state, now) if level in ("low", "refilling", "critical") else None
-        maybe_notify(state, level, head + (" " + tip if tip else ""), now)
+        reset_space_notice(free)
         state["level"] = level
         save_state(state)
     return write_status(state, free, rate, level, eta_h, act, note=note, running=running,
@@ -7037,8 +7055,6 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
         except Exception:
             pass   # предложение человеку не должно ронять чистку
     status = refresh_status(state, procs=ctx.live.procs, jobs=ctx.jobs)
-    if trigger not in ("decision", "session") and not (mode == "watch" and CFG.get("auto_idle_build_cache") is True):
-        maybe_notify_blocked(state, rec, time.time())
     if not quiet and rec.get("blocked_bytes", 0) >= USELESS_FREED:
         print(f"\nЗаблокировано проверками: {fmt(rec['blocked_bytes'])} (это не «мусора нет»):")
         for b in rec["blocked"][:10]:
@@ -7259,10 +7275,6 @@ def scan_live_build_decisions(free, crisis=False, now=None, ctx=None):
         builds = [x for x in keep if is_build_decision(x)]   # пауза сборок — впереди
         fresh["pending"] = builds + [x for x in keep if not is_build_decision(x)] + pending
     update_decisions(merge)
-    if new and not decisions_ui_alive() and config().get("notify", True):
-        notify("Диск: нужно ваше решение",
-               f"{new[0]['title']} {new[0]['short']} — {fmt(new[0]['bytes'])}."
-               f" Ответить: DiskPulse или `diskcare.py decisions`.")
     return new
 
 
@@ -7406,14 +7418,12 @@ def journal_pressure(event, meta, why):
     """Что сделал вытеснитель: строка в журнал удалённого (что, откуда, сколько, почему, кем)."""
     if event not in ("removed", "restored", "held"):
         return
-    os.makedirs(os.path.dirname(REMOVED_LOG), exist_ok=True)
     rec = {"ts": dt.datetime.now().isoformat(timespec="seconds"), "trigger": "pressure",
            "sweep": "pressure_" + str(meta.get("kind")), "tier": "auto", "event": event, "why": why,
            "bytes": meta.get("bytes"), "approved": False, "n_paths": 1, "paths": [short(meta.get("orig"))],
            "idle_s": meta.get("idle_s"), "task_tier": meta.get("tier"), "job": meta.get("job"),
            "free_before": meta.get("free_before")}
-    with open(REMOVED_LOG, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    append_json_record(REMOVED_LOG, rec)
 
 
 def record_pressure(report):
@@ -7440,15 +7450,10 @@ def record_pressure(report):
 
 def journal_note(x, why):
     """Отказ человека тоже в журнале: видно, что спрашивали и что ответили."""
-    try:
-        os.makedirs(os.path.dirname(REMOVED_LOG), exist_ok=True)
-        with open(REMOVED_LOG, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ts": dt.datetime.now().isoformat(timespec="seconds"), "trigger": "decision",
-                                 "sweep": x["sweep"], "tier": "ask", "why": why, "bytes": x["bytes"],
-                                 "approximate": False, "approved": False, "kept": True, "n_paths": 0,
-                                 "paths": [x["short"]]}, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+    append_json_record(REMOVED_LOG, {"ts": dt.datetime.now().isoformat(timespec="seconds"), "trigger": "decision",
+                           "sweep": x["sweep"], "tier": "ask", "why": why, "bytes": x["bytes"],
+                           "approximate": False, "approved": False, "kept": True, "n_paths": 0,
+                           "paths": [x["short"]]})
 
 
 
@@ -8741,15 +8746,23 @@ def scan_sessions(now=None, live=None, budget=SESSION_SCAN_BUDGET, only_ids=None
 
 
 def backups_summary():
-    total = count = 0
+    total = count = manual_bytes = manual_count = 0
     oldest = None
     for d in glob.glob(os.path.join(glob.escape(BACKUP_ROOT), "*", "*")):
-        if os.path.isdir(d) and not os.path.islink(d):
-            count += 1
-            total += du(d, timeout=30)
-            day = os.path.basename(os.path.dirname(d))
-            oldest = day if oldest is None or day < oldest else oldest
-    return {"bytes": total, "count": count, "oldest": oldest, "path": short(BACKUP_ROOT), "days": backup_days()}
+        parent = os.path.dirname(d)
+        if os.path.islink(parent) or os.path.islink(d) or not os.path.isdir(d):
+            continue
+        count += 1
+        size = du(d, timeout=30)
+        total += size
+        day = os.path.basename(parent)
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            manual_count += 1
+            manual_bytes += size
+        elif oldest is None or day < oldest:
+            oldest = day
+    return {"bytes": total, "count": count, "oldest": oldest, "path": short(BACKUP_ROOT), "days": backup_days(),
+            "manual_bytes": manual_bytes, "manual_count": manual_count}
 
 
 def prune_backups(now=None):
@@ -8863,6 +8876,9 @@ def sessions_lines(data, show_all=False, agent=None):
     offered = [s for s in ss if s.get("offered") or s.get("listed")]
     out = [f"Неактивные сессии (порог {data['idle_hours']:g} ч) · освободится {fmt(data['offered_bytes'])}"
            f" · бэкапы {fmt(data['backups']['bytes'])} ({data['backups']['count']}, хранятся {data['backups']['days']:g} дн.)"]
+    if data["backups"].get("manual_count"):
+        out.append(f"Вне автоматического срока: {fmt(data['backups']['manual_bytes'])} "
+                   f"({data['backups']['manual_count']} архивов в каталогах без стандартной даты).")
     groups = [g for g in (data.get("agents") or agents_summary(data["sessions"])) if g.get("listed")]
     if groups and agent is None:
         out.append("По агентам: " + " · ".join(f"{g['name']} {g['listed']}" for g in groups))
@@ -8947,8 +8963,7 @@ SESSION_SCAN_KEY = "sessions_scan_epoch"
 
 
 def maybe_scan_sessions(state, now):
-    """Из watch: раз в session_scan_hours — инвентарь сессий и события (заранее,
-    независимо от свободного места). Новое крупное — уведомление."""
+    """Из watch: фоновый инвентарь сессий и события для истории."""
     if os.environ.get("DISKCARE_NO_SESSION_SCAN"):
         return None   # тесты watch: не обходить настоящие сессии машины
     if now - state.get(SESSION_SCAN_KEY, 0) < session_scan_hours() * HOUR:
@@ -8959,9 +8974,6 @@ def maybe_scan_sessions(state, now):
     prune_backups(now)
     events = announce_sessions(sessions)
     data = write_sessions(sessions, sc, events)
-    if events and data["offered_bytes"] >= GB and config().get("notify", True):
-        n = sum(1 for s in sessions if s.get("offered") and s.get("freeable"))
-        notify("Неактивные сессии агентов", f"{n} шт., освободится {fmt(data['offered_bytes'])} — откройте DiskPulse")
     return data
 
 
@@ -9566,7 +9578,6 @@ def session_action(sid, action, token, approve=False, dry_run=False, wait=90, ag
 
 
 DISCOVER_EVERY = 3 * HOUR         # при нехватке места; в аварии — раз в 30 мин
-DISCOVER_NOTIFY_EVERY = 6 * HOUR
 
 
 def maybe_discover(state, level, now, force=False):
@@ -9583,35 +9594,12 @@ def maybe_discover(state, level, now, force=False):
     disc = discover(budget=20, prev=state.get("discovery")) if due else None
     if disc is not None:
         state["discovery"] = disc
-    autonomous = CFG.get("auto_idle_build_cache") is True
-    pending = disc and pending_decision(disc) if not autonomous else None
-    if pending and level in ("low", "refilling", "critical") and config().get("notify", True):
-        sent = state.get("discovery_notified") or {}
-        if sent.get("path") != pending[1] or now - sent.get("ts", 0) >= DISCOVER_NOTIFY_EVERY:
-            notify("Диск: нужно ваше решение",
-                   f"{fmt(pending[0])} неопознанного, крупнее всего {pending[1]}. Автоуборка такое не"
-                   f" трогает — DiskPulse → «Глубже…» или `diskcare.py audit`.")
-            state["discovery_notified"] = {"ts": int(now), "path": pending[1]}
-    offers = fresh_offers(state, now)
-    total = sum(o["bytes"] for o in (offers or {}).get("items", []))
-    if not autonomous and offers and total >= 2 * GB and level in ("low", "refilling", "critical") and config().get("notify", True):
-        sent = state.get("offers_notified") or {}
-        if now - sent.get("ts", 0) >= DISCOVER_NOTIFY_EVERY:
-            top = ", ".join(f"{o['label']} {fmt(o['bytes'])}" for o in offers["items"][:3])
-            notify("Диск: нужно ваше решение",
-                   f"Данные, которые движок сам не удаляет: {top}. Как чистить — `diskcare.py status`.")
-            state["offers_notified"] = {"ts": int(now)}
-    new = []
     if ask:
         state["decisions_ts"] = int(now)
         try:
-            new = scan_decisions(free_bytes(), now)
+            scan_decisions(free_bytes(), now)
         except Exception:
             pass   # поиск решений не должен ронять тик
-    if not autonomous and new and not decisions_ui_alive() and config().get("notify", True):
-        notify("Диск: нужно ваше решение",
-               f"{new[0]['title']} {new[0].get('session_title') or new[0]['short']} — {fmt(new[0]['bytes'])}."
-               f" Ответить: DiskPulse → «Глубже…» или `diskcare.py decisions`.")
     save_state(state)
     return disc
 
@@ -10305,15 +10293,10 @@ def mem_sync_decisions(offers, now=None):
 
 def journal_memory(trigger, sweep, tier, why, bytes_, what, approved):
     """Действие с памятью — строкой в общий журнал (diskcare.py history)."""
-    try:
-        os.makedirs(os.path.dirname(REMOVED_LOG), exist_ok=True)
-        with open(REMOVED_LOG, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ts": dt.datetime.now().isoformat(timespec="seconds"), "trigger": trigger,
-                                 "sweep": sweep, "tier": tier, "why": why, "bytes": bytes_,
-                                 "approximate": True, "approved": approved, "memory": True, "n_paths": 1,
-                                 "paths": [what[:160]]}, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+    append_json_record(REMOVED_LOG, {"ts": dt.datetime.now().isoformat(timespec="seconds"), "trigger": trigger,
+                           "sweep": sweep, "tier": tier, "why": why, "bytes": bytes_,
+                           "approximate": True, "approved": approved, "memory": True, "n_paths": 1,
+                           "paths": [what[:160]]})
 
 
 def mem_headline(level, snap, eta, groups):
@@ -10347,24 +10330,6 @@ def mem_advice(level, groups, offers, snap=None):
         tips.append(f"На диске {fmt(disk)} — своп расти не может; «Глубже…» найдёт скрытые кэши,"
                     f" старые логи и установщики.")
     return tips
-
-
-def maybe_notify_memory(st, level, head, tips, now):
-    """Уведомление о памяти: уровень ухудшился до pressure/critical, а автоматика не
-    помогла; тот же уровень повторно — не чаще NOTIFY_REPEAT, как у диска."""
-    if level not in ("pressure", "critical") or not config().get("notify", True):
-        return False
-    last = st.get("notified") or {}
-    worse = MEM_LEVELS.index(level) > MEM_LEVELS.index(last.get("level", "ok")) \
-        if last.get("level") in MEM_LEVELS else True
-    if not worse and now - last.get("ts", 0) < NOTIFY_REPEAT:
-        return False
-    where = "" if decisions_ui_alive() else " Ответить: `diskcare.py decisions`."
-    notify("Память: " + ("критично — macOS скоро начнёт закрывать программы" if level == "critical"
-                         else "не хватает"),
-           head + (". Предлагаю: " + " ".join(tips[:2]) if tips else "") + where)
-    st["notified"] = {"ts": int(now), "level": level}
-    return True
 
 
 def memory_panel_ok():
@@ -10471,8 +10436,6 @@ def memory_tick(act=False, trigger="manual", now=None, snap=None, procs=None, jo
             asked = mem_sync_decisions(offers if need else [], now)
         head = mem_headline(level, snap, eta, groups)
         tips = mem_advice(level, groups, offers, snap)
-        if act and urgent and (sum(k["bytes"] for k in auto) if do else 0) < MEM_AUTO_ENOUGH:
-            maybe_notify_memory(st, level, head, tips, now)
         swap = snap.get("swap") or {}
         vm = snap.get("vm") or {}
         pending = [x for x in load_decisions()["pending"] if str(x.get("sweep", "")).startswith("mem_")]
@@ -10664,8 +10627,6 @@ def watch():
             shadow_log("memory_link", now, would=alt_mode, actual=mode, why=alt_why,
                        free_bytes=free, memory=(mem or {}).get("level"))
     if mode is None:
-        if free is not None and free >= IDLE_BUILD_START_GB * GB:
-            state.pop("idle_build_help", None)
         maybe_discover(state, level, now)   # статус ниже подхватит находку
         try:
             maybe_warm_plan(state, level, now)
@@ -10688,15 +10649,6 @@ def watch():
         state, trigger, "watch", deep=soon_deep, emergency=(mode == "emergency"), budget=budget)
     print(f"  {fmt(status['last_clean']['free_before'])} → {fmt(free_after)}, "
           f"найдено {fmt(sum(results.values()))}; уровень {status['level']}", flush=True)
-    if CFG.get("auto_idle_build_cache") is True and free_after is not None:
-        if free_after >= IDLE_BUILD_START_GB * GB:
-            state.pop("idle_build_help", None)
-        elif not state.get("idle_build_help") and CFG.get("notify", True):
-            notify("Диск: нужно ваше решение",
-                   f"После автоуборки свободно {fmt(free_after)}. До запаса в {IDLE_BUILD_START_GB} ГБ не хватает "
-                   f"{fmt(IDLE_BUILD_START_GB * GB - free_after)}. Откройте DiskPulse → «Глубже…», чтобы проверить оставшиеся варианты.")
-            state["idle_build_help"] = True
-        save_state(state)
     disc = maybe_discover(state, status["level"], time.time(), force=(mode == "routine"))
     if mode in ("routine", "clean"):
         try:
@@ -10704,14 +10656,13 @@ def watch():
                 refresh_status(state)
         except Exception:
             pass
+    target = IDLE_BUILD_START_GB * GB
+    if mode != "routine" and not status["last_clean"].get("failed"):
+        notify_space(free_after, target)
     if disc:
         refresh_status(state)
         for line in discovery_lines(disc, limit=3):
             print("  неучтённое: " + line, flush=True)
-    if mode != "routine" and status["last_clean"]["freed_estimate"] >= 2 * GB \
-            and config().get("notify", True):
-        notify("Диск: автоуборка", f"Удалено по оценке {fmt(status['last_clean']['freed_estimate'])}, "
-                                   f"свободно {fmt(free_after)}")
 
 
 # --- guard: не пускать тяжёлое, когда места нет ---------------------------
@@ -10851,9 +10802,9 @@ def proc_start(pid):
         return None
 
 
-def throttle_procs():
+def throttle_procs(timeout=20):
     """[{pid, ppid, uid, stopped, etime, cmd}] или None, если ps не ответил."""
-    out = run(["ps", "-Ao", "pid=,ppid=,uid=,stat=,etime=,command="], timeout=20)
+    out = run(["ps", "-Ao", "pid=,ppid=,uid=,stat=,etime=,command="], timeout=timeout)
     if out is None:
         return None
     procs = []
@@ -10950,7 +10901,7 @@ def _throttle_extra(now=None):
 
 
 def _save_throttle(entries, extra):
-    _write_atomic(THROTTLE_FILE, json.dumps({"paused": entries, "spared": extra.get("spared") or [],
+    return _write_atomic(THROTTLE_FILE, json.dumps({"paused": entries, "spared": extra.get("spared") or [],
                                              "notices": (extra.get("notices") or [])[-THROTTLE_NOTICES:]},
                                             ensure_ascii=False))
 
@@ -10995,18 +10946,6 @@ def _pause_texts(free, eta_s, pause_gb, resume_gb, running, last_one, force):
     return why, when
 
 
-def _announce_pause(cfg):
-    """Паузу сборки человек узнаёт всегда (heuristics.crisis_explain, по умолчанию on), даже когда
-    кризисный сценарий глушит остальные уведомления; выключить — общий notify: false."""
-    try:
-        user = config()
-    except Exception:
-        user = {}
-    if heuristic_mode("crisis_explain", user) != "off":
-        return user.get("notify", True) is not False
-    return cfg.get("notify", True) is not False
-
-
 def throttle_summary(cfg=None):
     """Для статуса: что приостановлено очередью сборок (без ps и сигналов)."""
     cfg = cfg if cfg is not None else config()
@@ -11042,7 +10981,33 @@ def _resume_entry(e, act):
     return done
 
 
-def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=None, want_paused=None, resume_at_gb=None):
+def managed_build_roots(roots, procs):
+    """Require a live ARM lease, a matching executable, and a verified ancestor."""
+    import arm
+    import cmdclass
+    parents = {p["pid"]: p["ppid"] for p in procs}
+    bindings = [(l.get("child_pid"), l.get("child_start"), None) if l.get("source") == "run"
+                else (l.get("agent_pid"), l.get("agent_start"), l.get("label"))
+                for l in arm.leases(include_expired=True)
+                if l.get("class") in ("build", "test")]
+    verified = [(pid, start, label) for pid, start, label in bindings
+                if start and pid in parents and proc_start(pid) == start]
+    for root in roots:
+        chain = set()
+        pid = root["pid"]
+        while pid in parents and pid not in chain:
+            chain.add(pid)
+            pid = parents[pid]
+        command = root["cmd"]
+        tool = os.path.basename(command.split()[0])
+        label = {"swift-build": "swift build", "swift-test": "swift test"}.get(tool)
+        label = label or cmdclass.heavy_command(command)
+        if any(pid in chain and (expected is None or expected == label)
+               for pid, _, expected in verified):
+            yield root
+
+
+def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=None, want_paused=None, resume_at_gb=None, managed=False):
     """Один проход очереди сборок. act=False — только сказать, что было бы сделано.
     eta_s — секунд до нуля по скорости падения (None — не падает или неизвестно).
     want_paused — кризисный сценарий: сколько сборок должно стоять (-1 — все, кроме самой
@@ -11052,6 +11017,8 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
     now = now if now is not None else time.time()
     enabled = cfg.get("throttle", True) is not False
     pause_gb, resume_gb = _throttle_limits(cfg)
+    if managed:
+        resume_gb = max(resume_gb, pause_gb + 2)
     if resume_at_gb is not None:
         resume_gb = max(float(resume_at_gb), pause_gb)
     free = free if free is not None else free_bytes()
@@ -11066,7 +11033,7 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
         if not enabled and not entries:
             report["skip"] = "выключено"
             return report
-        procs = procs if procs is not None else throttle_procs()
+        procs = procs if procs is not None else throttle_procs(timeout=1) if managed else throttle_procs()
         if procs is None:
             report["error"] = "ps не ответил"
             return report
@@ -11077,6 +11044,11 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
             root = by_pid.get(e["pid"])
             alive = root is not None and e.get("start") and proc_start(e["pid"]) == e["start"]
             if alive and root["stopped"]:
+                if act and managed and free is not None and free < resume_gb * GB:
+                    for child in e.get("children", []):
+                        proc = by_pid.get(child["pid"])
+                        if proc and not proc["stopped"] and proc_start(proc["pid"]) == child["start"]:
+                            _throttle_signal(proc["pid"], signal.SIGSTOP)
                 kept.append(e)
                 continue
             # корня нет или его продолжил кто-то другой — потомков не держать замороженными
@@ -11087,6 +11059,8 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
         entries = kept
         mine = {e["pid"] for e in entries}
         roots = build_roots(procs)
+        if managed:
+            roots = list(managed_build_roots(roots, procs))
         running = [r for r in roots if r["pid"] not in mine and not r["stopped"]]
         # «Продолжить» человека: эту сборку очередь сама не останавливает THROTTLE_SPARE_S.
         spared = {x["pid"] for x in extra["spared"] if x.get("start") and proc_start(x["pid"]) == x["start"]}
@@ -11111,11 +11085,16 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
                       # а без места — только после долгого ожидания и не у самого нуля
                       or (not running and ((free is not None and free >= pause_gb * GB and not falling_fast)
                                            or (overdue and not near_zero))))
+        if managed:
+            may_resume = free is not None and free >= resume_gb * GB and not falling_fast
         if want_paused and free is not None and free < resume_gb * GB and running:
             may_resume = False   # идёт сценарий: стоящие ждут порога, даже если других нет
         by_level = free is not None and free < pause_gb * GB
         by_eta = free is not None and eta_s is not None and eta_s < THROTTLE_ETA_S and free < THROTTLE_ETA_GB * GB
         last_one = free is not None and eta_s is not None and free < THROTTLE_LAST_GB * GB and eta_s < THROTTLE_LAST_ETA_S
+        if managed:
+            last_one = by_level
+            by_eta = False
         need_pause = enabled and (by_level or by_eta)
         if not enabled:
             report["skip"] = "выключено"
@@ -11149,15 +11128,25 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
                 kids = [{"pid": k["pid"], "start": s} for k in build_descendants(procs, r["pid"])
                         for s in [proc_start(k["pid"])] if s and not k["stopped"]]
                 name = _build_name(r["cmd"])
+                entry = {"pid": r["pid"], "start": start, "name": name, "cmd": r["cmd"][:300],
+                         "ts": int(now), "free": free, "children": kids, "by": "engine",
+                         "why": why, "when": when, "resume_gb": resume_gb}
+                if managed:
+                    entry.update(why=f"свободно {fmt(free)}",
+                                 when=f"Продолжу от {resume_gb:g} ГБ свободного места.")
                 ok = True
                 if act:
-                    ok = _throttle_signal(r["pid"], signal.SIGSTOP)   # корень первым: не плодит новых
-                    for k in kids:
-                        _throttle_signal(k["pid"], signal.SIGSTOP)
+                    # Persist the intent before stopping anything so a restart can recover it.
+                    if not _save_throttle(entries + [entry], extra):
+                        report["error"] = "could not persist pause intent"
+                        break
+                    ok = proc_start(r["pid"]) == start and _throttle_signal(r["pid"], signal.SIGSTOP)
+                    if ok:
+                        for k in kids:
+                            if proc_start(k["pid"]) == k["start"]:
+                                _throttle_signal(k["pid"], signal.SIGSTOP)
                 if ok:
-                    entries.append({"pid": r["pid"], "start": start, "name": name, "cmd": r["cmd"][:300],
-                                    "ts": int(now), "free": free, "children": kids, "by": "engine",
-                                    "why": why, "when": when, "resume_gb": resume_gb})
+                    entries.append(entry)
                     report.setdefault("targets", []).append(r["pid"])
                     report.update(action="pause", target={"pid": r["pid"], "name": name,
                                                           "pids": [r["pid"]] + [k["pid"] for k in kids]})
@@ -11176,12 +11165,10 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
             if report.get("notice"):
                 extra["notices"].append(report["notice"])
             _save_throttle(entries, extra)
-            pause_note = report["action"] == "pause" and _announce_pause(cfg)
-            if title and (pause_note or (report["action"] != "pause" and cfg.get("notify", True))):
-                try:
-                    notify(title[0], title[1])
-                except Exception:
-                    pass
+            if (report["action"] == "resume"
+                    and report["target"]["pid"] in report["target"]["pids"]
+                    and config().get("notify_build_ready", False)):
+                notify("Сборка продолжилась", "DiskPulse снял её с паузы.", kind="ready")
             if report["action"]:
                 print(f"{dt.datetime.now().isoformat(timespec='seconds')} throttle: {report['action']} "
                       f"{report['target']['name']} pid {report['target']['pid']}, свободно {fmt(free)}", flush=True)
@@ -11191,7 +11178,7 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
 def throttle_safe():
     """Проход очереди из watch/scheduled: ошибки не роняют тик. Тесты движка
     (DISKCARE_NO_THROTTLE) живым сборкам сигналов не шлют."""
-    if os.environ.get("DISKCARE_NO_THROTTLE"):
+    if os.environ.get("DISKCARE_NO_THROTTLE") or heuristic_mode("arm_disk_queue", config()) == "on":
         return None
     # Постоянный процесс жив и действует сам: у него есть прогноз, у этого тика нет —
     # иначе тик раз в 5 мин продолжал бы то, что процесс приостановил по прогнозу.
@@ -11485,8 +11472,7 @@ def crisis_explain_section(now=None):
 def crisis_explain_tick(free, rate, crisis=False, now=None, procs=None, jobs=None, cwds=None,
                         mem=None, swap=None, state=None, pressure=None):
     """Один проход объяснения. Зовут постоянный процесс (раз в 20 с, пока мало места) и watch
-    (без него). Ничего не удаляет и не останавливает: пишет сводку, задаёт вопросы, уведомляет
-    раз на ступень (вход, ниже 1 ГБ). Возвращает сводку или None (объяснять нечего)."""
+    (без него). Ничего не удаляет и не останавливает: пишет сводку и вопросы для приложения."""
     now = now if now is not None else time.time()
     cfg = config()
     mode = heuristic_mode("crisis_explain", cfg)
@@ -11527,30 +11513,11 @@ def crisis_explain_tick(free, rate, crisis=False, now=None, procs=None, jobs=Non
         shadow_log("crisis_explain", now, would="explain", actual="none", free_bytes=free,
                    builds=len(builds), text=sec["headline"])
         return sec
-    stage = "low" if free < CRISIS_EXPLAIN_LOW_GB * GB else "enter"
-    told = st.get("told") if was else []
-    told = told if isinstance(told, list) else []
     sec["since"] = st.get("since") if was and st.get("since") else int(now)
-    _write_atomic(CRISIS_EXPLAIN_FILE, json.dumps({"active": True, "since": sec["since"], "told": told,
+    _write_atomic(CRISIS_EXPLAIN_FILE, json.dumps({"active": True, "since": sec["since"],
                                                    "section": sec}, ensure_ascii=False))
     _patch_status(sec, key="crisis_explain")
     build_sync_decisions(sec, builds, now)
-    if stage not in told and cfg.get("notify", True) is not False:
-        running = len([b for b in builds if not b["paused"]])
-        who = (f"Пишут {len(builds)} сб. (идут {running}, на паузе {len(builds) - running})" if builds
-               else "Сборок нет")
-        who += f", своп {fmt(swap)}." if swap else "."
-        where = " В DiskPulse можно поставить сборку на паузу." if decisions_ui_alive() and running \
-            else (" Ответить: `diskcare.py decisions`." if running else "")
-        if sec["space_checklist"]:
-            where += " Что удалить — список в DiskPulse."
-        try:
-            notify("Диск: " + sec["headline"].rstrip("."), who + where)
-        except Exception:
-            pass
-        told = sorted(set(told) | {"enter", stage})   # вошли сразу ниже 1 ГБ — «вход» уже сказан
-        _write_atomic(CRISIS_EXPLAIN_FILE, json.dumps({"active": True, "since": sec["since"], "told": told,
-                                                       "section": sec}, ensure_ascii=False))
     return sec
 
 
@@ -11985,7 +11952,8 @@ def space_options(now=None, free=None, live=None, cfg=None):
     untouched = space_untouched()
     offers = fresh_offers(load_state(), now) or {}
     manual = [f"{o['label']} {_gb(o['bytes'])} — {o['how']}" for o in offers.get("items") or []]
-    rep = {"mode": mode, "updated_epoch": int(now), "free_bytes": free, "target_bytes": target,
+    rep = {"mode": mode, "plan_id": uuid.uuid4().hex, "updated_epoch": int(now),
+           "free_bytes": free, "target_bytes": target,
            "need_bytes": max(0, target - (free or 0)), "waiting": who, "header": space_header(free, target, who),
            "items": items, "untouched": untouched, "manual": manual,
            "footer": ("Не трогаю: " + "; ".join(f"{u['label']} — {u['why']}" for u in untouched) + ".")
@@ -12016,16 +11984,11 @@ def space_lines(rep):
 
 def _space_journal(it, freed, ok, why):
     paths = (it.get("action") or {}).get("paths") or []
-    try:
-        os.makedirs(os.path.dirname(REMOVED_LOG), exist_ok=True)
-        with open(REMOVED_LOG, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ts": dt.datetime.now().isoformat(timespec="seconds"), "trigger": "space",
-                                 "sweep": "space_" + it["kind"], "tier": "ask",
-                                 "why": it["title"] + (f" — {why}" if why else ""), "bytes": freed if ok else 0,
-                                 "approximate": False, "approved": True, "kept": not ok, "n_paths": len(paths),
-                                 "paths": paths[:40]}, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+    append_json_record(REMOVED_LOG, {"ts": dt.datetime.now().isoformat(timespec="seconds"), "trigger": "space",
+                           "sweep": "space_" + it["kind"], "tier": "ask",
+                           "why": it["title"] + (f" — {why}" if why else ""), "bytes": freed if ok else 0,
+                           "approximate": False, "approved": True, "kept": not ok, "n_paths": len(paths),
+                           "paths": paths[:40]})
 
 
 def _space_remove(it, now):
@@ -12095,14 +12058,15 @@ def _space_docker_apply():
     return True, (f"Docker сообщил: освобождено {m.group(1)}" if m else None)
 
 
-def space_apply(ids, now=None, wait=60):
+def space_apply(ids, now=None, wait=60, plan_id=None):
     """Исполнить выбранное человеком. Каждый пункт перепроверяется прямо перед действием, отказ
     одного не останавливает остальные. {"ok", "results": [...], "free_before", "free_after", "freed"}."""
     now = now if now is not None else time.time()
     rep = _read_json(SPACE_FILE, {})
     rep = rep if isinstance(rep, dict) else {}
     items = {it.get("id"): it for it in (rep.get("items") or []) if isinstance(it, dict)}
-    stale = not rep or now - (rep.get("updated_epoch") or 0) > SPACE_TTL
+    stale = (not rep or not 0 <= now - (rep.get("updated_epoch") or 0) <= SPACE_TTL
+             or (plan_id is not None and rep.get("plan_id") != plan_id))
     want = [i for i in dict.fromkeys(ids) if i]
     # Сначала паузы (место перестаёт таять), потом удаление, вопросы decisions — своим путём в конце.
     order = sorted(want, key=lambda i: ((items.get(i) or {}).get("kind") != "pause",
@@ -12220,11 +12184,13 @@ def main():
     ap.add_argument("--auto-deep", choices=["on", "off"])
     ap.add_argument("--auto-idle-build-cache", choices=["on", "off"])
     ap.add_argument("--notify", choices=["on", "off"])
+    ap.add_argument("--notify-build-ready", choices=["on", "off"])
     ap.add_argument("--pin", help="configure: закрепить путь или id задачи (не трогать никогда)")
     ap.add_argument("--unpin", help="configure: снять закрепление")
     ap.add_argument("--pid", type=int)
     ap.add_argument("--identity")
     ap.add_argument("--plan-id")
+    ap.add_argument("--plan-selection", help="Индексы выбранных пунктов плана через запятую, начиная с 0")
     ap.add_argument("--dry-run", action="store_true",
                     help="sessions/session/restore: только показать, ничего не менять")
     ap.add_argument("--all", action="store_true", help="sessions: показать и активные")
@@ -12235,6 +12201,8 @@ def main():
     ap.add_argument("--agent", help="sessions: показать сессии только этого агента (claude, codex, antigravity…; "
                                     "'' — ничьи); session --id all: кэш только у них")
     args = ap.parse_args()
+    if args.plan_selection is not None and (args.cmd != "clean" or not args.plan_id):
+        ap.error("--plan-selection requires clean --plan-id")
     only = {s for s in args.only.split(",") if s}
     skip = {s for s in args.skip.split(",") if s}
     # Пункты «с согласия»: явный --ask или план «Глубже…» в DiskPulse — человек
@@ -12322,7 +12290,7 @@ def main():
         ids = [i.strip() for i in args.ids.split(",") if i.strip()]
         if not ids:
             ap.error("space-apply needs --ids a,b,c (из space-options)")
-        res = space_apply(ids)
+        res = space_apply(ids, plan_id=args.plan_id)
         print(json.dumps(res, ensure_ascii=False) if args.json else "\n".join(space_apply_lines(res)))
         return
     if args.cmd == "decide":
@@ -12422,7 +12390,7 @@ def main():
             print("Чистка уже идёт (launchd, DiskPulse или хук сессии) — статус: diskcare.py status")
         return
     if args.cmd == "configure":
-        if args.auto_deep is None and args.auto_idle_build_cache is None and args.notify is None and not args.pin and not args.unpin:
+        if args.auto_deep is None and args.auto_idle_build_cache is None and args.notify is None and args.notify_build_ready is None and not args.pin and not args.unpin:
             ap.error("configure needs --auto-deep, --auto-idle-build-cache, --notify, --pin or --unpin")
         lock = _flock(os.path.join(STATE_DIR, "config.lock"), blocking=True)
         if lock is None:
@@ -12431,7 +12399,7 @@ def main():
             cfg = load_config()
             if cfg.get("invalid"):
                 raise Refused("Настройки повреждены")
-            for key in ("auto_deep", "auto_idle_build_cache", "notify"):
+            for key in ("auto_deep", "auto_idle_build_cache", "notify", "notify_build_ready"):
                 value = getattr(args, key)
                 if value is not None:
                     cfg[key] = value == "on"
@@ -12455,8 +12423,8 @@ def main():
         terminate_orphan(args.pid, args.identity)
         print(json.dumps({"terminated": args.pid}))
         return
-    if args.trigger == "app" and not args.plan_id:
-        raise Refused("Для очистки из приложения нужен подтверждённый план")
+    if args.trigger == "app" and (not args.plan_id or args.plan_selection is None):
+        raise Refused("Для очистки из приложения нужен план с выбранными пунктами")
     if args.ask and args.cmd == "clean" and not args.plan_id and not args.ask_path:
         raise Refused("clean --ask без плана DiskPulse — только с --ask-path: ровно то, что подтвердил человек")
     ASK_PATHS = {os.path.realpath(p) for p in args.ask_path} if args.ask_path else None
@@ -12464,7 +12432,7 @@ def main():
     if args.plan_id:
         expected = {"deep": bool(args.deep), "only": sorted(only), "skip": sorted(skip),
                     "cache_paths": args.cache_path, "ask": ask}
-        approved_plan = consume_plan(args.plan_id, expected)
+        approved_plan = consume_plan(args.plan_id, expected, args.plan_selection)
     trigger = args.trigger or ("manual" if args.cmd == "clean" else args.cmd)
     mode = "app" if trigger == "app" else args.cmd
     ctx, results, free_after, status = run_clean(

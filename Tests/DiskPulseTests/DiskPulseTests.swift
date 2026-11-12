@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import SwiftUI
 import Testing
 @testable import DiskPulse
 
@@ -62,7 +63,7 @@ import Testing
     #expect(empty.items.isEmpty && empty.header.hasSuffix("Что из этого удалить?"))
 
     let sample = Data("""
-    {"header":"h","free_bytes":2,"need_bytes":6,"updated_epoch":1,"footer":"Не трогаю: x — y.","manual":[],
+    {"plan_id":"test-plan","header":"h","free_bytes":2,"need_bytes":6,"updated_epoch":1,"footer":"Не трогаю: x — y.","manual":[],
      "items":[{"id":"a1","kind":"docker","title":"Docker","bytes":5,"explain":"e","lost":"l","safety":"redownload",
                "action":{"type":"command","argv":["docker","system","prune","-a","-f"]}}]}
     """.utf8)
@@ -204,7 +205,9 @@ import Testing
     try data.write(to: URL(fileURLWithPath: queuePath))
     #expect(FileManager.default.fileExists(atPath: queuePath))
 
-    let drained = PulseNotificationManager.shared.drainQueue(from: queuePath)
+    let manager = PulseNotificationManager()
+    manager.markDeliverable(true)
+    let drained = manager.drainQueue(from: queuePath)
     #expect(!FileManager.default.fileExists(atPath: queuePath))
     #expect(drained.count == 1)
     #expect(drained.first?.title == "Заголовок")
@@ -239,6 +242,20 @@ import Testing
     #expect(L("\("10 GB") из \("100 GB")", language: .german) == "10 GB von 100 GB belegt")
     #expect(L("Отмена", language: .arabic) == "إلغاء")
     #expect(L("Отмена", language: .russian) == "Отмена")
+}
+
+@MainActor @Test func compactPanelContentOnlyScrollsAboveItsHeightLimit() {
+    func fittedHeight(_ contentHeight: CGFloat) -> CGFloat {
+        let controller = NSHostingController(rootView:
+            PulseCappedScroll(height: 176) { Color.clear.frame(height: contentHeight) }
+                .frame(width: 360)
+                .fixedSize(horizontal: false, vertical: true)
+        )
+        return controller.sizeThatFits(in: CGSize(width: 360, height: 610)).height
+    }
+
+    #expect(fittedHeight(42) == 42)
+    #expect(fittedHeight(400) == 176)
 }
 
 @MainActor @Test func quickPanelHasNoWindowChrome() {
@@ -277,14 +294,14 @@ private func queueSandbox() throws -> (dir: URL, queue: String) {
     return (dir, dir.appendingPathComponent("notify-queue.json").path)
 }
 
-/// The engine only queues notifications while the app proves it is draining the queue and can deliver.
-@Test func heartbeatIsWrittenOnlyWhenDeliveryIsPossible() throws {
+/// A running app owns delivery even if macOS banners are disabled.
+@Test func heartbeatIsIndependentOfNotificationPermission() throws {
     let (dir, queue) = try queueSandbox()
     defer { try? FileManager.default.removeItem(at: dir) }
     let beat = dir.appendingPathComponent("app-heartbeat").path
     let manager = PulseNotificationManager()
     _ = manager.drainQueue(from: queue)
-    #expect(!FileManager.default.fileExists(atPath: beat))
+    #expect(FileManager.default.fileExists(atPath: beat))
     manager.markDeliverable(true)
     _ = manager.drainQueue(from: queue)
     #expect(FileManager.default.fileExists(atPath: beat))
@@ -303,6 +320,7 @@ private func queueSandbox() throws -> (dir: URL, queue: String) {
     defer { close(lockFD) }
     #expect(flock(lockFD, LOCK_EX) == 0)
     let manager = PulseNotificationManager()
+    manager.markDeliverable(true)
     let start = ProcessInfo.processInfo.systemUptime
     #expect(manager.drainQueue(from: queue).isEmpty)
     let elapsed = ProcessInfo.processInfo.systemUptime - start

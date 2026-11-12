@@ -8,78 +8,124 @@ struct ConfirmSheet: View {
     var plan: CleanupPlan? = nil
     var isPlanning = false
     var planError: String? = nil
-    var onShowPlan: () -> Void = {}
     var onCancel: () -> Void
-    var onConfirm: () -> Void
+    var onConfirm: (CleanupPlan.Selection?) -> Void
     /// false — без листа: текст лежит прямо на размытом затемнении (ConfirmBackdrop).
     var framed = true
 
     @Environment(\.colorScheme) private var scheme
+    @State private var editedSelection: CleanupPlan.Selection?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        Group {
+            if isInitialPlanning {
+                planningView
+            } else if planFailed, let planError {
+                errorView(planError)
+            } else if let plan, planIsEmpty {
+                emptyPlanView(plan)
+            } else {
+                standardView
+            }
+        }
+        .padding(framed ? 16 : 0)
+        .frame(width: sheetWidth)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(framed ? Color.dpSheet : Color.clear)
+        )
+        .shadow(color: Color.black.opacity(framed ? (scheme == .dark ? 0.35 : 0.12) : 0), radius: 14, y: 4)
+    }
+
+    private var sheetWidth: CGFloat {
+        if isInitialPlanning || planFailed || planIsEmpty {
+            return framed ? 340 : 320
+        }
+        return framed ? 360 : 340
+    }
+
+    private var isInitialPlanning: Bool {
+        action.requiresPlan && plan == nil && isPlanning && planError == nil
+    }
+
+    private var planFailed: Bool {
+        action.requiresPlan && plan == nil && !isPlanning && planError != nil
+    }
+
+    private var planningScope: String? {
+        switch action {
+        case .cleanAll: return L("Безопасная очистка")
+        case .cleanDeep: return L("Почистить глубже")
+        case .cleanApp(let app): return app.name
+        case .cleanDev(let dev): return dev.name
+        default: return nil
+        }
+    }
+
+    private var planningView: some View {
+        HStack(spacing: 10) {
+            PulseActivityIndicator(size: 20)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L("Проверяем кандидатов…"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .pulseShimmer(true)
+                if let scope = planningScope {
+                    Text(scope)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 6)
+            Button(L("Отмена"), action: onCancel)
+                .buttonStyle(PulseButtonStyle(prominent: false, height: 28, expand: false))
+                .keyboardShortcut(.cancelAction)
+        }
+    }
+
+    private func errorView(_ error: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 14))
+                    .foregroundColor(.dpSignal)
+                Text(localizedDiagnostic(error))
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.primary.opacity(0.9))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button(L("Понятно"), action: onCancel)
+                .buttonStyle(PulseButtonStyle(prominent: true, height: 30, expand: true))
+                .keyboardShortcut(.defaultAction)
+        }
+    }
+
+    private func emptyPlanView(_ plan: CleanupPlan) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            nothingToClean(plan)
+            Button(L("Понятно"), action: onCancel)
+                .buttonStyle(PulseButtonStyle(prominent: true, height: 30, expand: true))
+                .keyboardShortcut(.defaultAction)
+        }
+    }
+
+    private var standardView: some View {
+        VStack(alignment: .leading, spacing: 11) {
             header
 
             if action.requiresPlan {
                 if let planError {
-                    Text(planError)
+                    Text(localizedDiagnostic(planError))
                         .font(.system(size: 11))
-                        .foregroundColor(.red)
+                        .foregroundColor(.dpSignal)
                 }
-                if let plan, planIsEmpty {
-                    nothingToClean(plan)
-                } else if let plan {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text("≈" + DiskCareBridge.bytes(plan.safe_bytes + plan.deep_bytes))
-                            .font(.system(size: 22, weight: .semibold, design: .rounded))
-                            .foregroundColor(.primary)
-                        Text(L("оценка освобождения"))
-                            .font(.system(size: 11.5))
+                if let plan {
+                    planItems(plan)
+                    ForEach(Array((plan.skipped + plan.failed).prefix(2).enumerated()), id: \.offset) { _, reason in
+                        Label(L("Пропущено: \(reason)"), systemImage: "info.circle")
+                            .font(.system(size: 10.5))
                             .foregroundColor(.secondary)
-                        Spacer()
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(plan.items.prefix(3))) { item in
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(item.description)
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundColor(.primary.opacity(0.9))
-                                        .lineLimit(1)
-                                    Text(localizedDiagnostic(item.rebuild))
-                                        .font(.system(size: 10))
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(2)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Spacer(minLength: 4)
-                                Text("≈" + DiskCareBridge.bytes(item.bytes))
-                                    .font(.system(size: 11, weight: .medium, design: .rounded))
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                        ForEach(Array((plan.skipped + plan.failed).prefix(2).enumerated()), id: \.offset) { _, reason in
-                            HStack(spacing: 5) {
-                                Image(systemName: "info.circle")
-                                    .font(.system(size: 10))
-                                Text(L("Пропущено: \(reason)"))
-                                    .font(.system(size: 10.5))
-                                    .lineLimit(2)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .foregroundColor(.secondary)
-                        }
-                    }
-                    .padding(10)
-                    .background(Color.primary.opacity(0.035))
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                    if plan.items.count > 3 {
-                        Button(L("Показать весь список (\(itemsCountString(plan.items.count)))"), action: onShowPlan)
-                            .font(.system(size: 11, weight: .medium))
-                            .buttonStyle(.plain)
-                            .foregroundColor(.secondary)
+                            .lineLimit(2)
                     }
 
                     HStack(spacing: 6) {
@@ -90,7 +136,6 @@ struct ConfirmSheet: View {
                             .font(.system(size: 10.5))
                             .foregroundColor(.secondary)
                     }
-
                 }
             } else if action.removes.isEmpty {
                 Text(action.message)
@@ -133,34 +178,20 @@ struct ConfirmSheet: View {
                 }
             }
 
-            if planIsEmpty {
-                // Удалять нечего — одна кнопка закрыть, без неактивной «Почистить».
-                Button(L("Понятно"), action: onCancel)
-                    .buttonStyle(PulseButtonStyle(prominent: true, height: 32, expand: true))
-                    .keyboardShortcut(.defaultAction)
-                    .padding(.top, 2)
-            } else {
             HStack(spacing: 10) {
                 Button(L("Отмена"), action: onCancel)
-                    .buttonStyle(PulseButtonStyle(prominent: false, height: 32, expand: true))
+                    .buttonStyle(PulseButtonStyle(prominent: false, height: 30, expand: false))
                     .keyboardShortcut(.cancelAction)
                 // Пока план составляется, работу показывает сама кнопка — других значков нет.
-                Button(isPlanning ? planningTitle : confirmTitle, action: onConfirm)
-                    .buttonStyle(PulseButtonStyle(prominent: true, height: 32, expand: true, busy: isPlanning))
+                Button(isPlanning ? planningTitle : confirmTitle) {
+                    onConfirm(plan.map { CleanupPlan.Selection(planID: $0.id, indices: selectedIndices(in: $0)) })
+                }
+                    .buttonStyle(PulseButtonStyle(prominent: true, height: 30, expand: true, busy: isPlanning))
                     .keyboardShortcut(.defaultAction)
-                    .disabled(action.requiresPlan && (isPlanning || plan?.isFresh != true || plan?.items.isEmpty != false || planError != nil))
+                    .disabled(action.requiresPlan && (isPlanning || plan?.isFresh != true || selectionIsEmpty || planError != nil))
             }
             .padding(.top, 2)
-            }
         }
-        .padding(framed ? 20 : 0)
-        .frame(width: framed ? 360 : 340)
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(framed ? Color.dpSheet : Color.clear)
-        )
-        .shadow(color: Color.black.opacity(framed ? (scheme == .dark ? 0.35 : 0.12) : 0), radius: 14, y: 4)
-
     }
 
     /// План готов и пуст: всё, что можно удалить без вопросов, уже удалено.
@@ -172,18 +203,91 @@ struct ConfirmSheet: View {
         plan == nil ? L("Проверяем кандидатов…") : L("Перепроверяем план…")
     }
 
-    /// «Почистить · ≈2,1 ГБ» — сумма прямо на кнопке, как в вопросе «Удалить · 2,1 ГБ».
+    private var selectionIsEmpty: Bool {
+        plan.map { selectedIndices(in: $0).isEmpty } ?? true
+    }
+
     private var confirmTitle: String {
-        guard action.requiresPlan, let plan, plan.isFresh, !plan.items.isEmpty else { return action.confirmButtonText }
-        return action.confirmButtonText + " · ≈" + DiskCareBridge.bytes(plan.safe_bytes + plan.deep_bytes)
+        guard action.requiresPlan, let plan else { return action.confirmButtonText }
+        let indices = selectedIndices(in: plan)
+        guard !indices.isEmpty else { return L("Удалить выбранное") }
+        let bytes = indices.reduce(Int64(0)) { $0 + plan.items[$1].bytes }
+        return L("Удалить выбранное") + " · ≈" + DiskCareBridge.bytes(bytes)
+    }
+
+    private func selectedIndices(in plan: CleanupPlan) -> Set<Int> {
+        if let editedSelection {
+            return editedSelection.planID == plan.id ? editedSelection.indices : []
+        }
+        return Set(plan.items.indices.filter { plan.items[$0].tier == "safe" })
+    }
+
+    private func planItems(_ plan: CleanupPlan) -> some View {
+        PulseCappedScroll(height: 176) {
+            VStack(alignment: .leading, spacing: 10) {
+                planSection(L("Восстанавливаемые кэши"), icon: "arrow.clockwise", plan: plan) { $0.tier == "safe" }
+                planSection(L("Потребуется пересборка или установка"), icon: "hammer", plan: plan) { $0.tier == "deep" }
+                planSection(L("Требуется ваше разрешение"), icon: "exclamationmark.shield", plan: plan) {
+                    $0.tier != "safe" && $0.tier != "deep"
+                }
+            }
+            .padding(8)
+        }
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
+        .disabled(isPlanning)
+    }
+
+    @ViewBuilder
+    private func planSection(_ title: String, icon: String, plan: CleanupPlan,
+                             includes: (CleanupPlan.Item) -> Bool) -> some View {
+        let indices = plan.items.indices.filter { includes(plan.items[$0]) }
+        if !indices.isEmpty {
+            Label(title, systemImage: icon)
+                .font(.system(size: 11, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+            ForEach(indices, id: \.self) { index in
+                let item = plan.items[index]
+                Toggle(isOn: Binding(
+                    get: { selectedIndices(in: plan).contains(index) },
+                    set: { selected in
+                        var indices = selectedIndices(in: plan)
+                        if selected { indices.insert(index) } else { indices.remove(index) }
+                        editedSelection = CleanupPlan.Selection(planID: plan.id, indices: indices)
+                    }
+                )) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.description)
+                                .font(.system(size: 11.5, weight: .medium))
+                            Text(localizedDiagnostic(item.rebuild))
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.secondary)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 2)
+                        Text((item.approximate ? "≈" : "") + DiskCareBridge.bytes(item.bytes))
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .fixedSize()
+                    }
+                }
+                .toggleStyle(.checkbox)
+            }
+        }
     }
 
     private func nothingToClean(_ plan: CleanupPlan) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(L("Сейчас убирать нечего: всё, что можно удалить без вопросов, уже удалено. Место занимает то, чем сейчас пользуются."))
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(.primary.opacity(0.9))
-                .fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 14))
+                    .foregroundColor(.primary)
+                    .padding(.top, 1)
+                Text(L("Сейчас убирать нечего: всё, что можно удалить без вопросов, уже удалено. Место занимает то, чем сейчас пользуются."))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.primary.opacity(0.9))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             ForEach(Array((plan.skipped + plan.failed).prefix(3).enumerated()), id: \.offset) { _, reason in
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Image(systemName: "info.circle").font(.system(size: 10))
@@ -238,21 +342,6 @@ struct ConfirmSheet: View {
                 }
             }
         }
-    }
-
-    private func itemsCountString(_ count: Int) -> String {
-        let mod10 = count % 10
-        let mod100 = count % 100
-        if mod100 >= 11 && mod100 <= 19 {
-            return L("\(count) пунктов")
-        }
-        if mod10 == 1 {
-            return L("\(count) пункт")
-        }
-        if mod10 >= 2 && mod10 <= 4 {
-            return L("\(count) пункта")
-        }
-        return L("\(count) пунктов")
     }
 
     /// «Сейчас работают: …» — по живому статусу движка.

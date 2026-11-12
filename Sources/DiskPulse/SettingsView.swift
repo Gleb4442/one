@@ -67,9 +67,17 @@ struct SettingsView: View {
             row(L("Глубокая автоочистка"), L("Только при запасе <20 ГБ; потребует пересборки"),
                 Binding(get: { care.status?.auto.deep ?? false }, set: { care.setAutoDeep($0) }))
             divider
-            row(L("Уведомления"), L("Когда места мало или уборка не успевает"),
+            row(L("Уведомления"), L("Когда нужно моё действие"),
                 Binding(get: { care.status?.auto.notify ?? true },
                         set: { care.setNotify($0) }))
+            divider
+            row(L("Сборки"), L("Сообщать, когда можно продолжить"),
+                Binding(get: { care.status?.auto.notify_build_ready ?? false },
+                        set: { care.setBuildReadyNotifications($0) }))
+            Button(L("Разрешить уведомления в macOS")) {
+                PulseNotificationManager.shared.requestPermission()
+            }
+
         }
     }
 

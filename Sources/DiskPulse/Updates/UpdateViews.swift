@@ -298,29 +298,32 @@ struct UpdateWindowView: View {
                 }
             }
 
-            Group {
-                if ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] != nil {
-                    if let notes, !notes.isEmpty {
-                        ReleaseNotesText(text: notes).padding(14)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    } else {
-                        Text(UpdateText.phase(updates)).font(.system(size: 12)).foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(14)
-                    }
-                } else {
-                    ScrollView {
-                        if let notes, !notes.isEmpty {
-                            ReleaseNotesText(text: notes).padding(14)
-                        } else {
-                            Text(UpdateText.phase(updates)).font(.system(size: 12)).foregroundColor(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(14)
-                        }
-                    }
+            if let notes, !notes.isEmpty {
+                PulseCappedScroll(height: 280) {
+                    ReleaseNotesText(text: notes).padding(14)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.dpRaised.opacity(0.4))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if case .checking = updates.phase {
+                HStack(spacing: 10) {
+                    PulseActivityIndicator(size: 18)
+                    Text(UpdateText.phase(updates))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .pulseShimmer(true)
+                }
+                .padding(.vertical, 2)
+            } else if case .failed = updates.phase {
+                EmptyView()
+            } else {
+                let status = UpdateText.phase(updates)
+                if !status.isEmpty {
+                    Text(status)
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.dpRaised.opacity(0.4))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             if let progress = UpdateText.progress(updates.phase) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -338,19 +341,25 @@ struct UpdateWindowView: View {
                     Text(UpdateText.phase(updates)).font(.system(size: 11, weight: .medium, design: .rounded)).foregroundColor(.secondary)
                 }
             } else if case .failed = updates.phase {
-                Text(UpdateText.phase(updates)).font(.system(size: 11)).foregroundColor(.dpSignal)
+                Text(UpdateText.phase(updates)).font(.system(size: 11.5)).foregroundColor(.dpSignal)
+                    .fixedSize(horizontal: false, vertical: true)
             } else if updates.manifest != nil, let blocker = updates.installBlocker {
                 Text(L(blocker.message)).font(.system(size: 10.5)).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            Label(L("Обновление скачивается только с GitHub и проверяется подписью разработчика перед установкой."),
-                  systemImage: "lock.shield")
-                .font(.system(size: 10)).foregroundColor(.secondary)
+            if updates.manifest != nil {
+                Label(L("Обновление скачивается только с GitHub и проверяется подписью разработчика перед установкой."),
+                      systemImage: "lock.shield")
+                    .font(.system(size: 10)).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             buttons
         }
         .padding(22)
-        .frame(minWidth: 480, minHeight: 440)
+        .frame(minWidth: 480)
+        .fixedSize(horizontal: false, vertical: true)
         .background(Color.dpWindow)
     }
 

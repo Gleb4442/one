@@ -18,21 +18,27 @@ Work that ARM did not start (Xcode GUI, a terminal) is observed through `ps`
 and counted, but never throttled, stopped or killed.
 
 Nothing here uses an LLM, the network or root. Standard library only, Python 3.9.
-Any internal error fails open: the command runs and the error is logged.
+Enforced disk admission rejects a command if it cannot verify a reservation.
 """
 import ctypes
 import fcntl
 import hashlib
 import json
+import math
 import os
 import random
 import re
+import select
 import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
+
+# The installed engine lives inside a signed app bundle.
+sys.dont_write_bytecode = True
 
 _HERE = os.path.dirname(os.path.realpath(__file__))
 if _HERE not in sys.path:
@@ -53,6 +59,7 @@ OBSERVED_CACHE = os.path.join(ARM_DIR, "observed.json")
 ADAPTIVE_FILE = os.path.join(ARM_DIR, "adaptive.json")
 TASK_LOG = os.path.join(ARM_DIR, "tasks.jsonl")
 ERROR_LOG = os.path.join(ARM_DIR, "errors.log")
+SPACE_WAKE = os.path.join(ARM_DIR, "space-wake")
 BYPASS_FILE = os.path.join(ARM_DIR, "BYPASS")
 CONFIG_FILE = os.path.join(STATE_DIR, "arm.json")
 ENGINE_CONFIG = os.path.join(STATE_DIR, "config.json")
@@ -480,6 +487,15 @@ def ps_table():
     return rows
 
 
+class ObservedPools(dict):
+    """Process counts plus ancestry; cached without command arguments."""
+
+    def __init__(self, pools=(), parents=None, labels=None):
+        super().__init__(pools)
+        self.parents = parents or {}
+        self.labels = labels or {}
+
+
 def observe(rows, managed_pids=()):
     """Heavy processes per pool that ARM did not start: {pool: [(pid, age_s)]}.
     Processes inside a managed task's tree, and children of another match in the
@@ -496,7 +512,12 @@ def observe(rows, managed_pids=()):
                 return
             yield pid
 
-    out = {}
+    def process_label(command):
+        tool = os.path.basename(command.split()[0]) if command.split() else ""
+        return {"swift-build": "swift build", "swift-test": "swift test"}.get(tool) or cmdclass.heavy_command(command)
+
+    out = ObservedPools(parents={str(r[0]): r[1] for r in rows},
+                        labels={str(r[0]): process_label(r[3]) for r in rows})
     for pool, rx in OBSERVED_RX.items():
         hits = {r[0] for r in rows if rx.search(r[3])}
         keep = []
@@ -516,13 +537,15 @@ def observed(managed_pids=(), fresh=False):
         cached = _read_json(OBSERVED_CACHE)
         if cached and now - cached.get("ts", 0) < OBSERVED_TTL and \
                 cached.get("managed") == sorted(managed_pids):
-            return {k: [tuple(x) for x in v] for k, v in cached["pools"].items()}
+            return ObservedPools({k: [tuple(x) for x in v] for k, v in cached["pools"].items()},
+                                 cached.get("parents"), cached.get("labels"))
     rows = ps_table()
     if rows is None:
         return None
     pools = observe(rows, managed_pids)
     try:
-        _write_json(OBSERVED_CACHE, {"ts": now, "managed": sorted(managed_pids), "pools": pools})
+        _write_json(OBSERVED_CACHE, {"ts": now, "managed": sorted(managed_pids), "pools": pools,
+                                   "parents": pools.parents, "labels": pools.labels})
     except OSError:
         pass
     return pools
@@ -704,9 +727,9 @@ def active_paths(now=None, state_dir=None):
     # Whoever waits in the queue will need its build too: freeing it would raise its need.
     if base is None or os.path.realpath(base) == os.path.realpath(ARM_DIR):
         for t in tickets(now):
-            p = t.get("cwd")
-            if isinstance(p, str) and os.path.isabs(p) and not _too_broad(p):
-                roots.add(os.path.realpath(p))
+            for p in [t.get("cwd"), *(t.get("paths") or [])]:
+                if isinstance(p, str) and os.path.isabs(p) and not _too_broad(p):
+                    roots.add(os.path.realpath(p))
     return sorted(roots)
 
 
@@ -875,15 +898,53 @@ def _grant_lease(cfg, ticket, decision, reservation_ttl=None, extra=None):
     return Lease(data, fd)
 
 
+class QueueWake:
+    """Wake managed waiters on queue, lease or cleanup changes. Polling is the fallback."""
+
+    def __init__(self):
+        self.fds = []
+        self.events = None
+        try:
+            self.events = select.kqueue()
+            os.makedirs(SPACE_WAKE, mode=0o700, exist_ok=True)
+            changes = []
+            for path in (QUEUE, LEASES, SPACE_WAKE):
+                fd = os.open(path, os.O_RDONLY)
+                self.fds.append(fd)
+                changes.append(select.kevent(fd, filter=select.KQ_FILTER_VNODE,
+                                             flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                             fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_ATTRIB))
+            self.events.control(changes, 0)
+        except (AttributeError, OSError):
+            self.close()
+
+    def wait(self, timeout):
+        if self.events is not None:
+            try:
+                self.events.control(None, len(self.fds), timeout)
+                return
+            except OSError:
+                self.close()
+        time.sleep(timeout)
+
+    def close(self):
+        if self.events is not None:
+            self.events.close()
+            self.events = None
+        for fd in self.fds:
+            os.close(fd)
+        self.fds.clear()
+
+
 def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run", max_wait=None,
-            reservation_ttl=None, extra=None, on_wait=None, sleep=time.sleep, task_id=None, queue_key=None):
+            reservation_ttl=None, extra=None, on_wait=None, sleep=time.sleep, task_id=None, queue_key=None, retry_ticket=None, argv_hash=None, backfill=False):
     """Wait for permission to start a task of class cls.
 
     Returns (outcome, lease_or_None, decision, info). outcome is one of
     granted | rejected | timeout | cancelled | bypass. Never raises for policy
     reasons; the caller decides what to do on timeout (cfg on_timeout)."""
     t_cpu0, t0 = time.process_time(), time.time()
-    if bypassed():
+    if not retry_ticket and bypassed() and not disk_enforced(cfg, cls):
         return "bypass", None, {"decision": GRANTED, "reason": "ARM bypass is on"}, {"wait_s": 0.0}
     _ensure_dirs()
     pool = pool_of(cfg, cls)
@@ -898,19 +959,42 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
             ticket["queue_id"] = queue_key or ticket["id"]
             ticket["agent"], ticket["session"] = (extra or {}).get("agent"), (extra or {}).get("session")
             ticket["need"], ticket["need_why"] = predict_need(cfg, ticket["class"], label, cwd)
-            # A retry of the same command takes its old place back.
-            for t in tickets(t0):
-                if t.get("parked_until") and t.get("queue_id") == ticket["queue_id"]:
-                    ticket["enqueued"] = t.get("enqueued", t0)
-                    _unlink(os.path.join(QUEUE, t["id"] + ".json"))
+            if argv_hash:
+                ticket["argv_hash"] = argv_hash
         except Exception as exc:   # fail open: the queue must never break a build
             log_error("disk queue", exc)
+            if disk_mode == "on":
+                raise
             disk_mode = "off"
     # With the queue on, low disk means waiting for space, not the old instant refusal.
     decide_cfg = dict(cfg, guard_gb=0) if disk_mode == "on" else cfg
     tpath = os.path.join(QUEUE, ticket["id"] + ".json")
-    _write_json(tpath, ticket)
+    if retry_ticket and disk_mode != "on":
+        return "rejected", None, {"reason": "the disk queue is off"}, _info(t0, t_cpu0)
+    parked_key = retry_ticket or queue_key
+    if disk_mode != "off" and (retry_ticket or (parked_key and any(
+            t.get("parked_until") and t.get("queue_id") == parked_key for t in tickets(t0)))):
+        # Claim a parked ticket and replace it atomically for other admissions.
+        with SchedLock():
+            parked = next((t for t in tickets()
+                           if t.get("parked_until") and t.get("queue_id") == parked_key), None)
+            if retry_ticket and (not parked or not argv_hash or argv_hash != parked.get("argv_hash")
+                                 or not cwd or os.path.realpath(parked.get("cwd") or "") != cwd
+                                 or parked.get("class") != ticket["class"]):
+                return "rejected", None, {"reason": "ticket expired, already claimed, or for a different command or folder"}, _info(t0, t_cpu0)
+            if parked:
+                ticket["queue_id"] = parked["queue_id"]
+                ticket["enqueued"] = parked.get("enqueued", t0)
+                ticket["agent"] = parked.get("agent")
+                ticket["session"] = parked.get("session")
+            _write_json(tpath, ticket)
+            if parked and parked["id"] != ticket["id"]:
+                _unlink(os.path.join(QUEUE, parked["id"] + ".json"))
+    else:
+        _write_json(tpath, ticket)
     logged = None
+    backfill_logged = None
+    wake = None
     gate = None
     max_wait = cfg.get("max_wait_s", 1800) if max_wait is None else max_wait
     deadline = t0 + max_wait
@@ -920,13 +1004,17 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
         while True:
             if not os.path.exists(tpath):
                 return "cancelled", None, {"decision": REJECTED, "reason": "cancelled"}, \
-                    _info(t0, t_cpu0)
+                    dict(_info(t0, t_cpu0), ticket=ticket)
             now = time.time()
             try:
                 os.utime(tpath, None)   # heartbeat: a stopped waiter must not block the queue
             except OSError:
                 pass
+            if wake is not None:
+                wake.wait(0)  # discard changes already covered by the next decision
             with SchedLock():
+                if not os.path.exists(tpath):
+                    return "cancelled", None, {"decision": REJECTED, "reason": "cancelled"}, dict(_info(t0, t_cpu0), ticket=ticket)
                 live = leases(now)
                 everyone = tickets(now)
                 waiting = [t for t in everyone if not t.get("parked_until")]   # nobody there to grant
@@ -947,6 +1035,14 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
                     if disk_mode != "off" and d["decision"] != REJECTED:
                         gate = disk_gate(cfg, ticket, everyone, obs, now)
                         red = gate.get("light") == RED
+                        if d["decision"] == GRANTED and red and disk_mode == "on" and backfill_logged is not True:
+                            opportunity = backfill_shadow(cfg, ticket, everyone, now, gate)
+                            if opportunity and opportunity["head_protected"] != backfill_logged:
+                                _log_decision(ticket, gate, "backfill_shadow", opportunity)
+                                backfill_logged = opportunity["head_protected"]
+                        if d["decision"] == GRANTED and red and disk_mode == "on" and backfill:
+                            gate = backfill_gate(cfg, ticket, everyone, gate, now)
+                            red = gate.get("light") == RED
                         if d["decision"] == GRANTED and red and disk_mode == "on":
                             d = dict(d, decision=QUEUED, reason=gate["reason"], disk_red=True, gate=gate)
                             if logged != gate.get("position"):
@@ -961,10 +1057,11 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
                         if disk_mode != "off" and gate:
                             grant_extra = {"need": ticket.get("need"), "free0": gate.get("free"),
                                            "others_at_grant": 1 if gate.get("reserves") else 0,
-                                           "queue_id": ticket.get("queue_id"), "typical_s": 900}
+                                           "queue_id": ticket.get("queue_id"), "typical_s": 900,
+                                           "agent": ticket.get("agent"), "session": ticket.get("session")}
                             if gate.get("light") == GREEN:
                                 _log_decision(ticket, gate, "grant" if disk_mode == "on" else "would_grant",
-                                              {"wait_s": info["wait_s"]})
+                                              {"wait_s": info["wait_s"], "backfilled": bool(gate.get("backfilled"))})
                         lease = _grant_lease(cfg, ticket, d, reservation_ttl,
                                              dict(extra or {}, snap0=_brief(snap), wait_s=info["wait_s"],
                                                   sched_cpu_s=info["sched_cpu_s"], **grant_extra))
@@ -972,7 +1069,7 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
                         return "granted", lease, d, info
                     if d["decision"] == REJECTED:
                         _unlink(tpath)
-                        return "rejected", None, d, _info(t0, t_cpu0)
+                        return "rejected", None, d, dict(_info(t0, t_cpu0), ticket=ticket)
             if on_wait and (last is None or last.get("reason") != d.get("reason")):
                 on_wait(d, now - t0)
             last = d
@@ -981,10 +1078,10 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
                 info = _info(t0, t_cpu0)
                 info["ticket"] = ticket
                 if disk_mode == "on" and not d.get("disk_red"):
-                    # Waited on a slot: the disk still decides whether it may run at all.
+                    # No timeout path may start without an atomic disk reservation.
                     g = disk_gate(cfg, ticket, tickets(now) + [ticket], None, now)
-                    if g.get("light") == RED:
-                        d = dict(d, disk_red=True, gate=g, reason=g["reason"])
+                    d = dict(d, disk_red=g["light"] == RED, gate=g,
+                             reason=g["reason"] if g["light"] == RED else d["reason"])
                 elif source == "hook" and disk_mode != "on" and cfg["pools"][pool].get("disk"):
                     # A hook behind another ticket might never have checked its volume.
                     why = disk_check(cfg, cwd, snapshot())
@@ -993,10 +1090,20 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
                 return "timeout", None, d, info
             # Back off to 3 s while waiting long; jitter so waiters don't align.
             step = min(3.0, poll * (1 + (now - t0) / 60.0)) * random.uniform(0.8, 1.2)
-            sleep(max(0.05, min(step, deadline - now)))
+            delay = max(0.05, min(step, deadline - now))
+            if source == "run" and disk_mode == "on" and sleep is time.sleep:
+                if wake is None:
+                    wake = QueueWake()
+                    continue  # recheck after subscribing, before blocking on events
+                wake.wait(delay)
+            else:
+                sleep(delay)
     except BaseException:
         _unlink(tpath)
         raise
+    finally:
+        if wake is not None:
+            wake.close()
 
 
 def _info(t0, cpu0):
@@ -1067,20 +1174,26 @@ def metrics(hours=24.0, now=None, records=None):
             span_h = max(1 / 60, min(hours, (now - first) / 3600))
         return {"tasks": len(rs), "ok": len(ok), "failed": len(failed),
                 "failure_rate": round(len(failed) / len(rs), 3) if rs else None,
+                "not_started": sum(r.get("outcome") in ("not_started", "rejected") for r in rs),
                 "ok_per_hour": round(len(ok) / span_h, 2) if rs else 0.0,
                 "wait_p50_s": _pct([r.get("wait_s", 0) for r in rs], 0.5),
                 "wait_p90_s": _pct([r.get("wait_s", 0) for r in rs], 0.9),
+                "run_p50_s": _pct([r.get("run_s", 0) for r in ok], 0.5),
+                "scratch_growth_p50_bytes": _pct([r["scratch_growth_bytes"] for r in ok
+                                                  if "scratch_growth_bytes" in r], 0.5),
                 "latency_p50_s": _pct([r.get("wait_s", 0) + r.get("run_s", 0) for r in rs], 0.5),
                 "latency_p90_s": _pct([r.get("wait_s", 0) + r.get("run_s", 0) for r in rs], 0.9),
                 "bypassed": sum(1 for r in rs if r.get("outcome", "").endswith("bypass")
                                 or r.get("admission") in ("timeout", "bypass")),
                 "sched_cpu_s": round(sum(r.get("sched_cpu_s", 0) for r in rs), 3)}
 
-    by_class = {}
+    by_class, by_source = {}, {}
     for r in recs:
         by_class.setdefault(r.get("class", "default"), []).append(r)
+        by_source.setdefault(r.get("source", "unknown"), []).append(r)
     return {"v": V, "hours": hours, "all": summary(recs),
-            "classes": {k: summary(v) for k, v in sorted(by_class.items())}}
+            "classes": {k: summary(v) for k, v in sorted(by_class.items())},
+            "sources": {k: summary(v) for k, v in sorted(by_source.items())}}
 
 
 # --- Phase 5: adaptive concurrency ---------------------------------------------------
@@ -1196,6 +1309,10 @@ def finish(cfg, lease, outcome, rc, admission, info, t_start, cls, label, source
            "run_s": round(time.time() - t_start, 3), "exit": rc, "outcome": outcome,
            "admission": admission, "sched_cpu_s": info.get("sched_cpu_s", 0),
            "snap0": lease.data.get("snap0") if lease else None, "snap1": snap1}
+    if lease and lease.data.get("agent"):
+        rec["agent"] = lease.data["agent"]
+    if lease and lease.data.get("queue_id"):
+        rec["queue_id"] = lease.data["queue_id"]
     rec.update(extra or {})
     record_task(rec)
     if lease is not None:
@@ -1207,7 +1324,18 @@ def finish(cfg, lease, outcome, rc, admission, info, t_start, cls, label, source
         log_error("adapt", exc)
 
 
-def run(argv, cls=None, cwd=None, priority=None, nice=None, max_wait=None, paths=None, quiet=False):
+def git_head(cwd):
+    """Best-effort commit ID. Never read or log the working tree contents."""
+    try:
+        result = subprocess.run(["/usr/bin/git", "-C", cwd, "rev-parse", "--verify", "HEAD"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1, text=True, errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    head = result.stdout.strip()
+    return head if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) else None
+
+
+def run(argv, cls=None, cwd=None, priority=None, nice=None, max_wait=None, paths=None, quiet=False, retry_ticket=None):
     """Admission + managed execution. Returns the command's exit code."""
     if not argv:
         _say("nothing to run")
@@ -1217,47 +1345,62 @@ def run(argv, cls=None, cwd=None, priority=None, nice=None, max_wait=None, paths
     lease = None
     admission, info, decision = "bypass", {"wait_s": 0.0}, {}
     label = _label(argv)
+    swift = swift_argv(argv)
+    if retry_ticket and not swift:
+        _say("--ticket requires a direct swift build or swift test command")
+        return EX_TEMPFAIL
     try:
         cfg = load_config()
         for p in cfg.get("problems", []):
             _say(p)
         if cls is None:
             cls = cmdclass.command_class(" ".join(_shellquote(a) for a in argv)) or "default"
-        if not cfg.get("enabled", True):
+        if not retry_ticket and not cfg.get("enabled", True) and not disk_enforced(cfg, cls):
             admission = "disabled"
         else:
             def on_wait(d, waited):
                 if not quiet:
                     _say(f"waiting ({d.get('reason')})")
+            session = os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_SESSION_ID") or ""
             admission, lease, decision, info = acquire(cfg, cls, cwd=cwd, label=label, priority=priority,
-                                                       paths=paths, max_wait=max_wait, on_wait=on_wait)
+                                                       paths=paths, max_wait=max_wait, on_wait=on_wait,
+                                                       retry_ticket=retry_ticket, argv_hash=argv_digest(swift),
+                                                       backfill=bool(swift and swift[1] == "test" and "--skip-build" in swift),
+                                                       queue_key=_queue_key({"session_id": session}, cwd,
+                                                                            "run:" + repr(argv)))
     except Exception as exc:   # ARM itself failed: run the command anyway
         log_error("run/acquire", exc)
+        if retry_ticket or disk_enforced(cfg or default_config(), cls):
+            _say("not started: ARM could not verify disk admission")
+            return EX_TEMPFAIL
         _say(f"internal error, running without a lease: {exc}")
         admission, lease = "error", None
         cls = cls or "default"
-    if admission == "rejected":
-        _say(f"not started: {decision.get('reason')}")
+    if admission in ("rejected", "cancelled") or (admission == "timeout" and (
+            decision.get("disk_red") or (cfg and (cfg.get("on_timeout") == "fail" or disk_enforced(cfg, cls))))):
+        ended = time.time()
         if cfg:
-            record_task({"id": uuid.uuid4().hex[:12], "class": cls, "pool": pool_of(cfg, cls), "source": "run",
-                         "label": label, "started": time.time(), "ended": time.time(),
+            ticket = info.get("ticket") or {}
+            record_task({"id": ticket.get("id") or uuid.uuid4().hex[:12],
+                         "queue_id": ticket.get("queue_id") or retry_ticket, "reason": decision.get("reason"),
+                         "class": cls, "pool": pool_of(cfg, cls), "source": "run", "label": label,
+                         "enqueued": ended - info.get("wait_s", 0), "ended": ended,
                          "wait_s": info.get("wait_s", 0), "run_s": 0, "exit": EX_TEMPFAIL,
-                         "outcome": "rejected", "admission": admission})
-        return EX_TEMPFAIL
-    if admission == "cancelled":
-        _say("cancelled while waiting")
-        return EX_TEMPFAIL
-    if admission == "timeout" and decision.get("disk_red"):
-        _say(f"red light, not started: {decision.get('reason')}. Your place is not kept for `arm run`; run it again.")
+                         "outcome": "not_started", "admission": admission})
+        if admission == "timeout" and decision.get("disk_red"):
+            ticket = park_ticket(info["ticket"], decision["gate"], cfg)
+            _say(red_text(ticket, decision["gate"], info["wait_s"]))
+        else:
+            _say(f"not started: {decision.get('reason')}")
         return EX_TEMPFAIL
     if admission == "timeout":
-        if cfg and cfg.get("on_timeout") == "fail":
-            _say(f"waited {info.get('wait_s', 0):.0f} s without a slot ({decision.get('reason')}); not started")
-            return EX_TEMPFAIL
         _say(f"waited {info.get('wait_s', 0):.0f} s ({decision.get('reason')}); running anyway")
     elif admission == "granted" and not quiet and info.get("wait_s", 0) >= 1:
         _say(f"started after {info['wait_s']:.0f} s in the queue")
 
+    scratch = swift_scratch(swift, cwd)
+    allocated_before = allocated_bytes(scratch)
+    head_before = git_head(cwd) if swift else None
     t_start = time.time()
     pre = None
     if nice:
@@ -1279,8 +1422,19 @@ def run(argv, cls=None, cwd=None, priority=None, nice=None, max_wait=None, paths
         elif lease:
             lease.release()
         return 126
+    stop_sampling = sampler = None
     if lease is not None:
-        lease.update(child_pid=child.pid)
+        from diskcare import proc_start
+        lease.update(child_pid=child.pid, child_start=proc_start(child.pid))
+        if allocated_before is not None:
+            stop_sampling = threading.Event()
+
+            def sample_scratch():
+                while not stop_sampling.wait(5):
+                    publish_scratch_growth(lease, scratch, allocated_before)
+
+            sampler = threading.Thread(target=sample_scratch, daemon=True)
+            sampler.start()
 
     # Ctrl-C reaches the child directly (same process group); the wrapper waits for
     # it. SIGTERM/SIGHUP sent to the wrapper (an agent cancelling the command, or
@@ -1303,15 +1457,92 @@ def run(argv, cls=None, cwd=None, priority=None, nice=None, max_wait=None, paths
             except InterruptedError:
                 continue
     finally:
+        if sampler is not None:
+            stop_sampling.set()
+            sampler.join()
         for s, h in old.items():
             signal.signal(s, h)
     code = rc if rc >= 0 else 128 + (-rc)
     outcome = "ok" if rc == 0 else ("cancelled" if rc < 0 else "fail")
     if cfg:
-        finish(cfg, lease, outcome, code, admission, info, t_start, cls, label, "run")
+        allocated_after = allocated_bytes(scratch) if allocated_before is not None else None
+        extra = ({"scratch_growth_bytes": allocated_after - allocated_before}
+                 if allocated_after is not None else None)
+        if head_before:
+            head_after = git_head(cwd)
+            extra = dict(extra or {}, git_head_start=head_before, git_head_end=head_after)
+        finish(cfg, lease, outcome, code, admission, info, t_start, cls, label, "run", extra=extra)
     elif lease:
         lease.release()
     return code
+
+
+def swift_argv(argv):
+    if len(argv) >= 2 and os.path.basename(argv[0]) == "swift" and argv[1] in ("build", "test"):
+        return [os.path.normpath(argv[0]), *argv[1:]]
+    return None
+
+
+def hook_swift_argv(command):
+    # Only suggest a managed retry for a direct argv. A shell expression may
+    # have side effects, expansions or a different meaning when run as argv.
+    if re.search(r"[;&|()`$<>*?\[\]{}~#\n\r]", command):
+        return None
+    try:
+        return swift_argv(shlex.split(command))
+    except ValueError:
+        return None
+
+
+def argv_digest(argv):
+    return hashlib.sha256(json.dumps(argv).encode()).hexdigest() if argv else None
+
+
+def swift_scratch(argv, cwd):
+    if not argv or "--scratch-path" not in argv:
+        return None
+    index = argv.index("--scratch-path") + 1
+    if index >= len(argv) or not argv[index]:
+        return None
+    path = os.path.realpath(os.path.join(cwd, argv[index]))
+    return path if path.startswith(cwd + os.sep) else None
+
+
+def allocated_bytes(path):
+    """Bounded telemetry for explicit scratch paths. APFS shares blocks, so this is advisory."""
+    if not path:
+        return None
+    if not os.path.exists(path):
+        return 0
+    pending = [path]
+    blocks = count = 0
+    deadline = time.monotonic() + 0.025
+    try:
+        device = os.stat(path).st_dev
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    count += 1
+                    if count > 8000 or time.monotonic() >= deadline:
+                        return None
+                    st = entry.stat(follow_symlinks=False)
+                    if st.st_dev != device:
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    elif st.st_nlink == 1 and entry.is_file(follow_symlinks=False):
+                        blocks += st.st_blocks
+    except OSError:
+        return None
+    return blocks * 512
+
+
+def publish_scratch_growth(lease, path, baseline):
+    current = allocated_bytes(path)
+    # An incomplete scan must invalidate the previous estimate.
+    growth = current - baseline if current is not None else None
+    if growth != lease.data.get("scratch_growth_bytes"):
+        lease.update(scratch_growth_bytes=growth)
 
 
 def _shellquote(s):
@@ -1322,11 +1553,11 @@ def _shellquote(s):
 #
 # Extends the scheduler above; it is not a second one. New heavy work waits for permission in
 # the hook. Running work is never touched: no signals, no rewriting, no cwd change, nothing
-# written to an agent's chat beyond the hook's own answer. Any failure here fails open.
+# written to an agent's chat beyond the hook's own answer.
 # heuristics.arm_disk_queue (engine config.json): off / shadow (default: writes what it would
 # decide, delays nothing) / on.
 
-DISK_DEFAULTS = {"floor_gb": 8, "sessions_threshold": 8, "park_ttl_s": 900, "margin": 1.25, "min_need_gb": 0.3,
+DISK_DEFAULTS = {"floor_gb": 8, "backfill": "shadow", "cleanup": "shadow", "park_ttl_s": 900, "margin": 1.25, "min_need_gb": 0.3,
                  # Without history: about the p90–max of 578 finished tasks on the development
                  # Mac (swift test p90 1.5, max 7.4 GB; xcodebuild p90 1.8, max 5.4 GB). A build in
                  # a folder with no build output yet is taken at this value or more.
@@ -1352,6 +1583,10 @@ def queue_mode():
     except (OSError, ValueError, AttributeError):
         return "shadow"   # delays nothing
     return mode if mode in ("off", "shadow", "on") else "shadow"
+
+
+def disk_enforced(cfg, cls):
+    return queue_mode() == "on" and cfg["pools"][pool_of(cfg, cls)].get("disk", False)
 
 
 def disk_cfg(cfg):
@@ -1417,32 +1652,59 @@ def _holder_alive(lease):
     return not isinstance(pid, int) or _pid_alive(pid)
 
 
+def observed_lease(pid, pool, obs, live):
+    """Match an observed root to a verified lease, never by subtracting counts."""
+    chain = {pid}
+    parents = getattr(obs, "parents", {})
+    parent = parents.get(str(pid))
+    while parent and parent > 1 and parent not in chain:
+        chain.add(parent)
+        parent = parents.get(str(parent))
+    for lease in live:
+        if lease.get("pool") != pool:
+            continue
+        hook = lease.get("expires") is not None
+        bound = lease.get("agent_pid" if hook else "child_pid")
+        start = lease.get("agent_start" if hook else "child_start")
+        if not start or bound not in chain:
+            continue
+        if hook and getattr(obs, "labels", {}).get(str(pid)) != lease.get("label"):
+            continue
+        from diskcare import proc_start
+        if proc_start(bound) == start:
+            return lease.get("id")
+    return None
+
+
 def reserves(cfg, now=None, obs=None, skip=None):
-    """([{id, label, bytes}], total). What running work may still write, so two builds do not
-    count the same free space. The share shrinks with time, not below a quarter."""
+    """Hold each live task’s full estimate until completion."""
     now = now or time.time()
     items = []
-    leased = {}
-    for l in leases(now, include_expired=True):
+    live = leases(now, include_expired=True)
+    covered = []
+    for l in live:
         pool = l.get("pool")
-        leased[pool] = leased.get(pool, 0) + 1
         need = l.get("need")
         if need is None or l.get("id") == skip:
             continue
-        age_s = now - l.get("started", now)
-        if age_s > RESERVE_MAX_S or not _holder_alive(l):
-            continue   # holder died without PostToolUse: stop holding its space
-        typical = max(60.0, float(l.get("typical_s") or 900))
-        share = max(0.25, 1 - age_s / (typical * 1.5))
-        items.append({"id": l.get("id"), "label": l.get("label"), "bytes": int(need * share)})
+        if not _holder_alive(l) or (not l.get("alive") and now - l.get("started", now) > RESERVE_MAX_S):
+            continue
+        item = {"id": l.get("id"), "label": l.get("label"), "bytes": int(need)}
+        growth = l.get("scratch_growth_bytes")
+        if isinstance(growth, int):
+            item["scratch_growth_bytes"] = growth
+            item["estimated_remaining_bytes"] = max(0, int(need) - max(0, growth))
+        items.append(item)
+        covered.append(l)
     defaults = disk_cfg(cfg)["default_need_gb"]
     for pool, seen in (obs or {}).items():
         q = cfg["pools"].get(pool) or {}
         if not q.get("disk") or q.get("long_lived"):
             continue
-        extra = max(0, len(seen) - leased.get(pool, 0))
-        for i in range(extra):   # Xcode GUI, a terminal: cannot be held, only subtracted
-            items.append({"id": f"observed-{pool}-{i}", "label": "вне очереди", "observed": True,
+        for pid, _age in seen:
+            if observed_lease(pid, pool, obs, covered):
+                continue
+            items.append({"id": f"observed-{pool}-{pid}", "label": "вне очереди", "observed": True,
                           "bytes": int(float(defaults.get("default", 1) if pool == "default" else defaults.get("build", 3))
                                        * OBSERVED_RESERVE * GB)})
     return items, sum(i["bytes"] for i in items)
@@ -1457,7 +1719,7 @@ def disk_order(cfg, all_tickets, now):
 def disk_gate(cfg, ticket, all_tickets, obs, now, free=None):
     """Green only if free − reserves − what those ahead need − own need stays above the floor.
     Those ahead are held for, so someone behind can pass only when it does not delay them.
-    Any failure: green (fail open)."""
+    Missing measurements and errors deny admission in enforced mode."""
     try:
         floor = float(disk_cfg(cfg)["floor_gb"]) * GB
         free = _free_now() if free is None else free
@@ -1472,7 +1734,7 @@ def disk_gate(cfg, ticket, all_tickets, obs, now, free=None):
                "ahead_need": ahead_need, "floor": int(floor), "need_why": ticket.get("need_why"),
                "observed_reserved": sum(i["bytes"] for i in res_items if i.get("observed"))}
         if free is None:
-            return dict(out, light=GREEN, reason="не удалось измерить диск: пропускаю")
+            return dict(out, light=RED, reason="не удалось измерить диск")
         left = free - res - ahead_need - need
         out["left"] = left
         if left >= floor:
@@ -1487,7 +1749,37 @@ def disk_gate(cfg, ticket, all_tickets, obs, now, free=None):
         return dict(out, light=RED, reason=", ".join(parts))
     except Exception as exc:
         log_error("disk gate", exc)
-        return {"light": GREEN, "reason": "ошибка очереди: пропускаю", "position": 0, "error": True}
+        return {"light": RED, "reason": "ошибка проверки диска", "position": 0, "error": True}
+
+
+def backfill_shadow(cfg, ticket, all_tickets, now, gate):
+    """Observe which disk-blocked candidates fit, with or without protecting the head."""
+    if gate.get("error") or gate.get("free") is None or gate.get("position", 0) < 2:
+        return None
+    available = gate["free"] - gate["reserves"] - gate["floor"]
+    if available < gate["need"]:
+        return None
+    head = disk_order(cfg, all_tickets, now)[0]
+    head_need = int(head.get("need") or 0)
+    return {"head_id": head.get("queue_id") or head["id"], "head_need": head_need,
+            "head_protected": head_need > 0 and available - gate["need"] >= head_need}
+
+
+def backfill_gate(cfg, ticket, all_tickets, gate, now):
+    """Opt-in managed test lane. Preserve the head and every live earlier waiter."""
+    if disk_cfg(cfg).get("backfill") != "on" or gate.get("error") or gate.get("free") is None:
+        return gate
+    order = disk_order(cfg, all_tickets, now)
+    ahead = order[:gate["position"] - 1]
+    protected = [t for i, t in enumerate(ahead) if i == 0 or not t.get("parked_until")]
+    if len(protected) == len(ahead) or any(t["pool"] == ticket["pool"] for t in protected):
+        return gate
+    required = sum(int(t.get("need") or 0) for t in protected)
+    left = gate["free"] - gate["reserves"] - required - gate["need"]
+    if left < gate["floor"]:
+        return gate
+    return dict(gate, light=GREEN, backfilled=True, left=left,
+                reason="сохранён резерв для первой заявки и активных заявок впереди")
 
 
 def queue_log(rec):
@@ -1542,6 +1834,8 @@ def clearing_text(modes=None):
     m = modes or engine_modes()
     if "on" in (m["pressure_evict"], m["pressure_crisis"]):
         return "движок освобождает место от простаивающих сборок"
+    if modes is None and disk_cfg(load_config()).get("cleanup") == "on":
+        return "движок может освободить место от кэшей завершённых задач"
     if m["ask_live_builds"] == "on":
         return ("сам движок место не освобождает (режим наблюдения); место появится, когда закончатся"
                 " другие сборки или человек разрешит удалить простаивающие сборки — вопрос ему задаётся")
@@ -1550,10 +1844,11 @@ def clearing_text(modes=None):
 
 
 def red_text(ticket, gate, wait_s, modes=None):
+    wait_command = f"/usr/bin/python3 {_shellquote(os.path.abspath(__file__))} wait-space"
     return (f"ARM: красный свет, «{ticket.get('label')}» не запущена. Вы {gate.get('position')}-й в очереди на диск. "
             f"Причина: {gate.get('reason')}. Подождали {wait_s:.0f} с; {clearing_text(modes)}. "
             f"Место в очереди сохранено на {int(max(0, ticket.get('parked_for', 900)) // 60)} мин. "
-            f"Дождитесь места через arm.py wait-space --ticket {ticket.get('queue_id') or ticket.get('id')}, "
+            f"Дождитесь места через {wait_command} --ticket {ticket.get('queue_id') or ticket.get('id')}, "
             f"затем повторите исходную команду.")
 
 
@@ -1574,34 +1869,35 @@ def wait_space(cwd, timeout=600, ticket_id=None, sleep=time.sleep):
                 return {"ready": False, "reason": "disk queue ticket missing or expired; retry the original command"}
             gate = disk_gate(cfg, ticket, waiting, observed(), now, free=free)
             reason = None if gate["light"] == GREEN and not gate.get("error") else gate["reason"]
-            if reason is None and gate["left"] < gate["floor"] + headroom:
-                reason = "waiting for 0.5 GB of headroom above the disk queue floor"
+            if reason is None:
+                minimum = free - gate["left"] + gate["floor"] + headroom
+                if free < minimum:
+                    reason = "waiting for 0.5 GB of headroom above the disk queue floor"
         else:
             retry_cfg = dict(cfg, guard_gb=float(cfg["guard_gb"]) + headroom / GB)
+            minimum = math.ceil(retry_cfg["guard_gb"] * GB)
             reason = disk_check(retry_cfg, cwd, {"volumes": [{"path": DATA_VOLUME, "free": free}]})
         if not reason:
-            return {"ready": True, "free_bytes": free}
+            return {"ready": True, "free_bytes": free, "minimum_free_bytes": minimum}
         left = deadline - time.monotonic()
         if left <= 0:
             return {"ready": False, "free_bytes": free, "reason": reason}
-        sleep(min(10, left))
+        sleep(min(2, left))
 
 
-def clear_demand(cfg, free, sessions=0, now=None):
+def clear_demand(cfg, free, now=None):
     """How much the evictor should free ahead of time, or None. The daemon in pressure.py asks."""
     now = now or time.time()
     dq = disk_cfg(cfg)
     floor = float(dq["floor_gb"]) * GB
     order = disk_order(cfg, tickets(now), now)
-    _, res = reserves(cfg, now, observed() or {})
-    first = sum(int(t.get("need") or 0) for t in order[:2])
-    if order and free - res - first < floor:
-        return {"target": int(floor + res + first), "reason": f"в очереди {len(order)}: не хватает для первых",
-                "waiting": len(order)}
-    typical = float(dq["default_need_gb"].get("build", 3)) * GB
-    if sessions > int(dq["sessions_threshold"]) and free - res < floor + 2 * typical:
-        return {"target": int(floor + res + 2 * typical), "reason": f"живых сессий {sessions}: расчистка заранее",
-                "waiting": len(order)}
+    if order:
+        _, res = reserves(cfg, now, observed() or {})
+        first = order[0]
+        target = int(floor + res + int(first.get("need") or 0))
+        if free < target:
+            return {"target": target, "reason": f"в очереди {len(order)}: не хватает для первой заявки",
+                    "waiting": len(order), "queue_id": first.get("queue_id") or first["id"]}
     return None
 
 
@@ -1609,13 +1905,42 @@ def record_clear(demand, result, acted):
     cid = "c-" + uuid.uuid4().hex[:8]
     taken = result.get("taken") or []
     freed = sum(t.get("bytes") or 0 for t in taken)
-    rec = {"id": cid, "epoch": int(time.time()), "acted": bool(acted), "target": demand.get("target"),
+    now = int(time.time())
+    previous = _read_json(LAST_CLEAR) or {}
+    empty = not taken and "failed" not in result
+    same = empty and previous.get("empty") and all(
+        previous.get(k) == demand.get(k) for k in ("queue_id", "target", "reason")
+    ) and previous.get("acted") == bool(acted)
+    if not same and previous.get("empty_checks", 0) > previous.get("logged_checks", 0):
+        queue_log({"event": "clear_summary", "id": previous["id"], "queue_id": previous.get("queue_id"),
+                   "reason": previous.get("reason"), "target": previous.get("target"),
+                   "first_epoch": previous.get("first_epoch"), "last_epoch": previous.get("epoch"),
+                   "empty_checks": previous["empty_checks"]})
+    rec = {"id": previous["id"] if same else cid, "epoch": now, "acted": bool(acted), "target": demand.get("target"),
+           "queue_id": demand.get("queue_id"),
            "freed": freed if acted else 0, "would": 0 if acted else freed, "stage": "3",
-           "reason": demand.get("reason")}
+           "reason": demand.get("reason"), "empty": empty,
+           "empty_checks": previous.get("empty_checks", 0) + 1 if same else int(empty),
+           "first_epoch": previous["first_epoch"] if same else now,
+           "logged_epoch": previous["logged_epoch"] if same else now,
+           "logged_checks": previous.get("logged_checks", 0) if same else 0}
+    should_log = not same or now - rec["logged_epoch"] >= 300
+    if should_log:
+        rec["logged_epoch"] = now
+        rec["logged_checks"] = rec["empty_checks"]
     _ensure_dirs()
     _write_json(LAST_CLEAR, rec)
-    queue_log({"event": "clear" if acted else "would_clear", "id": cid, "light": None, "target": demand.get("target"),
-               "reason": demand.get("reason"), "items": [{"path": t.get("path"), "bytes": t.get("bytes")} for t in taken][:20]})
+    if not should_log:
+        return rec
+    if acted and freed > 0:
+        try:
+            os.utime(SPACE_WAKE, None)
+        except OSError:  # no waiter yet, or the next poll will see the space
+            pass
+    queue_log({"event": "clear" if acted else "would_clear", "id": rec["id"], "light": None, "target": demand.get("target"),
+               "queue_id": demand.get("queue_id"), "reason": demand.get("reason"), "bytes": freed,
+               "failed": result.get("failed"), "empty_checks": rec["empty_checks"],
+               "first_epoch": rec["first_epoch"], "items": [{"path": t.get("path"), "bytes": t.get("bytes")} for t in taken][:20]})
     return rec
 
 
@@ -1776,10 +2101,37 @@ def read_queue_log(hours=None):
 
 
 def why(qid):
-    recs = [r for r in read_queue_log() if r.get("id") == qid or r.get("ticket") == qid]
-    if not recs:
+    recs = [r for r in read_queue_log() if qid in (r.get("id"), r.get("ticket"), r.get("queue_id"))]
+    latest_clear = _read_json(LAST_CLEAR) or {}
+    if latest_clear.get("queue_id") != qid:
+        latest_clear = None
+    task_ids = {r.get("ticket") for r in recs} - {None}
+    task_ids.add(qid)
+    results = [r for r in read_tasks() if r.get("id") in task_ids or r.get("queue_id") == qid]
+    if not recs and not results and not latest_clear:
         return {"found": False, "text": f"Записей о {qid} нет."}
-    last = recs[-1]
+    text = []
+    if recs:
+        text.extend(render_queue_reason(qid, recs))
+    for clear in [r for r in recs if r.get("queue_id") == qid and r.get("items")][-10:]:
+        freed = clear.get("bytes")
+        action = "освобождено" if clear.get("event") == "clear" else "можно было освободить"
+        text.append(f"Расчистка по заявке {clear['id']}: {action} {_gb(freed)}.")
+    if latest_clear and latest_clear.get("empty_checks"):
+        text.append(f"Последняя серия расчистки: {latest_clear['empty_checks']} проверок без выбранных файлов.")
+    for result in results[-10:]:
+        text.append(f"Итог {result['id']}: {result.get('outcome')}, код {result.get('exit')}, "
+                    f"ожидание {result.get('wait_s')} с, выполнение {result.get('run_s')} с.")
+        if result.get("reason"):
+            text.append(f"Причина: {result['reason']}.")
+        before, after = result.get("git_head_start"), result.get("git_head_end")
+        if before and after:
+            text.append(f"Git HEAD: {before} → {after}" + (" (изменился)" if before != after else ""))
+    return {"found": True, "text": "\n".join(text), "records": recs[-10:], "results": results[-10:], "latest_clear": latest_clear}
+
+
+def render_queue_reason(qid, recs):
+    last = next((r for r in reversed(recs) if r.get("id") == qid or r.get("ticket") == qid), recs[-1])
     verb = {"grant": "зелёный", "would_grant": "был бы зелёный (shadow, ничего не задержано)", "red": "красный",
             "would_red": "был бы красный (shadow, ничего не задержано)", "timeout_red": "красный: ожидание хука закончилось",
             "clear": "расчистка", "would_clear": "расчистил бы"}.get(last.get("event"), last.get("event"))
@@ -1793,7 +2145,7 @@ def why(qid):
                                                     else f"освободила бы {_gb(c.get('would'))} (не включена)") + ".")
     first = recs[0].get("epoch", 0)
     text.append(f"Решений по этой записи: {len(recs)}, первое {int(time.time() - first)} с назад.")
-    return {"found": True, "text": "\n".join(text), "records": recs[-10:]}
+    return text
 
 
 def queue_view(cfg=None):
@@ -1812,14 +2164,20 @@ def queue_report(hours=24.0):
     recs = read_queue_log(hours)
     grants = [r for r in recs if r.get("event") in ("grant", "would_grant")]
     reds = [r for r in recs if r.get("event") in ("red", "would_red", "timeout_red")]
+    backfill = [r for r in recs if r.get("event") == "backfill_shadow"]
     waits = sorted(r.get("wait_s") or 0 for r in grants)
     frees = [r["free"] for r in recs if isinstance(r.get("free"), int)]
     enospc = [r for r in read_tasks(time.time() - hours * 3600) if r.get("outcome") == "fail" and r.get("enospc")]
     return {"hours": hours, "mode": queue_mode(), "admitted": len(grants), "red": len(reds),
             "timed_out": sum(1 for r in reds if r.get("event") == "timeout_red"),
             "wait_p50_s": waits[len(waits) // 2] if waits else None, "wait_max_s": waits[-1] if waits else None,
+            "backfilled": sum(bool(r.get("backfilled")) for r in grants),
+            "backfill_candidates": len({r["id"] for r in backfill}),
+            "backfill_head_protected": len({r["id"] for r in backfill if r.get("head_protected")}),
             "min_free": min(frees) if frees else None,
             "failed_no_space": len(enospc), "cleared": sum(r.get("items") is not None for r in recs),
+            "clear_actions": sum(r.get("event") == "clear" and bool(r.get("items")) for r in recs),
+            "clear_shadow": sum(r.get("event") == "would_clear" and bool(r.get("items")) for r in recs),
             "note": "«упало по нехватке места» считается только по задачам, где хук видел ответ с No space left."}
 
 
@@ -1857,17 +2215,21 @@ def hook(stdin_text, sleep=time.sleep):
         return 0, "", ""   # light command: no snapshot, no ps
     cfg = load_config()
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else None
-    if not cfg.get("enabled", True) or bypassed():
+    if (not cfg.get("enabled", True) or bypassed()) and not disk_enforced(cfg, cls):
         why = disk_check(cfg, cwd, snapshot()) if cfg["pools"][pool_of(cfg, cls)].get("disk") else None
         return (2, "", _refusal(why, command)) if why else (0, "", "")
+    from diskcare import proc_start
+    agent_pid = os.getppid()
     use_id = str(data.get("tool_use_id") or uuid.uuid4().hex)
     # The reservation is named after tool_use_id so that PostToolUse finds it.
+    swift = hook_swift_argv(command)
     outcome, lease, d, info = acquire(cfg, cls, cwd=cwd, label=cmdclass.heavy_command(command) or cls,
+                                      argv_hash=argv_digest(swift),
                                       source="hook", max_wait=cfg.get("hook_max_wait_s", HOOK_MAX_WAIT),
                                       reservation_ttl=RESERVATION_TTL, task_id=_hook_id(use_id),
-                                      queue_key=_queue_key(data, cwd, cmdclass.heavy_command(command) or cls),
+                                      queue_key=_queue_key(data, cwd, command),
                                       extra={"session": str(data.get("session_id") or ""),
-                                             "agent_pid": os.getppid(),
+                                             "agent_pid": agent_pid, "agent_start": proc_start(agent_pid),
                                              "agent": "codex" if "turn_id" in data else "claude"}, sleep=sleep)
     if outcome == "rejected":
         queue_log({"event": "guard_refused", "id": _queue_key(data, cwd, cmdclass.heavy_command(command) or cls),
@@ -1882,7 +2244,15 @@ def hook(stdin_text, sleep=time.sleep):
         park_ticket(ticket, gate, cfg)
         _log_decision(ticket, gate, "timeout_red", {"wait_s": info.get("wait_s", 0)})
         ticket["parked_for"] = float(disk_cfg(cfg)["park_ttl_s"])
-        return 2, "", red_text(ticket, gate, info.get("wait_s", 0))
+        message = red_text(ticket, gate, info.get("wait_s", 0))
+        if swift:
+            prefix = f"/usr/bin/python3 {_shellquote(os.path.abspath(__file__))} run --ticket {ticket['queue_id']} --"
+            message += (f" Для одного автоматического запуска отправьте в фоновом shell-вызове: "
+                        f"{prefix} и добавьте исходную команду с её аргументами. Пока она ждёт, можно продолжить независимую работу. "
+                        f"Результат и код выхода доступны по ID этого фонового вызова.")
+        return 2, "", message
+    if outcome in ("timeout", "cancelled") and disk_enforced(cfg, cls):
+        return 2, "", f"ARM: команда не запущена ({d.get('reason')}). Повторите исходную команду."
     if outcome == "timeout":
         # Still record the task: PostToolUse finds this file and logs it as admission=timeout.
         try:
@@ -1945,6 +2315,7 @@ def _hook_post(data, event, command):
         run_s = run_s / 1000.0 if isinstance(run_s, (int, float)) else now - res.get("started", now)
         outcome = "fail" if event == "PostToolUseFailure" else "ok"
         resp = data.get("tool_response")
+        code = None
         if isinstance(resp, dict):
             code = resp.get("exit_code", resp.get("exitCode"))
             if isinstance(code, int) and code != 0:
@@ -1955,7 +2326,8 @@ def _hook_post(data, event, command):
         record_task({"id": res.get("id"), "class": res.get("class"), "pool": res.get("pool"), "source": "hook",
                      "agent": res.get("agent"), "label": res.get("label", ""),
                      "enqueued": res.get("enqueued"), "started": res.get("started"), "ended": round(now, 3),
-                     "wait_s": res.get("wait_s", 0), "run_s": round(run_s, 3), "exit": None, "outcome": outcome,
+                     "queue_id": res.get("queue_id"), "wait_s": res.get("wait_s", 0), "run_s": round(run_s, 3),
+                     "exit": code if type(code) is int else None, "outcome": outcome,
                      "admission": res.get("admission", "granted"), "sched_cpu_s": res.get("sched_cpu_s", 0),
                      "snap0": res.get("snap0"), "snap1": snap1, "need": res.get("need"), "growth": growth,
                      "enospc": "No space left" in json.dumps(resp, ensure_ascii=False)[:200000] if resp else False})
@@ -2062,9 +2434,10 @@ def cancel(task_id, allow_running=True):
     if not re.match(r"^[A-Za-z0-9_-]{1,64}$", task_id or ""):
         return {"ok": False, "reason": "bad id"}
     tpath = os.path.join(QUEUE, task_id + ".json")
-    if os.path.exists(tpath):
-        _unlink(tpath)
-        return {"ok": True, "cancelled": "queued"}
+    with SchedLock():
+        if os.path.exists(tpath):
+            _unlink(tpath)
+            return {"ok": True, "cancelled": "queued"}
     if not allow_running:
         return {"ok": False, "reason": "not in the queue"}
     lpath = os.path.join(LEASES, task_id + ".json")
@@ -2496,12 +2869,12 @@ def bench(mode, tasks, work, mb, limit, concurrency_cap=None, nice_level=10, sam
 
 USAGE = """usage: arm.py <command> [options]
 
-  run [--class C] [--priority N] [--nice N] [--max-wait S] [--path P]... [--quiet] -- CMD...
+  run [--ticket ID] [--class C] [--priority N] [--nice N] [--max-wait S] [--path P]... [--quiet] -- CMD...
                          wait for capacity, run CMD, pass through its output and exit code
   status [--json]        resources, pools, leases, queue
   snapshot [--json]      raw system snapshot (read-only, no processes started)
   policy --class C [--cwd D] [--json]   would a task start now?
-  wait-space [--cwd D] [--ticket ID] [--timeout SECONDS]  wait for disk before retrying a blocked command
+  wait-space [--cwd D] [--ticket ID] [--timeout SECONDS] [--notify]  wait for disk before retrying a blocked command
   metrics [--hours H] [--json]          completed tasks/hour, waits, failures
   cancel ID              cancel a queued task, or SIGTERM a running managed task
   session register --agent NAME [--cwd D] [--pid P] [--ttl S] [--path P]... | heartbeat ID | end ID
@@ -2553,6 +2926,7 @@ def main(argv=None):
             opts, command = args[:i], args[i + 1:]
         else:
             opts, command = [], args
+        retry_ticket = _opt(opts, "--ticket")
         cls = _opt(opts, "--class")
         prio = _opt(opts, "--priority", None, int)
         nice = _opt(opts, "--nice", None, int)
@@ -2561,7 +2935,8 @@ def main(argv=None):
         quiet = _flag(opts, "--quiet")
         if opts:
             raise SystemExit(f"unknown option {opts[0]}")
-        return run(command, cls=cls, priority=prio, nice=nice, max_wait=max_wait, paths=paths, quiet=quiet)
+        return run(command, cls=cls, priority=prio, nice=nice, max_wait=max_wait, paths=paths, quiet=quiet,
+                   retry_ticket=retry_ticket)
     as_json = _flag(args, "--json")
     if cmd == "status":
         st = status()
@@ -2578,9 +2953,19 @@ def main(argv=None):
         cwd = _opt(args, "--cwd", os.getcwd())
         ticket_id = _opt(args, "--ticket")
         timeout = _opt(args, "--timeout", 600, int)
+        notify = _flag(args, "--notify")
         if args or not 0 <= timeout <= 3600:
-            raise SystemExit("wait-space [--cwd DIR] [--ticket ID] [--timeout 0..3600]")
+            raise SystemExit("wait-space [--cwd DIR] [--ticket ID] [--timeout 0..3600] [--notify]")
+        started = time.monotonic()
         result = wait_space(cwd, timeout, ticket_id)
+        if result["ready"] and (notify or time.monotonic() - started >= 1):
+            try:
+                import diskcare
+                if notify or diskcare.config().get("notify_build_ready", False):
+                    diskcare.notify("Места для сборки достаточно", "Можно повторить запуск.",
+                                    kind="ready-once" if notify else "ready", limit=result["minimum_free_bytes"])
+            except Exception:
+                pass  # notification delivery must not change the agent's result
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result["ready"] else EX_TEMPFAIL
     if cmd == "metrics":
@@ -2643,10 +3028,14 @@ def main(argv=None):
         print(_json.dumps({"hooks": {"SessionEnd": entry, "SubagentStop": entry}}, indent=2))
         return 0
     if cmd == "hook":
+        payload = sys.stdin.read()
         try:
-            code, out, err = hook(sys.stdin.read())
+            code, out, err = hook(payload)
         except Exception as exc:   # a hook must never break the agent
             log_error("hook", exc)
+            if queue_mode() == "on":
+                print("ARM: команда не запущена: проверка допуска завершилась ошибкой.", file=sys.stderr)
+                return 2
             return 0
         if out:
             print(out)
@@ -2718,7 +3107,10 @@ def main(argv=None):
         print(json.dumps(r, ensure_ascii=False, indent=1) if as_json else
               f"за {r['hours']:g} ч (режим {r['mode']}): допущено {r['admitted']}, красных {r['red']}, закончилось ожиданием {r['timed_out']}; "
               f"ждали p50 {r['wait_p50_s']} с, максимум {r['wait_max_s']} с; минимум свободного {_gb(r['min_free'])}; "
-              f"упало по нехватке места {r['failed_no_space']}; расчисток {r['cleared']}")
+              f"упало по нехватке места {r['failed_no_space']}; расчисток с удалением {r['clear_actions']}, "
+              f"в наблюдении {r['clear_shadow']}; "
+              f"backfill: запущено {r['backfilled']}, кандидатов {r['backfill_candidates']}, "
+              f"с резервом для первой {r['backfill_head_protected']}")
         return 0
     if cmd == "bypass":
         _ensure_dirs()

@@ -79,6 +79,78 @@ def hook_in(uid, session="s1", cmd="swift build", cwd=CWD):
                        "tool_use_id": uid, "session_id": session, "cwd": cwd})
 
 
+# --- Managed execution and shadow backfill ---------------------------------------------------------
+reset(free=10)
+wake_types = []
+original_wake = arm.QueueWake
+
+
+class TestWake:
+    def wait(self, timeout):
+        if timeout > 0:
+            wake_types.append("space")
+            free_box[0] = 20 * GB
+
+    def close(self):
+        wake_types.append("closed")
+
+
+arm.QueueWake = TestWake
+try:
+    # The child can see the disk lease before it executes. A failed assertion
+    # in the child propagates to the wrapper exit code.
+    child_code = "import os; assert any(p.endswith('.json') for p in os.listdir(" + repr(arm.LEASES) + "))"
+    rc = arm.run([sys.executable, "-c", child_code], cls="build", cwd=CWD, max_wait=3, quiet=True)
+finally:
+    arm.QueueWake = original_wake
+check("managed run wakes, reserves and starts without a caller retry",
+      rc == 0 and wake_types == ["space", "closed"] and not arm.leases())
+
+reset()
+empty_demand = {"queue_id": "q-empty", "target": 12 * GB, "reason": "test"}
+first_empty = arm.record_clear(empty_demand, {}, True)
+repeated = arm.record_clear(empty_demand, {}, True)
+check("unchanged empty cleanup keeps one journal entry and a live count",
+      first_empty["id"] == repeated["id"] and len(arm.read_queue_log()) == 1
+      and arm.why("q-empty")["latest_clear"]["empty_checks"] == 2)
+arm.record_clear(empty_demand, {"failed": ["snapshot failed"]}, True)
+arm.record_clear(empty_demand, {"taken": [{"bytes": GB}]}, True)
+check("failed and actual cleanup stay individually traceable",
+      any(r.get("failed") for r in arm.read_queue_log())
+      and any(r["event"] == "clear_summary" and r["empty_checks"] == 2 for r in arm.read_queue_log())
+      and sum(bool(r.get("items")) for r in arm.read_queue_log()) == 1)
+
+if hasattr(arm.select, "kqueue"):
+    wake = arm.QueueWake()
+    try:
+        arm.record_clear({"target": 20 * GB}, {"taken": [{"bytes": GB}]}, False)
+        check("shadow cleanup does not notify waiters", not wake.events.control(None, 3, 0))
+        arm.record_clear({"target": 20 * GB}, {"taken": [{"bytes": GB}]}, True)
+        check("real cleanup notifies waiters", bool(wake.events.control(None, 3, 0.5)))
+        lease("wake-lease")
+        wake.events.control(None, 3, 0)
+        arm._unlink(os.path.join(arm.LEASES, "wake-lease.json"))
+        check("lease release notifies waiters", bool(wake.events.control(None, 3, 0.5)))
+    finally:
+        wake.close()
+
+reset(free=15)
+c = cfg()
+ticket("head", need=4, enq=time.time() - 60, parked=True)
+ticket("second", need=4, enq=time.time() - 30, parked=True)
+outcome, managed, decision, info = arm.acquire(c, "build", cwd=CWD, label="swift build", max_wait=0)
+report = arm.queue_report(1)
+check("shadow backfill counts a candidate while preserving the head and current admission",
+      outcome == "timeout" and managed is None and decision["disk_red"]
+      and report["backfill_candidates"] == 1 and report["backfill_head_protected"] == 1)
+free_box[0] = 14 * GB
+outcome, managed, decision, info = arm.acquire(c, "build", cwd=CWD, label="xcodebuild", max_wait=0)
+report = arm.queue_report(1)
+check("shadow separates candidates that would consume the head's reserve",
+      outcome == "timeout" and managed is None and decision["disk_red"]
+      and report["backfill_candidates"] == 2 and report["backfill_head_protected"] == 1)
+
+
 # --- Прогноз ----------------------------------------------------------------------------------------
 reset()
 c = cfg()
@@ -121,9 +193,11 @@ check("загруженный симулятор: не сборка, резер�
 reset(free=30)
 lease("L2", need=8, age=3600)
 _, res = arm.reserves(c)
-check("старая аренда: резерв тает, не ниже четверти", res == 2 * GB)
+check("старая аренда: резерв сохраняется", res == 8 * GB)
 lease("L3", need=8, age=3 * 3600)
-check("аренда, которую никто не закрыл: через 2 ч не считается", arm.reserves(c)[1] == 2 * GB)
+expired = os.path.join(arm.LEASES, "L3.json")
+arm._write_json(expired, dict(arm._read_json(expired), expires=time.time() - 1))
+check("аренда, которую никто не закрыл: через 2 ч не считается", arm.reserves(c)[1] == 8 * GB)
 
 # Смерть держателя
 reset(free=30)
@@ -185,7 +259,7 @@ check("номер сохранён: запись без живого ждуще�
 enq0 = parked[0]["enqueued"]
 qid = parked[0]["queue_id"]
 ticket("later", need=1, enq=time.time())
-code, out, err = arm.hook(hook_in("u3", cmd="swift build"), sleep=lambda s: None)
+code, out, err = arm.hook(hook_in("u3", cmd="swift build --password hunter2"), sleep=lambda s: None)
 check("повтор той же команды: тот же номер, тот же id, в тексте 1-й", code == 2 and "1-й" in err and qid in err)
 after = [t for t in arm.tickets(time.time()) if t.get("queue_id") == qid]
 check("повтор: одна запись и прежнее время в очереди", len(after) == 1 and after[0]["enqueued"] == enq0)
@@ -226,7 +300,7 @@ with open(arm.CONFIG_FILE, "w") as fh:
 real_res = arm.reserves
 arm.reserves = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
 code, _, _ = arm.hook(hook_in("u8"), sleep=lambda s: None)
-check("ошибка очереди: fail open", code == 0)
+check("ошибка очереди: отказ", code == 2)
 arm.reserves = real_res
 reset(free=5)
 with open(arm.CONFIG_FILE, "w") as fh:
@@ -234,7 +308,7 @@ with open(arm.CONFIG_FILE, "w") as fh:
 real_free = arm._free_now
 arm._free_now = lambda: None
 code, _, _ = arm.hook(hook_in("u9"), sleep=lambda s: None)
-check("диск не измерить: fail open", code == 0)
+check("диск не измерить: отказ", code == 2)
 arm._free_now = real_free
 code, out, err = 0, "", ""
 os.environ["ARM_BYPASS"] = "1"
@@ -309,6 +383,121 @@ mode("on")
 code, _, _ = arm.hook(json.dumps({"hook_event_name": "PreToolUse", "tool_input": {"command": "ls -la"}, "cwd": CWD}), sleep=lambda s: None)
 check("лёгкая команда не затрагивается", code == 0)
 
+for agent in ("codex", "claude"):
+    reset(free=8)
+    with open(arm.CONFIG_FILE, "w") as fh:
+        json.dump(c2, fh)
+    payload = json.loads(hook_in("first", session=agent))
+    if agent == "codex":
+        payload["turn_id"] = "turn"
+        payload["tool_input"]["command"] = ["swift", "build"]
+    code, _, err = arm.hook(json.dumps(payload))
+    parked = next(t for t in arm.tickets() if t.get("parked_until"))
+    check(f"{agent}: denial carries its own ticket", code == 2 and parked["queue_id"] in err)
+    def recover_space(_):
+        free_box[0] = 12 * GB
+    ready = arm.wait_space(CWD, 3, parked["queue_id"], sleep=recover_space)
+    payload["tool_use_id"] = "retry"
+    code, _, _ = arm.hook(json.dumps(payload))
+    check(f"{agent}: ready without banner, retry holds a lease", ready["ready"] and code == 0
+          and arm._read_json(os.path.join(arm.LEASES, "h-retry.json"))["agent"] == agent)
+    payload["session_id"] += "-concurrent"
+    payload["tool_use_id"] = "parallel"
+    code, _, _ = arm.hook(json.dumps(payload))
+    check(f"{agent}: second launch cannot spend the same bytes", code == 2)
+
+# The same shell handoff works for both hook payloads, with no original
+# arguments in diagnostics and without a second call to the original command.
+for agent in ("codex", "claude"):
+    reset(free=8)
+    c = cfg(hook_max_wait_s=0)
+    arm._write_json(arm.CONFIG_FILE, c)
+    payload = json.loads(hook_in("managed-" + agent, session=agent, cmd="swift build --jobs 2"))
+    if agent == "codex":
+        payload["turn_id"] = "turn"
+    code, _, err = arm.hook(json.dumps(payload))
+    parked = arm.tickets()[0]
+    qid = parked["queue_id"]
+    check(f"{agent}: managed retry is discoverable without arguments",
+          code == 2 and f"run --ticket {qid}" in err and "--jobs" not in err)
+    free_box[0] = 15 * GB
+    wrong = arm.acquire(c, "build", cwd=CWD, label="swift build", retry_ticket=qid,
+                        argv_hash=arm.argv_digest(["swift", "build", "--jobs", "1"]), max_wait=0)
+    check(f"{agent}: changed argv cannot claim the ticket", wrong[0] == "rejected" and len(arm.tickets()) == 1)
+    args_hash = arm.argv_digest(["swift", "build", "--jobs", "2"])
+    result, managed, _, _ = arm.acquire(c, "build", cwd=CWD, label="swift build",
+                                         retry_ticket=qid, argv_hash=args_hash, max_wait=0)
+    check(f"{agent}: managed command keeps position and agent attribution",
+          result == "granted" and managed.data["queue_id"] == qid
+          and managed.data["agent"] == agent and not arm.tickets())
+    again = arm.acquire(c, "build", cwd=CWD, label="swift build",
+                        retry_ticket=qid, argv_hash=args_hash, max_wait=0)
+    check(f"{agent}: ticket cannot start the same operation twice", again[0] == "rejected")
+    managed.release()
+
+check("compound shell cannot be offered as direct Swift argv",
+      arm.hook_swift_argv("swift test && echo done") is None)
+
+reset(free=15)
+c = cfg()
+c["disk_queue"] = {"backfill": "on"}
+first = ticket("install", need=4, enq=time.time() - 50, parked=True)
+first["pool"] = "install"
+arm._write_json(os.path.join(arm.QUEUE, first["id"] + ".json"), first)
+ticket("dormant", need=5, enq=time.time() - 30, parked=True)
+outcome, managed, _, _ = arm.acquire(c, "test", cwd=CWD, label="swift test", max_wait=0, backfill=True)
+check("opt-in: short test starts only with space reserved for the first request",
+      outcome == "granted" and arm.queue_report(1)["backfilled"] == 1)
+managed.release()
+free_box[0] = 14 * GB
+outcome, managed, _, _ = arm.acquire(c, "test", cwd=CWD, label="swift test", max_wait=0, backfill=True)
+check("backfill cannot use the first request's reserve", outcome == "timeout" and managed is None)
+free_box[0] = 15 * GB
+first["pool"] = "compile"
+arm._write_json(os.path.join(arm.QUEUE, first["id"] + ".json"), first)
+outcome, managed, _, _ = arm.acquire(c, "test", cwd=CWD, label="swift test", max_wait=0, backfill=True)
+check("backfill cannot use the first request's pool", outcome == "timeout" and managed is None)
+
+scratch = os.path.join(CWD, "scratch")
+os.mkdir(scratch)
+check("scratch telemetry takes only explicit paths inside cwd",
+      arm.swift_scratch(["swift", "build", "--scratch-path", "scratch"], CWD) == scratch
+      and arm.swift_scratch(["swift", "build", "--scratch-path", ".."], CWD) is None)
+with open(os.path.join(scratch, "data"), "wb") as fh:
+    fh.write(os.urandom(16384))
+os.symlink(__file__, os.path.join(scratch, "symlink"))
+check("scratch telemetry counts allocated blocks and does not follow symlinks",
+      arm.allocated_bytes(scratch) == os.stat(os.path.join(scratch, "data")).st_blocks * 512)
+# Use an unrelated empty queue to isolate the reservation measurement.
+reset(free=20)
+outcome, measured, _, _ = arm.acquire(c, "build", cwd=CWD, label="swift build", max_wait=0)
+arm.publish_scratch_growth(measured, scratch, 0)
+items, total = arm.reserves(c)
+check("live scratch estimate does not reduce the enforced reserve",
+      outcome == "granted" and items[0]["estimated_remaining_bytes"] < total
+      and items[0]["bytes"] == total)
+measured.release()
+shutil.rmtree(scratch)
+
+reset(free=12)
+# Both contenders share a state directory and begin acquiring on the same barrier.
+read_fd, write_fd = os.pipe()
+workers = []
+for idx in range(2):
+    pid = os.fork()
+    if pid == 0:
+        os.close(write_fd)
+        os.read(read_fd, 1)
+        outcome, _, _, _ = arm.acquire(cfg(), "build", cwd=CWD, label="swift build",
+                                       max_wait=0.2, reservation_ttl=60)
+        os._exit(0 if outcome == "granted" else 1 if outcome == "timeout" else 2)
+    workers.append(pid)
+os.close(read_fd)
+os.write(write_fd, b"xx")
+os.close(write_fd)
+statuses = [os.waitpid(pid, 0)[1] >> 8 for pid in workers]
+check("two simultaneous acquisitions: exactly one gets the reservation", sorted(statuses) == [0, 1])
+
 # --- Красный не трогает запущенную работу ---------------------------------------------------------------
 reset(free=1)
 with open(arm.CONFIG_FILE, "w") as fh:
@@ -351,15 +540,14 @@ check("ждущий: его сборку тоже не трогаем", os.path.
 # --- Расчистка заранее -----------------------------------------------------------------------------------
 reset(free=9)
 c = cfg()
-check("очереди нет и сессий мало: не просим", arm.clear_demand(c, 9 * GB, 3) is None)
-d = arm.clear_demand(c, 9 * GB, 12)
-check("сессий больше порога: заранее", d and d["target"] == 14 * GB and "заранее" in d["reason"])
-check("много сессий, но места хватает: не просим", arm.clear_demand(c, 40 * GB, 12) is None)
+check("очереди нет: место не расчищаем", arm.clear_demand(c, 9 * GB) is None)
 ticket("w1", need=4, enq=time.time() - 9)
 ticket("w2", need=2, enq=time.time() - 5)
 ticket("w3", need=9, enq=time.time() - 1)
-d = arm.clear_demand(c, 9 * GB, 0)
-check("цель: потребность первых двух + пол", d and d["target"] == 14 * GB and d["waiting"] == 3)
+d = arm.clear_demand(c, 9 * GB)
+check("цель: потребность первой + пол", d and d["target"] == 12 * GB and d["waiting"] == 3
+      and d["queue_id"] == "q-w1")
+check("место для первой есть: расчистка не нужна", arm.clear_demand(c, 12 * GB) is None)
 rec = arm.record_clear(d, {"taken": [{"path": "~/x", "bytes": GB}]}, False)
 check("shadow: только «расчистил бы»", rec["would"] == GB and rec["freed"] == 0)
 reset(free=5)
@@ -374,6 +562,15 @@ check("решение ссылается на расчистку", recs[-1].get(
 qid = next(r["id"] for r in recs if r.get("event") == "timeout_red")
 w = arm.why(qid)
 check("why: понятный текст с числами", w["found"] and "красный" in w["text"] and "Свободно" in w["text"] and "пол" in w["text"])
+arm.record_task({"id": "completed-attempt", "queue_id": qid, "ended": time.time(),
+                 "outcome": "fail", "exit": 23, "wait_s": 4, "run_s": 1,
+                 "git_head_start": "a" * 40, "git_head_end": "b" * 40})
+arm.record_clear({"queue_id": qid}, {"taken": [{"bytes": GB}]}, True)
+trace = arm.why(qid)
+check("why joins queue, cleanup and result by public ticket ID",
+      trace["results"][-1]["exit"] == 23 and "изменился" in trace["text"]
+      and "Расчистка по заявке" in trace["text"])
+check("why finds a result even without a queue decision", arm.why("completed-attempt")["found"])
 check("why: неизвестный id", not arm.why("nope")["found"])
 q = arm.queue_view()
 check("queue: номер и потребность", q["queue"][0]["n"] == 1 and q["queue"][0]["parked"])
@@ -449,7 +646,16 @@ def chaos():
     return {"min": mn, "done": done, "fails": fails, "end_s": t, "wait_max": 0}
 
 
-def queued():
+def previous_clear_target(cfg, free, now):
+    floor = arm.disk_cfg(cfg)["floor_gb"] * GB
+    _, reserved = arm.reserves(cfg, now, {})
+    order = arm.disk_order(cfg, arm.tickets(now), now)
+    needed = sum(t["need"] for t in order[:2]) if order else 6 * GB
+    target = floor + reserved + needed
+    return {"target": target} if free < target else None
+
+
+def queued(clear_target=arm.clear_demand):
     reset("on", free=int(START))
     free_box[0] = int(START * GB)
     c = cfg()
@@ -473,7 +679,7 @@ def queued():
         now = time.time()
         ts = arm.tickets(now)
         # Просьба к вытеснителю: тот же clear_demand, что у постоянного процесса.
-        d = arm.clear_demand(c, int(state["free"] * GB), 12, now=now)
+        d = clear_target(c, int(state["free"] * GB), now=now)
         if d and state["free"] * GB < d["target"]:
             if state["old"] > 0:
                 state["free"] += state["old"]
@@ -510,6 +716,12 @@ def queued():
 
 a1 = chaos()
 a2 = queued()
+previous = queued(previous_clear_target)
+print(f"сравнение целей расчистки: старый режим {previous['done']} задач за {previous['end_s'] // 60} мин, "
+      f"удалено {previous['cleared']:.1f} ГБ; новый {a2['done']} задач за {a2['end_s'] // 60} мин, "
+      f"удалено {a2['cleared']:.1f} ГБ")
+check("точечная цель в сценарии сохраняет темп и удаляет меньше",
+      a2["done"] == previous["done"] and a2["end_s"] <= previous["end_s"] and a2["cleared"] < previous["cleared"])
 print(f"симуляция без очереди: минимум {a1['min']:.1f} ГБ; завершилось {a1['done']} из 12; падений от нехватки места {a1['fails']}; всё заняло {a1['end_s']//60} мин")
 print(f"симуляция с очередью: минимум {a2['min']:.1f} ГБ; завершилось {a2['done']} из 12; падений 0; всё заняло {a2['end_s']//60} мин; "
       f"ждали медиана {a2['wait_median']//60} мин, максимум {a2['wait_max']//60} мин; расчищено {a2['cleared']:.1f} ГБ; не начались {a2['unstarted']}")

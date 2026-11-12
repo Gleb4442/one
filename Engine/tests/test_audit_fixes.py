@@ -296,7 +296,7 @@ check("no heartbeat: app is not running", dc.is_diskpulse_running() is False)
 open(hb, "w").close()
 check("fresh heartbeat: app is draining the queue", dc.is_diskpulse_running() is True)
 os.utime(hb, (old, old))
-check("stale heartbeat: fall back to osascript", dc.is_diskpulse_running() is False)
+check("stale heartbeat: app is not draining", dc.is_diskpulse_running() is False)
 open(hb, "w").close()
 queue = dc.NOTIFY_QUEUE
 if os.path.exists(queue): os.unlink(queue)

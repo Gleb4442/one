@@ -110,7 +110,7 @@ struct WelcomeView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 18) {
             Group {
                 switch step {
                 case 0: intro
@@ -118,7 +118,7 @@ struct WelcomeView: View {
                 default: done
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
             .transition(.opacity)
 
             HStack(spacing: 6) {
@@ -137,7 +137,7 @@ struct WelcomeView: View {
             }
         }
         .padding(28)
-        .frame(width: 560, height: 450)
+        .frame(width: 560)
         .background(Color.dpWindow)
     }
 

@@ -29,7 +29,7 @@ The one network request: **if you allow it**, once a day DiskPulse downloads two
 
 ## Notifications
 
-When space runs low, DiskPulse can show a standard macOS notification (via native `UserNotifications` when DiskPulse is running, or `osascript` as fallback). Turn it off with the «Уведомлять» switch or `"notify": false` in `config.json`.
+DiskPulse sends actionable disk alerts through the native macOS Notification Center. The engine writes short messages and routing identifiers to its local queue. Use the notification switches in DiskPulse or the system permission for DiskPulse to control banners. Build readiness is a separate opt-in.
 
 ## How we keep it this way
 

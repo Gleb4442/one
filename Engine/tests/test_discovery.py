@@ -206,11 +206,11 @@ st = {}
 with patch.object(dc, "scan_decisions", return_value=[]):   # не трогать настоящий ~/Library/Caches
     dc.maybe_discover(st, "low", time.time())
     dc.maybe_discover(st, "low", time.time() + 4 * H)
-check("уведомление о находке — одно на путь за 6 ч", len(sent) == 1)
+check("находка видна внутри приложения без баннера", not sent)
 check("в норме поиск не идёт", dc.maybe_discover({}, "ok", time.time()) is None)
 with patch.object(dc, "scan_decisions", return_value=[{"title": "Удалить кэш приложения?", "short": "~/x", "bytes": GB}]):
     sent.clear(); dc.maybe_discover({}, "low", time.time())
-check("новое решение без панели DiskPulse — своё уведомление (плюс о находке)", len(sent) == 2)
+check("плановое обнаружение решения без баннера", not sent)
 
 # --- 6. паузы: хук не откладывает аварийную чистку, пустые чистки не режут тренд
 now = 1_800_000_000

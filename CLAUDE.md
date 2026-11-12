@@ -2,6 +2,31 @@
 
 DiskPulse is a public, local-only macOS menu-bar app. Read `docs/ARCHITECTURE.md` first.
 
+## Running builds and tests with DiskPulse
+
+On a Mac with DiskPulse installed, submit heavy commands such as `swift build`
+and `swift test` through ARM from the worktree you want to verify:
+
+```sh
+/usr/bin/python3 /Applications/DiskPulse.app/Contents/Resources/engine/arm.py run -- swift test
+```
+
+Use a background shell call when available and keep its execution ID. ARM waits
+for disk space and a slot, then launches the command. If a hook already parked
+the same Swift command, submit it with `run --ticket ID --` using the original
+arguments and working directory to keep its place.
+
+- Identify steps that depend on the result and defer them. While the command
+  waits or runs, do useful independent work you can pause, such as reviewing a
+  diff or reading another module. Otherwise, wait by execution ID.
+- Keep the inputs stable while the command is queued or running. Do work that
+  would change those inputs in a separate worktree, or defer it.
+- Before starting a dependent step, collect the output and exit code by
+  execution ID. A queued status means ARM accepted the request for waiting.
+- Submit once and reuse the execution ID. If the command fails or is refused,
+  read the reason before retrying. If a queued run is no longer needed, cancel
+  your background call or use `arm.py cancel` with its ARM queue ID.
+
 ## Zones
 
 - **Frontend** (free to restyle): `Sources/DiskPulse/{PulseTheme,ContentView,DiskCareCard,ConfirmSheet,SettingsView}.swift`, `AppIcon.icns`.

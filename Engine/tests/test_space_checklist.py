@@ -273,6 +273,13 @@ res = dc.space_apply([rid], now=time.time() + dc.SPACE_TTL + 60)
 check("список старше 10 мин → отказ, файл цел", res["results"][0]["ok"] is False
       and "устарел" in res["results"][0]["reason"] and os.path.exists(REL2))
 
+new_rep = dc.space_options()
+check("новый список может содержать ту же строку",
+      any(item["id"] == rid for item in new_rep["items"]))
+res = dc.space_apply([rid], plan_id=rep["plan_id"])
+check("выбор из заменённого списка → отказ, файл цел", not res["results"][0]["ok"]
+      and "устарел" in res["results"][0]["reason"] and os.path.exists(REL2))
+
 # --- вопросы decisions.json — в том же окне, «да» тем же путём ------------------------------------
 dc.update_decisions(lambda d: d["pending"].append(
     {"id": "dq1", "sweep": "derived_ask", "path": os.path.join(HOME, "x"), "short": "~/x", "bytes": 2 * GB,

@@ -332,50 +332,55 @@ struct SessionRow: View {
     private var isDone: Bool { if case .done = state { return true } else { return false } }
 
     @ViewBuilder private func details(_ m: SessionCardModel) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !m.facts.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(m.facts.enumerated()), id: \.offset) { _, f in
-                        contextLine(f.label, f.text, lines: f.lines, primary: f.primary)
-                    }
-                }
-                .textSelection(.enabled)
-            }
-            HStack(spacing: 10) {
-                ForEach(Array(m.checks.enumerated()), id: \.offset) { _, c in
-                    HStack(spacing: 3) {
-                        Image(systemName: c.state == .ok ? "checkmark" : c.state == .bad ? "xmark" : "questionmark")
-                            .font(.system(size: 8.5, weight: .bold))
-                        Text(c.label).font(.system(size: 10.5))
-                    }
-                    .foregroundColor(c.state == .bad ? Color.dpSignal.opacity(0.85) : .secondary)
-                }
-            }
-            if let why = m.wholeReason {
-                Text(L("Целиком нельзя: \(why)"))
-                    .font(.system(size: 10.5))
-                    .foregroundColor(Color.dpSignal.opacity(0.85))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            VStack(spacing: 3) {
-                ForEach(Array(m.lines.enumerated()), id: \.offset) { _, line in
-                    HStack(spacing: 6) {
-                        Text(line.label)
-                        Spacer(minLength: 4)
-                        Text(DecisionCard.size(line.bytes)).monospacedDigit()
-                    }
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.secondary.opacity(line.isCache || m.canWhole ? 1 : 0.6))
-                    .help(line.path)
-                }
-            }
-            if m.viewOnly {
-                Text(L("Только просмотр: удалять сессии этого агента DiskPulse пока не умеет"))
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+        switch state {
+        case .confirmWhole, .working, .failed:
             footer(m)
+        case .idle, .done:
+            VStack(alignment: .leading, spacing: 8) {
+                if !m.facts.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(m.facts.enumerated()), id: \.offset) { _, f in
+                            contextLine(f.label, f.text, lines: f.lines, primary: f.primary)
+                        }
+                    }
+                    .textSelection(.enabled)
+                }
+                HStack(spacing: 10) {
+                    ForEach(Array(m.checks.enumerated()), id: \.offset) { _, c in
+                        HStack(spacing: 3) {
+                            Image(systemName: c.state == .ok ? "checkmark" : c.state == .bad ? "xmark" : "questionmark")
+                                .font(.system(size: 8.5, weight: .bold))
+                            Text(c.label).font(.system(size: 10.5))
+                        }
+                        .foregroundColor(c.state == .bad ? Color.dpSignal.opacity(0.85) : .secondary)
+                    }
+                }
+                if let why = m.wholeReason {
+                    Text(L("Целиком нельзя: \(why)"))
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color.dpSignal.opacity(0.85))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                VStack(spacing: 3) {
+                    ForEach(Array(m.lines.enumerated()), id: \.offset) { _, line in
+                        HStack(spacing: 6) {
+                            Text(line.label)
+                            Spacer(minLength: 4)
+                            Text(DecisionCard.size(line.bytes)).monospacedDigit()
+                        }
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary.opacity(line.isCache || m.canWhole ? 1 : 0.6))
+                        .help(line.path)
+                    }
+                }
+                if m.viewOnly {
+                    Text(L("Только просмотр: удалять сессии этого агента DiskPulse пока не умеет"))
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                footer(m)
+            }
         }
     }
 
@@ -496,28 +501,32 @@ struct SessionsList: View {
 
     var body: some View {
         Group {
-            if let pinnedHeight {
+            if let pinnedHeight, !listed.isEmpty {
                 VStack(spacing: 0) {
-                    if !listed.isEmpty {
-                        header
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 4)
-                    }
+                    header
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 4)
                     ScrollViewReader { proxy in
-                        ScrollView(.vertical, showsIndicators: false) {
-                            LazyVStack(spacing: 2) {
-                                Color.clear.frame(height: 0).id("top")
-                                if listed.isEmpty { emptyState } else { rows }
+                        Group {
+                            if shown.count > 6 {
+                                ScrollView {
+                                    LazyVStack(spacing: 2) { pinnedRows }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 2)
+                                }
+                                .frame(height: pinnedHeight)
+                            } else {
+                                PulseCappedScroll(height: pinnedHeight) {
+                                    VStack(spacing: 2) { pinnedRows }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 2)
+                                }
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 2)
                         }
                         .pulseSoftTopEdge()
-                        // Другой агент — список снова с начала.
                         .onChange(of: agent) { _, _ in proxy.scrollTo("top", anchor: .top) }
                     }
                 }
-                .frame(height: pinnedHeight)
             } else {
                 VStack(spacing: 2) {
                     if listed.isEmpty {
@@ -538,16 +547,23 @@ struct SessionsList: View {
 
     private var emptyState: some View {
         VStack(spacing: 8) {
-            Image(systemName: "rectangle.stack")
-                .font(.system(size: 18, weight: .light))
-                .foregroundColor(.secondary.opacity(0.45))
-            Text(care.isScanningSessions ? L("Проверяю сессии…") : L("Неактивных сессий нет"))
-                .font(.system(size: 11.5))
-                .foregroundColor(.secondary)
-                .pulseShimmer(care.isScanningSessions)
+            if care.isScanningSessions {
+                PulseActivityIndicator(size: 18)
+                Text(L("Проверяю сессии…"))
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                    .pulseShimmer(true)
+            } else {
+                Image(systemName: "rectangle.stack")
+                    .font(.system(size: 18, weight: .light))
+                    .foregroundColor(.secondary.opacity(0.45))
+                Text(L("Неактивных сессий нет"))
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+            }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 56)
+        .padding(.vertical, 14)
     }
 
     private var header: some View {
@@ -555,6 +571,11 @@ struct SessionsList: View {
             if groups.count > 1 { agentSwitcher }
             summary
         }
+    }
+
+    @ViewBuilder private var pinnedRows: some View {
+        Color.clear.frame(height: 0).id("top")
+        rows
     }
 
     @ViewBuilder private var rows: some View {
@@ -615,7 +636,9 @@ struct SessionsList: View {
         let whole = SessionAgents.wholeTargets(agent: agent, sessions: shown)
         let wholeBytes = whole.reduce(Int64(0)) { $0 + ($1.whole_bytes ?? $1.size) }
         let backups = report?.backups.map {
-            L("Без активности \(Int(report?.idle_hours ?? 24)) ч и никем не заняты. Бэкапы: \(DecisionCard.size($0.bytes)), хранятся \(Int($0.days)) дн.")
+            let manual = $0.manual_bytes ?? 0
+            let detail = manual > 0 ? " " + L("Вне автоматического срока: \(DecisionCard.size(manual)).") : ""
+            return L("Без активности \(Int(report?.idle_hours ?? 24)) ч и никем не заняты. Бэкапы: \(DecisionCard.size($0.bytes)), срок для автоматических копий \(Int($0.days)) дн.") + detail
         } ?? ""
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -633,14 +656,14 @@ struct SessionsList: View {
                 .disabled(care.isScanningSessions || sample != nil)
                 .help(L("Проверить заново"))
             }
-            if cacheAll > 0 || allWorking {
+            if (cacheAll > 0 || allWorking) && !(wholeConfirm || wholeWorking || previewWholeConfirm) {
                 // Один клик: кэш (или временные файлы) у всех сессий выбранного агента.
                 ViewThatFits(in: .horizontal) {
                     cleanAllButton(allLabel + " · " + DecisionCard.size(cacheAll))
                     cleanAllButton(allShort + " · " + DecisionCard.size(cacheAll))
                 }
             }
-            if !whole.isEmpty || wholeWorking {
+            if (!whole.isEmpty || wholeWorking) && !allWorking {
                 wholeAllRow(count: whole.count, bytes: wholeBytes)
             }
             if let message {

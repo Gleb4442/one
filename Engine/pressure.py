@@ -907,7 +907,7 @@ class Evictor:
 
     # --- один объект -----------------------------------------------------------------
 
-    def evict(self, cand, need, free, size, idle):
+    def evict(self, cand, need, free, size, idle, queue_cleanup=False):
         """rename → проверка → удаление. True — удалено целиком."""
         dc = self.dc
         os.makedirs(dc.TRASH_DIR, mode=0o700, exist_ok=True)
@@ -924,7 +924,7 @@ class Evictor:
                 done = False
                 continue
             try:
-                ident = dc.quarantine(path, entry)
+                ident = dc.quarantine(path, entry, queue_cleanup=True) if queue_cleanup else dc.quarantine(path, entry)
             except (dc.Skipped, dc.Refused, OSError) as exc:
                 self._drop_entry(entry)
                 self._log("skip", meta, str(exc)[:200])
@@ -1099,6 +1099,7 @@ class Evictor:
     def escalate(self, report, free, now):
         """Ровно одно уведомление на эпизод, когда запас не достигнут и средства исчерпаны."""
         dc = self.dc
+        dc.reset_space_notice(free)
         if free is not None and free >= target_from(dc.load_config()) * GB:
             self.escalated = None
             return None
@@ -1111,7 +1112,7 @@ class Evictor:
         self.escalated = {"ts": int(now), "text": text}
         if self.mode() == "on":
             if dc.config().get("notify", True):
-                dc.notify("Диск: нужна ваша помощь", text)
+                dc.notify_space(free, MIN_FREE_GB * GB)
         else:
             dc.shadow_log("pressure_escalate", now, would="notify", actual="silent", text=text)
         return self.escalated
@@ -1162,6 +1163,7 @@ def _build_label(cmd, cwd, dc):
 NORMAL, PRESSURE, CRISIS, EXTREME = "норма", "давление", "кризис", "крайний"
 LOOK_GB = 12                    # выше этого и без падения даже ps не нужен
 CRISIS_EXIT_GB = 10             # этап 5: стоящие сборки продолжаются отсюда
+CLEAR_EMPTY_EVERY = 180         # retry an unchanged empty search after three minutes
 CLEAR_EVERY = 60                # с между расчистками заранее
 CALM_ETA = 30 * 60              # с: эпизод закрывается, только когда до нуля дальше этого
 SCENARIO_EVERY = 20             # с между проходами сценария
@@ -1220,6 +1222,7 @@ class Scenario:
         self.level = None
         self.episode = None
         self.proactive = False
+        self.finished_only = False
 
     def _journal(self, stage, **data):
         dc = self.dc
@@ -1310,6 +1313,11 @@ class Scenario:
             if idle < floor:
                 blocked.append({"path": cand.root, "reason": f"владелец {owner}: тишина {dc.age(idle)} — мало", "waiting": True})
                 continue
+            if self.finished_only and owner not in ("finished", "dead"):
+                continue
+            if self.proactive and (editor or owner in ("paused", "live")):
+                blocked.append({"path": cand.root, "reason": "расчистка очереди сохраняет кэш активного владельца"})
+                continue
             if owner == "paused" and not allow_paused:
                 blocked.append({"path": cand.root, "reason": "задача на паузе: сейчас не разрешено", "paused_job": True})
                 continue
@@ -1324,7 +1332,7 @@ class Scenario:
 
     # --- весь проход ----------------------------------------------------------------------
 
-    def run(self, free, eta_s, now=None, target=None, proactive=False):
+    def run(self, free, eta_s, now=None, target=None, proactive=False, refresh_target=None, queue_cleanup=False):
         """proactive: заранее, по просьбе очереди ARM. Цель — её, этапа 4 нет, человека не зовём;
         действует, если включено pressure_crisis или pressure_evict."""
         dc = self.dc
@@ -1334,9 +1342,11 @@ class Scenario:
         target = target if target is not None else target_from(cfg) * GB
         self.proactive = proactive
         act = cmode == "on" or (proactive and self.ev.mode() == "on")
+        self.finished_only = proactive and queue_cleanup and not act
+        act = act or self.finished_only
         self.ev.force_weak = not proactive or free < WEAK_HOLD_GB * GB
         try:
-            if act:
+            if act and not self.finished_only:
                 self.ev.recover()
                 self.ev.keep_reserve()
             rows, blocked = self.snapshot(now, free)
@@ -1348,16 +1358,38 @@ class Scenario:
                                    for i in range(len(RANK_NAMES)) if any(r["rank"] == i for r in rows)})
             current = free
             taken = []
-            for r in rows:
-                current = (dc.free_bytes() or current) if act else current
-                if current >= target:
+            while rows:
+                measured = dc.free_bytes() if act else None
+                current = measured if measured is not None else current
+                if refresh_target is not None and act:
+                    target = refresh_target(current)
+                if target is None or current >= target:
                     break
+                r = rows.pop(0)
+                if proactive:
+                    # Same coldness rank: prefer the smallest cache that reaches
+                    # the goal in one eviction. Leave hotter candidates alone.
+                    fitting = [row for row in [r, *rows]
+                               if row["rank"] == r["rank"] and row["bytes"] >= target - current]
+                    if fitting:
+                        chosen = min(fitting, key=lambda row: row["bytes"])
+                        if chosen is not r:
+                            rows.remove(chosen)
+                            rows.insert(0, r)
+                            r = chosen
                 cand = r["cand"]
                 if act:
                     if self._recheck(cand, r, now):
                         blocked.append({"path": cand.root, "reason": "ожила перед переносом"})
                         continue
-                    if not self.ev.evict(cand, r["floor"], current, r["bytes"], r["idle"]):
+                    if refresh_target is not None:
+                        latest = dc.free_bytes()
+                        current = latest if latest is not None else current
+                        target = refresh_target(current)
+                        if target is None or current >= target:
+                            break
+                    options = {"queue_cleanup": True} if self.finished_only else {}
+                    if not self.ev.evict(cand, r["floor"], current, r["bytes"], r["idle"], **options):
                         blocked.append({"path": cand.root, "reason": "отложено при проверке после переноса"})
                         continue
                     self.episode["removed"].append({"path": cand.root, "bytes": r["bytes"], "rank": r["rank"]})
@@ -1371,7 +1403,7 @@ class Scenario:
             if taken:
                 self._journal("3: удаление" if act else "3: удалил бы", items=taken, free=current)
             extra = []
-            if current < target and not proactive:
+            if not proactive and current < target:
                 current, extra = self.stage4(current, target, act, now, cfg)
                 if extra:
                     self._journal("4: сверх сборок" if act else "4: сделал бы сверх сборок", items=extra, free=current)
@@ -1495,8 +1527,8 @@ class Scenario:
             text += f" Автоматика исчерпана, не хватает {dc.fmt(max(0, CRISIS_EXIT_GB * GB - free))}. {e.get('step') or ''}"
         self._journal("6: уведомление", text=text)
         if crisis_mode(dc) == "on":
-            if dc.config().get("notify", True):
-                dc.notify("Диск: кризис" + (" — нужна помощь" if exhausted else " снят"), text)
+            if exhausted and dc.config().get("notify", True):
+                dc.notify_space(free, CRISIS_EXIT_GB * GB)
         else:
             dc.shadow_log("pressure_crisis_notify", time.time(), would="notify", actual="silent", text=text)
 
@@ -1542,6 +1574,7 @@ class Daemon:
         self.scenario = Scenario(dc, self.evictor)
         self.last_scenario = None
         self.last_clear = None
+        self.empty_clear = None
         self.last_ask = None
         self.asker = None
         self.last_explain = None
@@ -1601,7 +1634,8 @@ class Daemon:
                 self.last_status = now
                 self.evictor.write_status(free, rate, eta_s, now, self.scenario.summary())
             return {"free": free, "rate": rate, "eta": eta_s, "level": level, "throttle": None}
-        if self.throttle and mode != "off" and not os.environ.get("DISKCARE_NO_THROTTLE"):
+        if self.throttle and mode != "off" and not os.environ.get("DISKCARE_NO_THROTTLE") \
+                and dc.heuristic_mode("arm_disk_queue", cfg) != "on":
             need_look = free < dc.THROTTLE_ETA_GB * GB or dc.load_throttle()
             if need_look:
                 rep = dc.throttle_tick(act=mode == "on", free=free, eta_s=eta_s, now=now)
@@ -1657,7 +1691,8 @@ class Daemon:
         if level == EXTREME and scn.level != EXTREME:
             scn.raise_to(EXTREME, free, eta_s)
         # этап 0 / этап 5
-        if not os.environ.get("DISKCARE_NO_THROTTLE"):
+        if not os.environ.get("DISKCARE_NO_THROTTLE") \
+                and dc.heuristic_mode("arm_disk_queue", dc.config()) != "on":
             want = None
             if level == EXTREME:
                 want = -1
@@ -1692,7 +1727,7 @@ class Daemon:
 
     def clear_tick(self, free, level, now, inline=False):
         dc = self.dc
-        if self.scenario.active or level in (CRISIS, EXTREME):
+        if crisis_mode(dc) == "on" and (self.scenario.active or level in (CRISIS, EXTREME)):
             return None
         if self.last_clear is not None and self.mono() - self.last_clear < CLEAR_EVERY:
             return None
@@ -1703,30 +1738,61 @@ class Daemon:
             cfg = arm.load_config()
             if arm.queue_mode() == "off":
                 return None
-            sessions = self.facts()[1] if free < (arm.disk_cfg(cfg)["floor_gb"] + 8) * GB else 0
-            demand = arm.clear_demand(cfg, free, sessions)
+            demand = arm.clear_demand(cfg, free)
         except Exception as exc:
             print(f"pressure clear: {exc!r}", file=sys.stderr, flush=True)
             return None
         if not demand or free >= demand["target"]:
             return None
+        if self.empty_clear is not None:
+            key, measured, started, leases_stamp = self.empty_clear
+            try:
+                current_stamp = os.stat(arm.LEASES).st_mtime_ns
+            except OSError:
+                current_stamp = None
+            if (key == (demand["queue_id"], demand["target"]) and leases_stamp == current_stamp
+                    and abs(measured - free) < 256 * MB and self.mono() - started < CLEAR_EMPTY_EVERY):
+                return None
         self.last_clear = self.mono()
         if inline:
-            return self._clear(demand, free, now)
-        self.worker = threading.Thread(target=self._clear, args=(demand, free, now), daemon=True)
+            return self._clear(now)
+        self.worker = threading.Thread(target=self._clear, args=(now,), daemon=True)
         self.worker.start()
         return None
 
-    def _clear(self, demand, free, now):
+    def _clear(self, now):
         import arm
         lock = _pass_lock(self.dc)
         if lock is None:
             return None
         try:
+            free = self.dc.free_bytes()
+            if free is None or arm.queue_mode() == "off":
+                return None
+            cfg = arm.load_config()
+            demand = arm.clear_demand(cfg, free)
+            if not demand:
+                return None
             scn = Scenario(self.dc, self.evictor)
             scn.begin(CRISIS, free, None, 0, 0, 0)
-            result = scn.run(free, None, now=now, target=demand["target"], proactive=True)
-            acted = crisis_mode(self.dc) == "on" or self.evictor.mode() == "on"
+            def refresh_target(current):
+                if arm.queue_mode() == "off":
+                    return None
+                fresh = arm.clear_demand(cfg, current)
+                if fresh and fresh["queue_id"] == demand["queue_id"]:
+                    return fresh["target"]
+
+            queue_cleanup = arm.queue_mode() == "on" and arm.disk_cfg(cfg).get("cleanup") == "on"
+            result = scn.run(free, None, now=now, target=demand["target"], proactive=True,
+                             refresh_target=refresh_target, queue_cleanup=queue_cleanup)
+            acted = queue_cleanup or crisis_mode(self.dc) == "on" or self.evictor.mode() == "on"
+            self.empty_clear = None
+            if not result.get("taken") and not result.get("blocked") and "failed" not in result:
+                try:
+                    leases_stamp = os.stat(arm.LEASES).st_mtime_ns
+                except OSError:
+                    leases_stamp = None
+                self.empty_clear = ((demand["queue_id"], demand["target"]), free, self.mono(), leases_stamp)
             return arm.record_clear(demand, result, acted)
         except Exception as exc:
             print(f"pressure clear: {exc!r}", file=sys.stderr, flush=True)
@@ -1815,6 +1881,47 @@ def _file_mtime(path):
         return None
 
 
+class DiskSentinel:
+    """Sample and protect the system reserve independently of eviction and status scans."""
+
+    def __init__(self, dc, clock=time.monotonic):
+        self.dc = dc
+        self.clock = clock
+        self.previous = None
+
+    def tick(self):
+        import arm
+        free = self.dc.free_bytes()
+        now = self.clock()
+        previous, self.previous = self.previous, (now, free)
+        if free is None:
+            return 2
+        fall = 0
+        if previous and previous[1] is not None and 0 < now - previous[0] <= WAKE_GAP:
+            fall = max(0, (previous[1] - free) / (now - previous[0]))
+        if arm.queue_mode() != "on" or os.environ.get("DISKCARE_NO_THROTTLE"):
+            return TICK
+        floor = arm.disk_cfg(arm.load_config())["floor_gb"]
+        urgent = free <= (floor + 2) * GB or fall >= 64 * 1024**2
+        pause = floor + 1
+        if free < pause * GB + fall * TICK or self.dc.load_throttle():
+            # A burst that could cross the margin before the next normal sample
+            # gets an immediate pause and faster follow-up samples.
+            cfg = dict(self.dc.config(), throttle_pause_gb=pause + fall * TICK / GB)
+            self.dc.throttle_tick(act=True, free=free, cfg=cfg, managed=True,
+                                  eta_s=free / fall if urgent and fall else None)
+        return 2 if urgent else TICK
+
+    def run(self, stop):
+        while not stop.is_set():
+            delay = 2
+            try:
+                delay = self.tick()
+            except Exception as exc:
+                print(f"disk sentinel: {exc!r}", file=sys.stderr, flush=True)
+            stop.wait(delay)
+
+
 def run_daemon(dc):
     import fcntl
     os.makedirs(dc.STATE_DIR, exist_ok=True)
@@ -1828,6 +1935,7 @@ def run_daemon(dc):
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
     daemon = Daemon(dc)
+    threading.Thread(target=DiskSentinel(dc).run, args=(stop,), daemon=True).start()
     lock = _pass_lock(dc)
     try:   # в любом режиме: выключили посреди работы — перенесённое вернётся на место
         if lock is not None:
