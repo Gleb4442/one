@@ -13,7 +13,7 @@ struct DiskCareCard: View {
     @State private var showDetails = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             if care.engineMissing {
                 Label(L("Движок автоуборки не найден — переустанови DiskPulse через ./install.sh"),
                       systemImage: "exclamationmark.triangle.fill")
@@ -52,7 +52,7 @@ struct DiskCareCard: View {
                     .help(L("Фоновая уборка раз в 5 минут через launchd — работает и при закрытом DiskPulse, без токенов"))
             }
         }
-        .font(.system(size: 10.5))
+        .font(.system(size: 11))
         .foregroundColor(.secondary)
         .accessibilityElement(children: .combine)
     }
@@ -227,14 +227,14 @@ struct DiskCareCard: View {
                 onAction(.cleanAll)
             } label: {
                 Text(care.isBusy && !deepRunning ? L("Чищу…") : L("Почистить"))
-                    .frame(minWidth: 80)
+                    .frame(minWidth: 84)
             }
-            .buttonStyle(PulseButtonStyle(prominent: true, height: 28, expand: false, busy: care.isBusy && !deepRunning))
+            .buttonStyle(PulseButtonStyle(prominent: true, height: 30, expand: false, busy: care.isBusy && !deepRunning))
             .disabled(care.isBusy)
             .help(L("Только мусор по белому списку — пересоздаётся сам"))
 
             Button(care.isBusy && deepRunning ? L("Чищу…") : L("Глубже…")) { onAction(.cleanDeep) }
-                .buttonStyle(PulseButtonStyle(prominent: false, height: 28, expand: false, busy: care.isBusy && deepRunning))
+                .buttonStyle(PulseButtonStyle(prominent: false, height: 30, expand: false, busy: care.isBusy && deepRunning))
                 .disabled(care.isBusy)
                 .help(L("Ещё сборки неактивных воркtree и симуляторы завершённых задач"))
 
@@ -245,7 +245,7 @@ struct DiskCareCard: View {
             } label: {
                 Image(systemName: "clock.arrow.circlepath")
             }
-            .buttonStyle(PulseIconButtonStyle(size: 28))
+            .buttonStyle(PulseIconButtonStyle(size: 30))
             .pulseHelp(L("История чисток и фоновые процессы"))
             .popover(isPresented: $showDetails, arrowEdge: .bottom) {
                 details

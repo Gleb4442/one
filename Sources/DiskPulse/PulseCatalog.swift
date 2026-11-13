@@ -492,5 +492,6 @@ enum PulseCatalog {
         "Проверяю ещё раз и освобождаю…": ["en": "Checking again and freeing…", "es": "Comprobando de nuevo y liberando…", "fr": "Nouvelle vérification et libération…", "de": "Prüfe erneut und gebe frei…", "zh-Hans": "再次检查并释放…", "hi": "फिर से जाँच कर खाली कर रहा हूँ…", "ar": "أتحقق مجددًا وأحرر المساحة…"],
         "Освободить выбранное ({0})": ["en": "Free selected ({0})", "es": "Liberar lo elegido ({0})", "fr": "Libérer la sélection ({0})", "de": "Auswahl freigeben ({0})", "zh-Hans": "释放所选（{0}）", "hi": "चुना हुआ खाली करें ({0})", "ar": "تحرير المحدد ({0})"],
         "Освободить выбранное": ["en": "Free selected", "es": "Liberar lo elegido", "fr": "Libérer la sélection", "de": "Auswahl freigeben", "zh-Hans": "释放所选", "hi": "चुना हुआ खाली करें", "ar": "تحرير المحدد"],
+        "Точно очистить кэш?": ["en": "Really clear cache?", "es": "¿Seguro que quieres borrar la caché?", "fr": "Vraiment vider le cache ?", "de": "Cache wirklich leeren?", "zh-Hans": "确定清除缓存？", "hi": "सच में कैश साफ़ करें?", "ar": "هل تريد حقًا مسح ذاكرة التخزين المؤقت؟"],
     ]
 }

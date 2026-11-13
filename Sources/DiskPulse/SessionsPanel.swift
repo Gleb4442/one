@@ -477,6 +477,8 @@ struct SessionsList: View {
     @State var expanded: Set<String> = []
     @State private var states: [String: SessionCardState] = [:]
     @State private var allWorking = false
+    /// Кнопка «почистить кэш у всех»: первый клик — вопрос, второй — удаление.
+    @State private var cacheConfirm = false
     /// Кнопка «удалить сессии агента целиком»: первый клик — вопрос, второй — удаление.
     @State private var wholeConfirm = false
     @State private var wholeWorking = false
@@ -507,26 +509,17 @@ struct SessionsList: View {
                         .padding(.horizontal, 12)
                         .padding(.bottom, 4)
                     ScrollViewReader { proxy in
-                        Group {
-                            if shown.count > 6 {
-                                ScrollView {
-                                    LazyVStack(spacing: 2) { pinnedRows }
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 2)
-                                }
-                                .frame(height: pinnedHeight)
-                            } else {
-                                PulseCappedScroll(height: pinnedHeight) {
-                                    VStack(spacing: 2) { pinnedRows }
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 2)
-                                }
-                            }
+                        ScrollView {
+                            LazyVStack(spacing: 2) { pinnedRows }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 2)
                         }
+                        .frame(maxHeight: .infinity)
                         .pulseSoftTopEdge()
                         .onChange(of: agent) { _, _ in proxy.scrollTo("top", anchor: .top) }
                     }
                 }
+                .frame(height: pinnedHeight)
             } else {
                 VStack(spacing: 2) {
                     if listed.isEmpty {
@@ -598,7 +591,7 @@ struct SessionsList: View {
             ForEach(chips) { g in
                 let on = g.id == agent
                 Button {
-                    withAnimation(spring) { agentFilter = g.id; expanded = []; message = nil; wholeConfirm = false }
+                    withAnimation(spring) { agentFilter = g.id; expanded = []; message = nil; cacheConfirm = false; wholeConfirm = false }
                 } label: {
                     HStack(spacing: 4) {
                         Text(g.name).font(.system(size: 10.5, weight: on ? .semibold : .regular)).lineLimit(1)
@@ -654,29 +647,46 @@ struct SessionsList: View {
         .help(L("Проверить заново"))
         let showCacheBtn = (cacheAll > 0 || allWorking) && !(wholeConfirm || wholeWorking || previewWholeConfirm)
         let cacheSize = DecisionCard.size(cacheAll)
+        let busyCache = allWorking || report?.scan_id == nil || sample != nil
 
         return VStack(alignment: .leading, spacing: 5) {
             if showCacheBtn {
-                ViewThatFits(in: .horizontal) {
+                if cacheConfirm {
                     HStack(spacing: 6) {
-                        summaryText.fixedSize()
+                        Button { runAll() } label: {
+                            Text(L("Точно очистить кэш?") + " · " + cacheSize).lineLimit(1).fixedSize()
+                        }
+                        .buttonStyle(PulseButtonStyle(prominent: true, height: 22, expand: false, busy: allWorking))
+                        .disabled(busyCache)
+                        if !allWorking {
+                            Button(L("Отмена")) { withAnimation(spring) { cacheConfirm = false } }
+                                .buttonStyle(PulseButtonStyle(prominent: false, height: 22, expand: false))
+                        }
                         Spacer(minLength: 4)
-                        cleanAllButton(allLabel + " · " + cacheSize)
                         refreshBtn
                     }
-                    HStack(spacing: 6) {
-                        summaryText.fixedSize()
-                        Spacer(minLength: 4)
-                        cleanAllButton(allShort + " · " + cacheSize)
-                        refreshBtn
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
+                } else {
+                    ViewThatFits(in: .horizontal) {
                         HStack(spacing: 6) {
-                            summaryText
+                            summaryText.fixedSize()
                             Spacer(minLength: 4)
+                            cleanAllButton(allLabel + " · " + cacheSize, disabled: busyCache)
                             refreshBtn
                         }
-                        cleanAllButton(allShort + " · " + cacheSize)
+                        HStack(spacing: 6) {
+                            summaryText.fixedSize()
+                            Spacer(minLength: 4)
+                            cleanAllButton(allShort + " · " + cacheSize, disabled: busyCache)
+                            refreshBtn
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                summaryText
+                                Spacer(minLength: 4)
+                                refreshBtn
+                            }
+                            cleanAllButton(allShort + " · " + cacheSize, disabled: busyCache)
+                        }
                     }
                 }
             } else {
@@ -698,12 +708,12 @@ struct SessionsList: View {
         .padding(.bottom, 5)
     }
 
-    private func cleanAllButton(_ text: String) -> some View {
-        Button { runAll() } label: {
+    private func cleanAllButton(_ text: String, disabled: Bool) -> some View {
+        Button { withAnimation(spring) { message = nil; cacheConfirm = true } } label: {
             Text(text).lineLimit(1).fixedSize()
         }
         .buttonStyle(PulseButtonStyle(prominent: true, height: 22, expand: false, busy: allWorking))
-        .disabled(allWorking || report?.scan_id == nil || sample != nil)
+        .disabled(disabled)
         .help(SessionAgents.cleanHelp(agent: agent, sessions: shown))
     }
 
@@ -793,6 +803,7 @@ struct SessionsList: View {
         care.sessionAction("all", action: "cache", token: scan, agent: agent == SessionAgents.all ? nil : agent) { reply in
             allWorking = false
             withAnimation(spring) {
+                cacheConfirm = false
                 message = reply.ok ? L("Удалено — освобождено ≈\(DecisionCard.size(reply.freed ?? 0))")
                                    : L("Не удалено: \(reply.reason.map(localizedDiagnostic) ?? L("движок отказал")). Ничего не тронуто.")
             }
