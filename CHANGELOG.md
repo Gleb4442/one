@@ -12,6 +12,8 @@ Sections: **Added**, **Changed**, **Fixed**, **Safety** (anything about what can
 ## [Unreleased]
 
 ### Fixed
+- Build queue: builds started through `env -u NAME`, `caffeinate -t`, `timeout`, `arch -arch` or `xcrun --sdk` now count as builds. Before, they took a general slot and ran alongside the one allowed build.
+- Build queue: a script that only mentions a build tool inside a heredoc (`python3 - <<EOF … "xcodebuild" … EOF`) is no longer held back as a build. A heredoc fed to a shell (`bash <<EOF`) is still checked.
 - Build queue: a task waiting for a busy simulator (or any other full slot) no longer keeps disk space reserved. Before, one such task at the front could leave every build waiting for hours while nothing ran.
 
 ### Added

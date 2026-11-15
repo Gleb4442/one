@@ -80,6 +80,8 @@ The app reads `arm.py agents --json` (Settings → «Агенты», the panel's
 
 Optional config: `<state dir>/arm.json`. A broken file means defaults; it never blocks a build.
 
+Which class a command belongs to (build, test, install, sim, or light) is decided by `Engine/cmdclass.py`, for both the hooks and `arm.py run`. It looks at the command position, not at any mention: leading assignments and wrappers are stripped together with their flags, including flags that take a value (`env -u NAME`, `-C`, `-P`, `-S` string; `nice -n`; `sudo -u`; `caffeinate -t/-w`; `arch -arch/-e`; `timeout`/`gtimeout` with their duration; `xcrun --sdk/--toolchain`, while `xcrun --find` is light). A heredoc body is data and is skipped, unless the command that receives it is a shell (`bash <<EOF`), in which case the body is checked as commands. The class comes from the heavy command's own arguments, so `bash -c "xcodebuild test"` is `test`. Tests: `Engine/tests/test_cmdclass.py`.
+
 ### Disk queue: green and red light
 
 `config.json → heuristics.arm_disk_queue` = `off` / `shadow` (default: writes what it would decide, delays nothing) / `on`. Settings are in `arm.json → disk_queue` (`floor_gb` 8, `backfill` shadow, `park_ttl_s` 900, `default_need_gb`).
