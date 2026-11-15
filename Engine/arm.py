@@ -1070,6 +1070,12 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
                     if d["decision"] == REJECTED:
                         _unlink(tpath)
                         return "rejected", None, d, dict(_info(t0, t_cpu0), ticket=ticket)
+                # Still queued. Say what holds this waiter back, for everyone else's disk gate:
+                # space is not kept for one that waits for a slot (see disk_gate).
+                wait_on = "disk" if d.get("disk_red") else "slot"
+                if ticket.get("wait_on") != wait_on:
+                    ticket["wait_on"] = wait_on
+                    _write_json(tpath, ticket)
             if on_wait and (last is None or last.get("reason") != d.get("reason")):
                 on_wait(d, now - t0)
             last = d
@@ -1939,6 +1945,11 @@ def disk_gate(cfg, ticket, all_tickets, obs, now, free=None):
     queue stood for hours with no build running. The head still cannot be overtaken by anyone who
     would delay it, and each waiter becomes the head in its turn (aging).
     With no build running or reserved, the lower idle floor applies: a lone build may start.
+    Space is held only for a waiter the disk is holding back (15.11). One that waits for a slot
+    of its own pool (wait_on "slot": the pool is full, it is not its pool's head, memory or CPU)
+    could not use the space anyway: a sim script stood first for 3.7 h behind a booted simulator
+    and its 1.5 GB kept five builds red with the compile pool empty. It is held for again as soon
+    as its slot frees and the disk becomes what it waits for.
     Missing measurements and errors deny admission in enforced mode."""
     try:
         floor = float(disk_cfg(cfg)["floor_gb"]) * GB
@@ -1948,13 +1959,15 @@ def disk_gate(cfg, ticket, all_tickets, obs, now, free=None):
         ids = [t["id"] for t in order]
         pos = ids.index(ticket["id"]) + 1 if ticket["id"] in ids else len(ids) + 1
         ahead = order[:pos - 1]
-        ahead_need = int(ahead[0].get("need") or 0) if ahead else 0
+        contenders = [t for t in ahead if t.get("wait_on") != "slot"]
+        ahead_need = int(contenders[0].get("need") or 0) if contenders else 0
         res_items, res = reserves(cfg, now, obs)
-        if not res and not ahead:
+        if not res and not contenders:
             floor = min(floor, idle_floor)
         need = int(ticket.get("need") or 0)
         out = {"position": pos, "waiting": len(order), "free": free, "reserves": res, "need": need,
-               "ahead_need": ahead_need, "floor": int(floor), "need_why": ticket.get("need_why"),
+               "ahead_need": ahead_need, "ahead_on_slot": len(ahead) - len(contenders),
+               "floor": int(floor), "need_why": ticket.get("need_why"),
                "observed_reserved": sum(i["bytes"] for i in res_items if i.get("observed"))}
         if free is None:
             return dict(out, light=RED, reason="не удалось измерить диск")
@@ -2113,7 +2126,9 @@ def clear_demand(cfg, free, now=None):
     now = now or time.time()
     dq = disk_cfg(cfg)
     floor = float(dq["floor_gb"]) * GB
-    order = disk_order(cfg, tickets(now), now)
+    # Clear for the first waiter the disk is holding back, as disk_gate holds space for: one that
+    # waits for a slot of its own pool could not use what is cleared for it (15.11).
+    order = [t for t in disk_order(cfg, tickets(now), now) if t.get("wait_on") != "slot"]
     if order:
         _, res = reserves(cfg, now, observed() or {})
         first = order[0]
@@ -2379,7 +2394,8 @@ def queue_view(cfg=None):
     return {"mode": queue_mode(), "free": _free_now(), "floor": int(float(disk_cfg(cfg)["floor_gb"]) * GB), "reserves": res,
             "reserve_items": res_items,
             "queue": [{"n": i + 1, "id": t.get("queue_id") or t.get("id"), "command": t.get("label"), "cwd": _short(t.get("cwd")),
-                       "need": t.get("need"), "waits_s": int(now - t.get("enqueued", now)), "parked": bool(t.get("parked_until"))}
+                       "need": t.get("need"), "waits_s": int(now - t.get("enqueued", now)), "parked": bool(t.get("parked_until")),
+                       "wait_on": t.get("wait_on")}
                       for i, t in enumerate(order)]}
 
 
@@ -3315,7 +3331,8 @@ def main(argv=None):
             print(f"режим {q['mode']}: свободно {_gb(q['free'])}, резервы {_gb(q['reserves'])}, пол {_gb(q['floor'])}")
             for t in q["queue"]:
                 print(f"  {t['n']}. {t['command']} {t['cwd']} нужно {_gb(t['need'])}, ждёт {t['waits_s']} с"
-                      + (" (ждёт повтора)" if t["parked"] else ""))
+                      + (" (ждёт повтора)" if t["parked"] else "")
+                      + (" — ждёт слота, место за ним не держится" if t.get("wait_on") == "slot" else ""))
             if not q["queue"]:
                 print("  очередь пуста")
         return 0

@@ -11,6 +11,9 @@ Sections: **Added**, **Changed**, **Fixed**, **Safety** (anything about what can
 
 ## [Unreleased]
 
+### Fixed
+- Build queue: a task waiting for a busy simulator (or any other full slot) no longer keeps disk space reserved. Before, one such task at the front could leave every build waiting for hours while nothing ran.
+
 ### Added
 - One-click cleanup per agent: in Sessions, pick Claude Code, Codex or Antigravity and press «Clear cache: <agent>» — caches of all its inactive sessions go at once, with no extra confirmation (only that agent is touched).
 - Antigravity: temp files of idle conversations (browser DOM snapshots and frames in `.tempmediaStorage`, click screenshots in `.system_generated/click_feedback`) can be cleared. The conversation itself, its messages, logs and plans are never deleted.

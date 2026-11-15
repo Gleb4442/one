@@ -170,6 +170,60 @@ lease("running", need=3)
 held = arm.disk_gate(c, next(t for t in waiting if t["id"] == "q1"), waiting, {}, now)
 check("with a build running, the full floor applies again", held["light"] == "red" and held["floor"] == 8 * GB)
 
+# The founder's Mac 15.11: a sim script stood first for 3.7 h waiting for the sim slot (a booted
+# simulator held it); its 1.5 GB kept five builds red at 12.4 GB free with the compile pool empty.
+reset(free=12.4)
+c = cfg()
+now = time.time()
+sim = dict(ticket("sim1", need=1.5, enq=now - 13000), **{"class": "sim", "pool": "sim", "label": "zsh"})
+arm._write_json(os.path.join(arm.QUEUE, "sim1.json"), sim)
+ticket("xb", need=4, enq=now - 12000)
+waiting = arm.tickets(now)
+g = arm.disk_gate(c, next(t for t in waiting if t["id"] == "xb"), waiting, {}, now)
+check("a head of unknown state is still held for (12.4 − 1.5 − 4 < floor 8)",
+      g["light"] == "red" and g["ahead_need"] == int(1.5 * GB))
+for state in ("disk", "slot"):
+    arm._write_json(os.path.join(arm.QUEUE, "sim1.json"), dict(sim, wait_on=state))
+    waiting = arm.tickets(now)
+    g = arm.disk_gate(c, next(t for t in waiting if t["id"] == "xb"), waiting, {}, now)
+    demand = arm.clear_demand(c, 9 * GB, now)
+    check(f"the evictor clears for the first waiter the disk holds back ({state})",
+          demand and demand["queue_id"] == ("q-sim1" if state == "disk" else "q-xb"))
+    if state == "disk":
+        check("a head the disk holds back keeps its reserve", g["light"] == "red")
+    else:
+        check("a head that waits for its own slot holds no space: the build starts on the idle floor",
+              g["light"] == "green" and g["ahead_need"] == 0 and g["ahead_on_slot"] == 1 and g["floor"] == 6 * GB)
+
+# The same through acquire: the sim waiter marks itself, and a build behind it is granted.
+import threading  # noqa: E402
+reset(free=12.4)
+c = cfg()
+c["pools"]["sim"]["limit"] = 1
+saved_observed = arm.observed
+arm.observed = lambda managed=(), fresh=False: {"sim": [(999999, 600)]}   # a booted simulator
+box = {}
+waiter = threading.Thread(target=lambda: box.update(r=arm.acquire(c, "sim", cwd=CWD, label="zsh", max_wait=20)))
+waiter.start()
+marked = None
+for _ in range(50):
+    marked = next((t for t in arm.tickets() if t.get("class") == "sim"), None)
+    if marked and marked.get("wait_on"):
+        break
+    time.sleep(0.1)
+check("a waiter queued for a full pool marks itself wait_on=slot", bool(marked) and marked.get("wait_on") == "slot")
+outcome, managed, decision, info = arm.acquire(c, "build", cwd=CWD, label="xcodebuild", max_wait=0)
+check("a build behind it is granted at 12.4 GB free", outcome == "granted")
+if outcome != "granted":
+    print("   build decision:", decision.get("reason"))
+if managed:
+    managed.release()
+if marked:
+    arm.cancel(marked["id"])
+waiter.join(5)
+arm.observed = saved_observed
+check("the cancelled sim waiter exits", not waiter.is_alive() and box.get("r", ("",))[0] == "cancelled")
+
 
 # --- Прогноз ----------------------------------------------------------------------------------------
 reset()
