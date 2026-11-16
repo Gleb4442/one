@@ -74,3 +74,15 @@ The panel shows, in real time and without growing, which running tasks are takin
 3. `lock`: scheduler-lock contention in `arm.py` (`SchedLock`, `acquire`, the `run` fallback), `Engine/tests/test_sched_lock.py`.
 4. `panel`: Swift models, bridge calls, the section view, `Tests/` decoding tests against `Tests/DiskPulseTests/Fixtures/active-v1.json`.
 5. Integration (one person): merge in the order lock → control → activity → panel, run all engine tests and `swift test`, install through the install queue. The panel lands only after the founder approves its look.
+
+## Implementation notes: control (phases 2–3)
+
+Where the code differs from or adds to the text above:
+
+1. `control.json` also holds `priority_meta` (per prioritised id: `ts`, `max_s`, `by`, `session`, `reason`, `pool`, `title`, `pid`/`start` when it was running, `owner_session`, `aliases`), and each paused entry also has `name`, `pool`, `title`, `owner_session` (the paused task's own session, used for the inbox), `aliases` and, while a resume is being sent, `resume_due`. `session` is the session of whoever paused it. The file is removed when nothing is paused or prioritised; absent means empty.
+2. Auto-resumes are logged with `by: "auto"`. Agents' rate budget lives in `<state>/arm/control-rate.json`.
+3. `--by` defaults to `agent` when `CLAUDE_SESSION_ID`, `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` is set, else `human`; inside an agent session `--by human` is counted as the agent. Without any session id an agent is `pid-<its claude/codex pid>`.
+4. A task belongs to an agent when its lease or ticket carries that session, or when it runs under the same claude/codex process; `--mine` falls back to the caller's cwd. With `control.agents = own` an agent may prioritise only its own task, and only its own competitors are paused.
+5. `pause` of a queued task is refused (it holds nothing to stop); `prioritize` moves it to the head. A pause DiskPulse made because the disk is running out (`paused_by: queue`) may be lifted by a person, never by an agent; the disk queue never lifts a `pause`/`prioritize` pause (`hold` in `throttle.json`).
+6. `arm_tasks` asks `activity.snapshot()` (then `active_snapshot`, `collect`, `active`) with no arguments, then a `active.json` younger than 10 s, then builds the same task shape from ARM's own leases, queue and process roots (no sizes, `errors` says so).
+7. `arm.py integrate` wrote no instruction text before; the two lines are returned as `instructions` in its `--print` and `--apply` output, for whatever writes the agent's instructions.

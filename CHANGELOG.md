@@ -18,6 +18,8 @@ Sections: **Added**, **Changed**, **Fixed**, **Safety** (anything about what can
 - Build queue: a task waiting for a busy simulator (or any other full slot) no longer keeps disk space reserved. Before, one such task at the front could leave every build waiting for hours while nothing ran.
 
 ### Added
+- Pause, resume and «let this one go first» for running builds, tests, renders and package installs: `arm.py task …`, and for agents the MCP tools `arm_tasks`, `arm_pause`, `arm_resume`, `arm_prioritize`. Nothing is stopped for good: the task just waits, keeps its disk space, and whatever was paused to let another task through continues by itself when that task ends (at most after 2 hours).
+- The agent whose task was paused or resumed is told why and when it continues, on its next command and in `arm.py inbox`; its `arm run` command prints one line when it stops and when it continues.
 - One-click cleanup per agent: in Sessions, pick Claude Code, Codex or Antigravity and press «Clear cache: <agent>» — caches of all its inactive sessions go at once, with no extra confirmation (only that agent is touched).
 - Antigravity: temp files of idle conversations (browser DOM snapshots and frames in `.tempmediaStorage`, click screenshots in `.system_generated/click_feedback`) can be cleared. The conversation itself, its messages, logs and plans are never deleted.
 - Sessions by agent: the Sessions section has a switcher — All, Claude Code, Codex, Antigravity and other agents — with a count for each. The summary and «Clean caches for all» apply only to the selected agent.
