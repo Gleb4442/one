@@ -608,8 +608,8 @@ check("CLI agents --json is valid JSON with both agents", set(json.loads(r.stdou
 
 # --- 12. packaging -------------------------------------------------------------------------------------
 build = open(os.path.join(os.path.dirname(ENGINE), "build_app.sh")).read()
-check("build_app.sh bundles cmdclass.py and arm.py next to diskcare.py",
-      "Engine/cmdclass.py" in build and "Engine/arm.py" in build)
+check("build_app.sh bundles cmdclass.py, arm.py and activity.py next to diskcare.py",
+      "Engine/cmdclass.py" in build and "Engine/arm.py" in build and "Engine/activity.py" in build)
 link_dir = tempfile.mkdtemp(prefix="arm-link-")
 os.symlink(os.path.join(ENGINE, "diskcare.py"), os.path.join(link_dir, "diskcare.py"))
 os.symlink(ARM, os.path.join(link_dir, "arm.py"))

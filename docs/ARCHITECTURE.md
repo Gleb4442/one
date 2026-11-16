@@ -21,6 +21,7 @@ DiskPulse has three layers. The split exists so that the look of the app can cha
 │ Engine/diskcare.py   decides and deletes (allow-list, protection, live checks)    │
 │ Engine/arm.py        Agent Resource Manager: admission control, never deletes     │
 │ Engine/cmdclass.py   command parser shared by guard and ARM                       │
+│ Engine/activity.py   live snapshot of heavy work (`arm.py active`), read-only     │
 │ Engine/pressure.py   always-on watcher: evicts rebuildable builds under pressure  │
 │ Engine/schedule.sh   installs/removes the 5-minute LaunchAgent                    │
 └───────────────────────────────────────────────────────────────────────────────────┘
@@ -86,6 +87,17 @@ Which class a command belongs to (build, test, install, sim, or light) is decide
 
 `arm.py task pause|resume|prioritize <id>` (and `prioritize --mine`; spec: [ACTIVE_TASKS.md](ACTIVE_TASKS.md)) acts on `lease:<id>` (an `arm run` child tree or a queued ticket) and `proc:<pid>-<start>` (a build, render or install root seen in `ps`); `session:` ids are refused. Signals go through `diskcare.throttle_manual` with `extra_roots` (`control_roots`: build roots, render, install, ARM lease children; never apps or claude/codex): same pid, start and command, this user, SIGSTOP/SIGCONT of the tree. Such a pause is marked `hold` in `throttle.json`, so the disk queue never resumes it, and control never lifts a disk-queue pause by itself (an agent may not, a person may). `arm/control.json` (written under `SchedLock`, removed when empty) lists `paused` and `priority` (+ `priority_meta`: since when, until `control.priority_max_s`). `occupancy()` skips paused leases and pids, so the slot is free while the disk reserve stays; a prioritised ticket gets `PRIORITY_BOOST` in `_effective_priority`. There is no daemon, so `control_tick()` resumes what waited for a priority task that ended or ran out of time, oldest first, from `finish()`, the paused wrappers' `ControlWatch` (which also prints `arm: … приостановлена/продолжена` and keeps `HangWatch` off a paused child), every PreToolUse hook (one `stat` when nothing is in effect), `status/active/queue/task/inbox` and `diskcare` watch. Agents: `arm.json → control.agents` = `on` (6 actions per 10 min per session, `control-rate.json`), `own`, `off`. Every action is a `tasks.jsonl` line with `event: "control"` (no `ended`, so metrics ignore it). The owner's agent is told through `arm/inbox/<session>.jsonl`; the hook delivers up to 3 unread lines as `systemMessage` (stderr on a deny) and marks them read; `arm.py inbox` lists them. MCP: `arm_tasks`, `arm_pause`, `arm_resume`, `arm_prioritize`. Tests: `Engine/tests/test_task_control.py`.
 
+### Live snapshot: `arm.py active`
+
+`arm.py active [--json] [--fresh]` dispatches to `Engine/activity.py`, which answers "what heavy work is alive right now" for the panel (contract: [ACTIVE_TASKS.md](ACTIVE_TASKS.md), phase 1, JSON v1; the Swift side mirrors `Engine/tests/fixtures/active-v1.json`). It is read-only: no signals, no deletes, no scheduler lock, and it never imports `diskcare.py`.
+
+- Processes come from libproc via ctypes (`proc_listpids`, `PROC_PIDTBSDINFO` for ppid, stopped state and exact start time); the full command line (`KERN_PROCARGS2`) is read only for processes whose name can be a heavy tool or an agent, because reading every command line costs more than `ps` itself. `ps -o pid,ppid,stat,lstart,command` is the fallback.
+- Tasks: live ARM leases and queue tickets (`lease:<id>`; a lease's `pid`/`start` are its child's), heavy processes outside ARM classified by `cmdclass.py` plus renders (`ffmpeg`, `remotion render`, Remotion's headless Chrome and compositor folded into their `node` script, `blender -b`) and simulators (`launchd_sim`, `simctl`), each tree folded under its topmost heavy process (`proc:<pid>-<start>`); agent sessions (`session:<agent>:<id>`) only while they hold ≥ 500 MB or write ≥ 1 MB/s outside their listed tasks. A simulator booted more than 15 minutes ago that writes nothing and belongs to no session is left out.
+- Owner: the nearest agent process up the tree (`claude`, `codex`), identified through `--resume`/`--session-id`, the job or scratchpad folder its shells name, or the worktree their cwd is in; else the lease's `session`, a hook reservation for the same folder, or the `sessions.json` worktree that contains the task's cwd. `sessions.json` is condensed into `arm/active-sessions.json` and re-read only when it changes; the ARM registry `arm/sessions/` is read without cleaning it.
+- Measurements: `write_bps` is the `proc_pid_rusage` (`ri_diskio_byteswritten`) delta of the task's tree between two snapshots; `disk_write_bps` is the IOKit `IOBlockStorageDriver` "Bytes (Write)" delta. `bytes` is the size of the task's output (`-derivedDataPath`, the DerivedData folder of its workspace or `build/`, `--scratch-path`/`.build`, `node_modules`, render `out/`, simulator `data/`, a session's job `tmp` and scratchpad), measured with `os.scandir` at most 150 ms per call, carried over in `arm/active-sizes.json` and refreshed at most every 60 s (10 s when the top folder's mtime changed); `bytes_known` stays false until a full pass is done.
+- Pause state: `arm/control.json` (written by `arm.py task`), `throttle.json` (`paused_by: "queue"`, or `human` for a manual pause) and the process state; a stopped tree that neither knows is `paused` with `paused_by: null` and no actions.
+- The result is cached in `arm/active.json` for 2 s (with the counters the next call needs for rates); `--fresh` ignores it. Broken state files only add a line to `errors`. Tests: `Engine/tests/test_activity.py`.
+
 ### Disk queue: green and red light
 
 `config.json → heuristics.arm_disk_queue` = `off` / `shadow` (default: writes what it would decide, delays nothing) / `on`. Settings are in `arm.json → disk_queue` (`floor_gb` 8, `backfill` shadow, `park_ttl_s` 900, `default_need_gb`).
@@ -146,7 +158,7 @@ The ARM red-light text says what really happens to space: the engine frees it on
 
 ## Where the engine lives at runtime
 
-`build_app.sh` copies the engine modules (`diskcare.py`, `cmdclass.py`, `arm.py`, `pressure.py`, `schedule.sh`) into `DiskPulse.app/Contents/Resources/engine/`, and the app and the LaunchAgent run it from there. For development, point the app at your checkout: `DISKPULSE_ENGINE=$PWD/Engine .build/release/DiskPulse`.
+`build_app.sh` copies the engine modules (`diskcare.py`, `cmdclass.py`, `arm.py`, `activity.py`, `pressure.py`, `schedule.sh`) into `DiskPulse.app/Contents/Resources/engine/`, and the app and the LaunchAgent run it from there. For development, point the app at your checkout: `DISKPULSE_ENGINE=$PWD/Engine .build/release/DiskPulse`.
 
 ## Snapshot mode
 
