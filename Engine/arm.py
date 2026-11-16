@@ -71,6 +71,8 @@ RESERVATION_TTL = 45              # s: hook grant until the process shows up in 
 RESERVATION_KEEP = 6 * 3600       # s: an unanswered reservation file is dropped after this
 OBSERVED_TTL = 2.0                # s: waiters share one ps scan
 SCHED_LOCK_WAIT = 10.0
+ACQUIRE_LOCK_WAIT = 2.0           # s: one try for the lock in acquire(); busy means "still queued"
+SCHED_BUSY_REASON = "the ARM scheduler is busy"
 HOOK_MAX_WAIT = 5                 # s: briefly wait for a slot before returning to the agent
 TICKET_STALE = 30.0               # s without a waiter heartbeat: skipped for queue order            # s: longer means a bug, so fail open
 EX_TEMPFAIL = 75                  # exit code for rejected or cancelled `arm run`
@@ -516,10 +518,14 @@ def observe(rows, managed_pids=()):
         tool = os.path.basename(command.split()[0]) if command.split() else ""
         return {"swift-build": "swift build", "swift-test": "swift test"}.get(tool) or cmdclass.heavy_command(command)
 
-    out = ObservedPools(parents={str(r[0]): r[1] for r in rows},
-                        labels={str(r[0]): process_label(r[3]) for r in rows})
+    # Labels only for matches: observed_lease() looks up no other pid, and running the
+    # classifier over all ~800 processes took 0.4–9 s on a loaded Mac (16.11).
+    out = ObservedPools(parents={str(r[0]): r[1] for r in rows})
     for pool, rx in OBSERVED_RX.items():
         hits = {r[0] for r in rows if rx.search(r[3])}
+        for pid in hits:
+            if str(pid) not in out.labels:
+                out.labels[str(pid)] = process_label(by_pid[pid][3])
         keep = []
         for pid in hits:
             chain = set(ancestors(pid))
@@ -543,6 +549,9 @@ def observed(managed_pids=(), fresh=False):
     if rows is None:
         return None
     pools = observe(rows, managed_pids)
+    # Stamped when the scan is done: stamped at the start, a scan slower than OBSERVED_TTL
+    # (ps alone takes 2–4 s on a loaded Mac) was never shared and every waiter ran its own.
+    now = time.time()
     try:
         _write_json(OBSERVED_CACHE, {"ts": now, "managed": sorted(managed_pids), "pools": pools,
                                    "parents": pools.parents, "labels": pools.labels})
@@ -553,8 +562,15 @@ def observed(managed_pids=(), fresh=False):
 
 # --- leases, tickets, sessions ----------------------------------------------
 
+class SchedBusy(TimeoutError):
+    """SchedLock stayed busy for its whole wait. acquire() treats it as "still queued"."""
+
+
 class SchedLock:
-    """Short global lock around "read the queue, decide, write the lease"."""
+    """Short global lock around "read the queue, decide, write the lease".
+    Only small file reads and writes belong under it: ps, the classifier, the system
+    snapshot and module imports are taken before (_admission_inputs). Holding it across
+    ps (2–4 s on a loaded Mac) made the other waiters give up (16.11)."""
 
     def __init__(self, wait=SCHED_LOCK_WAIT):
         self.wait = wait
@@ -572,7 +588,7 @@ class SchedLock:
                 if time.monotonic() > deadline:
                     os.close(self.fd)
                     self.fd = None
-                    raise TimeoutError("ARM scheduler lock is busy")
+                    raise SchedBusy("ARM scheduler lock is busy")
                 time.sleep(0.02)
 
     def __exit__(self, *exc):
@@ -936,13 +952,34 @@ class QueueWake:
         self.fds.clear()
 
 
+def _admission_inputs():
+    """The slow reads of one decision, taken before SchedLock: ps and its classification
+    (2–14 s on a loaded Mac), the system snapshot and the adaptive limits. Under the lock
+    acquire() re-reads leases and tickets and checks the managed set still matches."""
+    live = leases()
+    managed = sorted(l.get("child_pid") for l in live if l.get("child_pid"))
+    snap = snapshot()
+    return {"snap": snap, "obs": observed(managed), "managed": managed,
+            "adaptive": load_adaptive(), "ts": time.time()}
+
+
+def _lock_wait(deadline):
+    return min(ACQUIRE_LOCK_WAIT, max(0.05, deadline - time.time()))
+
+
 def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run", max_wait=None,
             reservation_ttl=None, extra=None, on_wait=None, sleep=time.sleep, task_id=None, queue_key=None, retry_ticket=None, argv_hash=None, backfill=False):
     """Wait for permission to start a task of class cls.
 
     Returns (outcome, lease_or_None, decision, info). outcome is one of
     granted | rejected | timeout | cancelled | bypass. Never raises for policy
-    reasons; the caller decides what to do on timeout (cfg on_timeout)."""
+    reasons; the caller decides what to do on timeout (cfg on_timeout).
+    A busy scheduler lock is not an error: the waiter stays queued and tries again."""
+    if (cfg["pools"].get(pool_of(cfg, cls)) or {}).get("disk") and "diskcare" not in sys.modules:
+        try:   # reserves() needs proc_start: never import under the lock, nor on max_wait's clock
+            import diskcare  # noqa: F401
+        except Exception:
+            pass
     t_cpu0, t0 = time.process_time(), time.time()
     if not retry_ticket and bypassed() and not disk_enforced(cfg, cls):
         return "bypass", None, {"decision": GRANTED, "reason": "ARM bypass is on"}, {"wait_s": 0.0}
@@ -953,6 +990,9 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
               "pool": pool, "priority": cls_cfg.get("priority", 0) if priority is None else priority,
               "pid": os.getpid(), "cwd": cwd, "paths": paths or [], "label": label, "source": source,
               "enqueued": t0}
+    max_wait = cfg.get("max_wait_s", 1800) if max_wait is None else max_wait
+    deadline = t0 + max_wait
+    busy = {"decision": QUEUED, "pool": pool, "class": ticket["class"], "reason": SCHED_BUSY_REASON, "busy": True}
     disk_mode = queue_mode() if (cfg["pools"].get(pool) or {}).get("disk") else "off"
     if disk_mode != "off":
         try:
@@ -975,31 +1015,38 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
     if disk_mode != "off" and (retry_ticket or (parked_key and any(
             t.get("parked_until") and t.get("queue_id") == parked_key for t in tickets(t0)))):
         # Claim a parked ticket and replace it atomically for other admissions.
-        with SchedLock():
-            parked = next((t for t in tickets()
-                           if t.get("parked_until") and t.get("queue_id") == parked_key), None)
-            if retry_ticket and (not parked or not argv_hash or argv_hash != parked.get("argv_hash")
-                                 or not cwd or os.path.realpath(parked.get("cwd") or "") != cwd
-                                 or parked.get("class") != ticket["class"]):
-                return "rejected", None, {"reason": "ticket expired, already claimed, or for a different command or folder"}, _info(t0, t_cpu0)
-            if parked:
-                ticket["queue_id"] = parked["queue_id"]
-                ticket["enqueued"] = parked.get("enqueued", t0)
-                ticket["agent"] = parked.get("agent")
-                ticket["session"] = parked.get("session")
-            _write_json(tpath, ticket)
-            if parked and parked["id"] != ticket["id"]:
-                _unlink(os.path.join(QUEUE, parked["id"] + ".json"))
+        while True:
+            try:
+                with SchedLock(wait=_lock_wait(deadline)):
+                    parked = next((t for t in tickets()
+                                   if t.get("parked_until") and t.get("queue_id") == parked_key), None)
+                    if retry_ticket and (not parked or not argv_hash or argv_hash != parked.get("argv_hash")
+                                         or not cwd or os.path.realpath(parked.get("cwd") or "") != cwd
+                                         or parked.get("class") != ticket["class"]):
+                        return "rejected", None, {"reason": "ticket expired, already claimed, or for a different command or folder"}, _info(t0, t_cpu0)
+                    if parked:
+                        ticket["queue_id"] = parked["queue_id"]
+                        ticket["enqueued"] = parked.get("enqueued", t0)
+                        ticket["agent"] = parked.get("agent")
+                        ticket["session"] = parked.get("session")
+                    _write_json(tpath, ticket)
+                    if parked and parked["id"] != ticket["id"]:
+                        _unlink(os.path.join(QUEUE, parked["id"] + ".json"))
+                break
+            except SchedBusy:
+                if time.time() >= deadline:   # the parked ticket, if any, keeps its place
+                    return "timeout", None, dict(busy), dict(_info(t0, t_cpu0), ticket=ticket)
+                sleep(random.uniform(0.05, 0.25))
     else:
         _write_json(tpath, ticket)
     logged = None
     backfill_logged = None
     wake = None
     gate = None
-    max_wait = cfg.get("max_wait_s", 1800) if max_wait is None else max_wait
-    deadline = t0 + max_wait
     poll = float(cfg.get("poll_s", 1.0))
     last = None
+    inputs = None
+    refreshes = 0
     try:
         while True:
             if not os.path.exists(tpath):
@@ -1012,70 +1059,96 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
                 pass
             if wake is not None:
                 wake.wait(0)  # discard changes already covered by the next decision
-            with SchedLock():
-                if not os.path.exists(tpath):
-                    return "cancelled", None, {"decision": REJECTED, "reason": "cancelled"}, dict(_info(t0, t_cpu0), ticket=ticket)
-                live = leases(now)
-                everyone = tickets(now)
-                waiting = [t for t in everyone if not t.get("parked_until")]   # nobody there to grant
-                head = queue_head(cfg, pool, waiting, now)
-                if head is not None and head["id"] != ticket["id"]:
-                    ahead = sum(1 for t in waiting if t.get("pool") == pool and t["id"] != ticket["id"]
-                                and _effective_priority(cfg, t, now) >= _effective_priority(cfg, ticket, now))
-                    d = {"decision": QUEUED, "pool": pool, "class": ticket["class"],
-                         "reason": f"{ahead} task(s) ahead in the {pool} queue"}
-                else:
-                    snap = snapshot()
-                    managed = [l.get("child_pid") for l in live if l.get("child_pid")]
-                    obs = observed(managed)
-                    d = decide(decide_cfg, ticket["class"], snap, live, obs, cwd=cwd, now=now,
-                               adaptive_state=load_adaptive())
-                    if obs is None and d["decision"] == QUEUED:
-                        d = dict(d, decision=GRANTED, reason="ps unavailable: failing open")
-                    if disk_mode != "off" and d["decision"] != REJECTED:
-                        gate = disk_gate(cfg, ticket, everyone, obs, now)
-                        red = gate.get("light") == RED
-                        if d["decision"] == GRANTED and red and disk_mode == "on" and backfill_logged is not True:
-                            opportunity = backfill_shadow(cfg, ticket, everyone, now, gate)
-                            if opportunity and opportunity["head_protected"] != backfill_logged:
-                                _log_decision(ticket, gate, "backfill_shadow", opportunity)
-                                backfill_logged = opportunity["head_protected"]
-                        if d["decision"] == GRANTED and red and disk_mode == "on" and backfill:
-                            gate = backfill_gate(cfg, ticket, everyone, gate, now)
+            # Slow reads first, outside the lock, and only for the likely head of the pool
+            # (the others decide nothing but their place). Re-validated under the lock.
+            guess = queue_head(cfg, pool, [t for t in tickets(now) if not t.get("parked_until")], now)
+            likely_head = guess is None or guess["id"] == ticket["id"] or refreshes
+            inputs = _admission_inputs() if likely_head else None
+            logs = []         # queue log lines: written after the lock is released
+            result = None
+            retry_now = False
+            try:
+                with SchedLock(wait=_lock_wait(deadline)):
+                    if not os.path.exists(tpath):
+                        return "cancelled", None, {"decision": REJECTED, "reason": "cancelled"}, dict(_info(t0, t_cpu0), ticket=ticket)
+                    live = leases(now)
+                    everyone = tickets(now)
+                    waiting = [t for t in everyone if not t.get("parked_until")]   # nobody there to grant
+                    head = queue_head(cfg, pool, waiting, now)
+                    managed = sorted(l.get("child_pid") for l in live if l.get("child_pid"))
+                    if head is not None and head["id"] != ticket["id"]:
+                        ahead = sum(1 for t in waiting if t.get("pool") == pool and t["id"] != ticket["id"]
+                                    and _effective_priority(cfg, t, now) >= _effective_priority(cfg, ticket, now))
+                        d = {"decision": QUEUED, "pool": pool, "class": ticket["class"],
+                             "reason": f"{ahead} task(s) ahead in the {pool} queue"}
+                        refreshes = 0
+                    elif inputs is None or (inputs["managed"] != managed and refreshes < 2):
+                        # Became the head since the last look, or a managed task started or
+                        # ended after ps ran: read again outside the lock, then decide.
+                        retry_now = True
+                        refreshes += 1
+                    else:
+                        refreshes = 0
+                        snap, obs = inputs["snap"], inputs["obs"]
+                        d = decide(decide_cfg, ticket["class"], snap, live, obs, cwd=cwd, now=now,
+                                   adaptive_state=inputs["adaptive"])
+                        if obs is None and d["decision"] == QUEUED:
+                            d = dict(d, decision=GRANTED, reason="ps unavailable: failing open")
+                        if disk_mode != "off" and d["decision"] != REJECTED:
+                            gate = disk_gate(cfg, ticket, everyone, obs, now)
                             red = gate.get("light") == RED
-                        if d["decision"] == GRANTED and red and disk_mode == "on":
-                            d = dict(d, decision=QUEUED, reason=gate["reason"], disk_red=True, gate=gate)
-                            if logged != gate.get("position"):
-                                logged = gate.get("position")
-                                _log_decision(ticket, gate, "red")
-                        elif d["decision"] == GRANTED and red and logged != "shadow":
-                            logged = "shadow"
-                            _log_decision(ticket, gate, "would_red")
-                    if d["decision"] == GRANTED:
-                        info = _info(t0, t_cpu0)
-                        grant_extra = {}
-                        if disk_mode != "off" and gate:
-                            grant_extra = {"need": ticket.get("need"), "free0": gate.get("free"),
-                                           "others_at_grant": 1 if gate.get("reserves") else 0,
-                                           "queue_id": ticket.get("queue_id"), "typical_s": 900,
-                                           "agent": ticket.get("agent"), "session": ticket.get("session")}
-                            if gate.get("light") == GREEN:
-                                _log_decision(ticket, gate, "grant" if disk_mode == "on" else "would_grant",
-                                              {"wait_s": info["wait_s"], "backfilled": bool(gate.get("backfilled"))})
-                        lease = _grant_lease(cfg, ticket, d, reservation_ttl,
-                                             dict(extra or {}, snap0=_brief(snap), wait_s=info["wait_s"],
-                                                  sched_cpu_s=info["sched_cpu_s"], **grant_extra))
-                        _unlink(tpath)
-                        return "granted", lease, d, info
-                    if d["decision"] == REJECTED:
-                        _unlink(tpath)
-                        return "rejected", None, d, dict(_info(t0, t_cpu0), ticket=ticket)
-                # Still queued. Say what holds this waiter back, for everyone else's disk gate:
-                # space is not kept for one that waits for a slot (see disk_gate).
-                wait_on = "disk" if d.get("disk_red") else "slot"
-                if ticket.get("wait_on") != wait_on:
-                    ticket["wait_on"] = wait_on
-                    _write_json(tpath, ticket)
+                            if d["decision"] == GRANTED and red and disk_mode == "on" and backfill_logged is not True:
+                                opportunity = backfill_shadow(cfg, ticket, everyone, now, gate)
+                                if opportunity and opportunity["head_protected"] != backfill_logged:
+                                    logs.append((ticket, gate, "backfill_shadow", opportunity))
+                                    backfill_logged = opportunity["head_protected"]
+                            if d["decision"] == GRANTED and red and disk_mode == "on" and backfill:
+                                gate = backfill_gate(cfg, ticket, everyone, gate, now)
+                                red = gate.get("light") == RED
+                            if d["decision"] == GRANTED and red and disk_mode == "on":
+                                d = dict(d, decision=QUEUED, reason=gate["reason"], disk_red=True, gate=gate)
+                                if logged != gate.get("position"):
+                                    logged = gate.get("position")
+                                    logs.append((ticket, gate, "red", None))
+                            elif d["decision"] == GRANTED and red and logged != "shadow":
+                                logged = "shadow"
+                                logs.append((ticket, gate, "would_red", None))
+                        if d["decision"] == GRANTED:
+                            info = _info(t0, t_cpu0)
+                            grant_extra = {}
+                            if disk_mode != "off" and gate:
+                                grant_extra = {"need": ticket.get("need"), "free0": gate.get("free"),
+                                               "others_at_grant": 1 if gate.get("reserves") else 0,
+                                               "queue_id": ticket.get("queue_id"), "typical_s": 900,
+                                               "agent": ticket.get("agent"), "session": ticket.get("session")}
+                                if gate.get("light") == GREEN:
+                                    logs.append((ticket, gate, "grant" if disk_mode == "on" else "would_grant",
+                                                 {"wait_s": info["wait_s"], "backfilled": bool(gate.get("backfilled"))}))
+                            lease = _grant_lease(cfg, ticket, d, reservation_ttl,
+                                                 dict(extra or {}, snap0=_brief(snap), wait_s=info["wait_s"],
+                                                      sched_cpu_s=info["sched_cpu_s"], **grant_extra))
+                            _unlink(tpath)
+                            result = ("granted", lease, d, info)
+                        elif d["decision"] == REJECTED:
+                            _unlink(tpath)
+                            result = ("rejected", None, d, dict(_info(t0, t_cpu0), ticket=ticket))
+                    if result is None and not retry_now:
+                        # Still queued. Say what holds this waiter back, for everyone else's disk gate:
+                        # space is not kept for one that waits for a slot (see disk_gate).
+                        wait_on = "disk" if d.get("disk_red") else "slot"
+                        if ticket.get("wait_on") != wait_on:
+                            ticket["wait_on"] = wait_on
+                            _write_json(tpath, ticket)
+            except SchedBusy:
+                # Someone holds the lock past our try: still queued, the place is kept. Never
+                # an error and never a start without a lease (16.11: 278 such errors in a day).
+                d = dict(busy)
+            for rec in logs:
+                _log_decision(*rec)
+            if result is not None:
+                return result
+            if retry_now:
+                continue
             if on_wait and (last is None or last.get("reason") != d.get("reason")):
                 on_wait(d, now - t0)
             last = d
@@ -1094,8 +1167,11 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
                     if why:
                         return "rejected", None, dict(d, decision=REJECTED, reason=why), info
                 return "timeout", None, d, info
-            # Back off to 3 s while waiting long; jitter so waiters don't align.
-            step = min(3.0, poll * (1 + (now - t0) / 60.0)) * random.uniform(0.8, 1.2)
+            if d.get("busy"):
+                step = random.uniform(0.05, 0.25)   # the lock frees within moments: no backoff
+            else:
+                # Back off to 3 s while waiting long; jitter so waiters don't align.
+                step = min(3.0, poll * (1 + (now - t0) / 60.0)) * random.uniform(0.8, 1.2)
             delay = max(0.05, min(step, deadline - now))
             if source == "run" and disk_mode == "on" and sleep is time.sleep:
                 if wake is None:
@@ -1296,6 +1372,20 @@ def adapt(cfg, pool, now=None, records=None, state=None, save=True):
     return state, change
 
 
+def adapt_unlocked(cfg, pool):
+    """adapt() under SchedLock, with the task log (up to 1 MB of JSON) read before the lock
+    and only when an evaluation is due: parsing it under the lock held it for seconds."""
+    a = cfg.get("adaptive") or {}
+    if not a.get("enabled"):
+        return
+    now = time.time()
+    if now - ((load_adaptive().get("pools") or {}).get(pool) or {}).get("last_eval", 0) < a.get("eval_s", 120):
+        return
+    recs = read_tasks(now - a.get("window_s", 1800))
+    with SchedLock(wait=2):
+        adapt(cfg, pool, now=now, records=recs)
+
+
 # --- D. Process controller: arm run ------------------------------------------------
 
 def _say(msg):
@@ -1324,8 +1414,7 @@ def finish(cfg, lease, outcome, rc, admission, info, t_start, cls, label, source
     if lease is not None:
         lease.release()
     try:
-        with SchedLock(wait=2):
-            adapt(cfg, pool_of(cfg, cls))
+        adapt_unlocked(cfg, pool_of(cfg, cls))
     except Exception as exc:
         log_error("adapt", exc)
 
@@ -1577,6 +1666,10 @@ def run(argv, cls=None, cwd=None, priority=None, nice=None, max_wait=None, paths
                                                        backfill=bool(swift and swift[1] == "test" and "--skip-build" in swift),
                                                        queue_key=_queue_key({"session_id": session}, cwd,
                                                                             "run:" + repr(argv)))
+    except SchedBusy as exc:   # acquire() waits through a busy lock; never a start without a lease
+        log_error("run/acquire", exc)
+        _say("not started: the ARM scheduler stayed busy, retry the command")
+        return EX_TEMPFAIL
     except Exception as exc:   # ARM itself failed: run the command anyway
         log_error("run/acquire", exc)
         if retry_ticket or disk_enforced(cfg or default_config(), cls):
@@ -2570,8 +2663,7 @@ def _hook_post(data, event, command):
                      "admission": res.get("admission", "granted"), "sched_cpu_s": res.get("sched_cpu_s", 0),
                      "snap0": res.get("snap0"), "snap1": snap1, "need": res.get("need"), "growth": growth,
                      "enospc": "No space left" in json.dumps(resp, ensure_ascii=False)[:200000] if resp else False})
-        with SchedLock(wait=2):
-            adapt(cfg, res.get("pool") or "default")
+        adapt_unlocked(cfg, res.get("pool") or "default")
     except Exception as exc:
         log_error("hook post", exc)
     return 0, "", ""
