@@ -148,6 +148,9 @@ def shape_ok(r):
 
 
 def kill_all():
+    for x in list(started):   # children and grandchildren started since: theirs too, not orphans
+        if hasattr(x, "pid") and x.poll() is None:
+            remember(tree(x.pid))
     targets = []
     for x in started:
         if hasattr(x, "pid"):

@@ -504,8 +504,9 @@ resp = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
 ids = [x.get("id") for x in resp]
 check("MCP: initialize echoes the protocol version", resp[0]["result"]["protocolVersion"] == "2025-06-18")
 check("MCP: notification gets no reply; 5 replies", ids == [1, 2, 3, 4, 5])
-check("MCP: four tools listed", {t["name"] for t in resp[1]["result"]["tools"]} ==
-      {"arm_status", "arm_policy", "arm_metrics", "arm_cancel"})
+check("MCP: the eight tools listed (four of ARM, four of task control)", {t["name"] for t in resp[1]["result"]["tools"]} ==
+      {"arm_status", "arm_policy", "arm_metrics", "arm_cancel",
+       "arm_tasks", "arm_pause", "arm_resume", "arm_prioritize"})
 pol = json.loads(resp[2]["result"]["content"][0]["text"])
 check("MCP: policy returns a decision", pol["decision"] in ("granted", "queued", "rejected") and pol["v"] == 1)
 check("MCP: unknown tool → JSON-RPC error", "error" in resp[4])
