@@ -3020,8 +3020,10 @@ def _short_sid(sid):
 
 def _active_cache():
     """The Phase 1 snapshot cache (Engine/activity.py writes it), for titles; {} if absent."""
-    data = _read_json(ACTIVE_CACHE)
-    return data if data and isinstance(data.get("tasks"), list) else {}
+    data = _read_json(ACTIVE_CACHE) or {}
+    if isinstance(data.get("result"), dict):   # activity.py keeps {ts, done, result, samples}
+        data = data["result"]
+    return data if isinstance(data.get("tasks"), list) else {}
 
 
 def _session_title(sid):
@@ -3461,7 +3463,10 @@ def _task_action(action, tid, mine, by, session, reason, cfg):
 def _mine(w, actor):
     """The caller's newest queued or running task: by session (or its agent process), else by cwd."""
     cands = [t for t in w.tasks() if t["state"] in ("queued", "running", "paused")]
-    own = [t for t in cands if actor.owns(t)]
+    # The session is the strongest evidence: subagents and other tasks of one claude/codex
+    # process share its pid, so the agent process only decides when no session matches.
+    own = [t for t in cands if actor.sid and t.get("session") == actor.sid] or \
+        [t for t in cands if actor.owns(t)]
     if not own and actor.cwd:
         here = actor.cwd
         own = [t for t in cands if t.get("cwd") and (os.path.realpath(t["cwd"]) == here
@@ -3750,16 +3755,16 @@ def _fallback_snapshot():
             "tasks": tasks, "hidden": 0, "errors": ["activity snapshot unavailable: ARM leases, queue and processes only"]}
 
 
-def tasks_snapshot():
-    """Phase 1 snapshot through Engine/activity.py when it is importable, else the fallback."""
+def tasks_snapshot(fresh=True):
+    """Phase 1 snapshot through Engine/activity.py (activity.active), else the fallback.
+    fresh: a new scan, not the 2 s cache, which predates a pause or resume made just now."""
     try:
-        import activity   # written by another branch; imported defensively
-        for name in ("snapshot", "active_snapshot", "collect", "active"):
-            fn = getattr(activity, name, None)
-            if callable(fn):
-                snap = fn()
-                if isinstance(snap, dict) and isinstance(snap.get("tasks"), list):
-                    return snap
+        import activity
+        fn = getattr(activity, "active", None)
+        if callable(fn):
+            snap = fn(fresh=fresh)
+            if isinstance(snap, dict) and isinstance(snap.get("tasks"), list):
+                return snap
     except Exception as exc:
         if not isinstance(exc, ImportError):
             log_error("activity snapshot", exc)

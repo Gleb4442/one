@@ -36,6 +36,16 @@ ARM = os.path.join(ENGINE, "arm.py")
 BIN = os.path.join(STATE, "bin")
 os.makedirs(BIN)
 FFMPEG = os.path.join(BIN, "ffmpeg")
+# The fake render must look like ffmpeg to the kernel too (activity.py reads process names, not
+# only argv): an ad-hoc signed copy of bash named ffmpeg. Without codesign, argv[0] alone.
+REAL_FFMPEG = False
+try:
+    import shutil
+    shutil.copy("/bin/bash", FFMPEG)
+    REAL_FFMPEG = subprocess.run(["codesign", "-s", "-", "-f", FFMPEG], capture_output=True).returncode == 0 \
+        and subprocess.run([FFMPEG, "-c", "exit 0"], capture_output=True).returncode == 0
+except OSError:
+    pass
 SLEEP = "import time; time.sleep(%d)"
 started = []
 
@@ -130,7 +140,8 @@ def start_lease_once(session=None, secs=120, stderr=None):
 def fake_ffmpeg(secs=120):
     """A /bin/sh tree that ps shows as `<sandbox>/ffmpeg …`: a render root this user owns."""
     p = subprocess.Popen([FFMPEG, "-c", f"{PY} -c '{SLEEP % secs}' & {PY} -c '{SLEEP % secs}' & wait"],
-                         executable="/bin/sh", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                         executable=FFMPEG if REAL_FFMPEG else "/bin/sh",
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     started.append(p)
     wait_for(lambda: len(tree(p.pid)) >= 3, 30)
     remember(tree(p.pid))
@@ -260,7 +271,9 @@ try:
         r = act("pause", ida, by="agent", session="sess-Z", reason="освободить слот")
         check("pause lease A: ok, child tree stopped", r["ok"] and all(stopped(x) for x in tree(la["child_pid"])))
         check("wrapper of A is not stopped (it reports and forwards)", not stopped(pa.pid))
-        occ = arm.occupancy(arm.load_config(), "default", arm.leases(), {}, time.time())
+        # Only A's own lease: B may already have been admitted into the freed slot.
+        occ = arm.occupancy(arm.load_config(), "default", [l for l in arm.leases() if l["id"] == la["id"]],
+                            {}, time.time())
         check("paused A no longer counts in the pool", occ["managed"] == 0)
         check("B is admitted into the released slot", wait_for(lambda: len(arm.leases()) == 2 and not arm.tickets(), 60))
         lb = next((l for l in arm.leases() if l["id"] != la["id"]), None)
@@ -348,6 +361,8 @@ try:
         os.environ["CLAUDE_SESSION_ID"] = "sess-D"
         r = arm.task_action("prioritize", mine=True, reason="мою вперёд")
         os.environ.pop("CLAUDE_SESSION_ID")
+        if not (r["ok"] and r["id"] == idd):
+            print("  prioritize --mine returned", r)
         check("prioritize --mine picks the caller's own task (by session)", r["ok"] and r["id"] == idd
               and idc in r["affected"] and stopped(lc["child_pid"]))
         check("before priority_max_s nothing resumes", arm.control_tick() == [] and stopped(lc["child_pid"]))
