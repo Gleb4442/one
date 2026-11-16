@@ -17,6 +17,7 @@ Sections: **Added**, **Changed**, **Fixed**, **Safety** (anything about what can
 - Build queue: a task waiting for a busy simulator (or any other full slot) no longer keeps disk space reserved. Before, one such task at the front could leave every build waiting for hours while nothing ran.
 
 ### Added
+- `arm.py active --json`: a live list of the heavy work running right now (builds, tests, renders, installs, simulators, busy agent sessions) with whose it is, how much disk it holds and how fast it writes. It is cheap enough to poll every 2 seconds and is the source for the upcoming «Сейчас пишут на диск» section of the panel.
 - One-click cleanup per agent: in Sessions, pick Claude Code, Codex or Antigravity and press «Clear cache: <agent>» — caches of all its inactive sessions go at once, with no extra confirmation (only that agent is touched).
 - Antigravity: temp files of idle conversations (browser DOM snapshots and frames in `.tempmediaStorage`, click screenshots in `.system_generated/click_feedback`) can be cleared. The conversation itself, its messages, logs and plans are never deleted.
 - Sessions by agent: the Sessions section has a switcher — All, Claude Code, Codex, Antigravity and other agents — with a count for each. The summary and «Clean caches for all» apply only to the selected agent.

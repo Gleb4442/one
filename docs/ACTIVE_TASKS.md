@@ -38,6 +38,15 @@ The panel shows, in real time and without growing, which running tasks are takin
 4. Order: by `bytes` descending, then `write_bps`. Sessions are listed only when they or their children hold at least 500 MB or write; idle sessions are left out.
 5. Kinds are recognised from the process tree (ps), not from mentions in text: `Engine/cmdclass.py` decides build/test/install/sim for a command line; render is `ffmpeg`, `remotion render`, Remotion's headless Chrome, `blender -b`, and `AVAssetExportSession` helpers when visible; sessions come from `diskcare.py sessions` and the ARM session registry.
 
+6. As implemented (2026-11-16), where the text above left room or had to bend:
+   - Processes are read through libproc (pid list, ppid, stopped state, exact start time), and the full command line only for processes whose name can be a heavy tool or an agent; reading every command line costs more than the 300 ms budget. `ps` is the fallback. Classification is still by the process tree.
+   - `start` is the process start in whole epoch seconds, the same number as in `proc:<pid>-<start>`. For a `lease:` task, `pid` and `start` are those of the lease's child (the process a pause stops), or of the `arm run` wrapper before the child exists. A parked queue ticket whose waiter is gone has `pid` and `start` null.
+   - A process tree stopped by something other than DiskPulse is `state: paused`, `paused_by: null`, `pause_reason: "остановлена не DiskPulse"`, `actions: []`. A manual throttle pause (`diskcare.py throttle_manual`, `by: "human"`) is `paused_by: "human"`, `resumes: "вручную"`; the automatic one is `queue`, `resumes: "когда свободно N ГБ"`.
+   - In `control.json`, an entry's `by` may be `human`, `queue`, `agent` (with `session`) or already `agent:<session id>`; an entry counts only while the task's root process is actually stopped.
+   - A simulator booted more than 15 minutes ago that writes under 1 MB/s and belongs to no session is left out, like an idle session.
+   - `bytes_known` is true with `bytes: 0` for a queued task (it holds nothing yet), false for a running task with no output folder found.
+   - `progress` is always null for now: no task reports a frame counter yet.
+
 ## Phase 2. Control: `arm.py task …`
 
 1. Commands, each with `--json`, `--by human|agent`, `--session <id>` (for agents, default from `CLAUDE_SESSION_ID` / `CODEX_THREAD_ID`) and `--reason <text>`:

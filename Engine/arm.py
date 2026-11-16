@@ -3111,6 +3111,7 @@ USAGE = """usage: arm.py <command> [options]
   run [--ticket ID] [--class C] [--priority N] [--nice N] [--max-wait S] [--path P]... [--quiet] -- CMD...
                          wait for capacity, run CMD, pass through its output and exit code
   status [--json]        resources, pools, leases, queue
+  active [--json] [--fresh]   heavy work alive now (builds, tests, renders, sessions), 2 s cache
   snapshot [--json]      raw system snapshot (read-only, no processes started)
   policy --class C [--cwd D] [--json]   would a task start now?
   wait-space [--cwd D] [--ticket ID] [--timeout SECONDS] [--notify]  wait for disk before retrying a blocked command
@@ -3159,6 +3160,9 @@ def main(argv=None):
         print(USAGE)
         return 0
     cmd, args = argv[0], argv[1:]
+    if cmd == "active":   # live snapshot for the panel: Engine/activity.py
+        import activity
+        return activity.main(args)
     if cmd == "run":
         if "--" in args:
             i = args.index("--")
