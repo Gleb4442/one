@@ -38,6 +38,10 @@ You can restyle, rearrange and reword anything in the frontend files. Keep these
 
 `swift build && swift test` must pass. The tests check the engine contract and the cache guard, not the visuals.
 
+### Live sections that poll the engine
+
+The panel's «Сейчас пишут на диск» (`ActiveTasksSection.swift`, models and `ActiveTasksPoller` in `ActiveTasks.swift`, spec [ACTIVE_TASKS.md](ACTIVE_TASKS.md)) is the pattern for a section that shows live engine state. The bridge owns the poller (`DiskCareBridge.setActiveTasksVisible`, driven by `DiskMonitor.dashboardVisible`): it runs `arm.py active --json` every 2 s only while the panel is open, never two at once, slows to 10 s after three failures, and keeps the last good snapshot on error. Decoding is lossy: unknown fields are ignored, a malformed task is dropped, not the snapshot. Row order is the engine's. Actions go through `DiskCareBridge.taskAction` → `arm.py task <action> <id> --by human --json`; the reply's `text` goes to the panel's notice line. `DISKPULSE_ACTIVE_FIXTURE=<json>` replaces the engine with a file in snapshot mode and debug builds (sample: `Tests/DiskPulseTests/Fixtures/active-v1.json`); actions are then not sent.
+
 ## The contract between app and engine
 
 | App → engine | Meaning |
@@ -162,6 +166,6 @@ The ARM red-light text says what really happens to space: the engine frees it on
 
 ## Snapshot mode
 
-`DISKPULSE_SNAPSHOT=/tmp/card.png .build/release/DiskPulse` renders the cards and sheets to PNG (light and dark) and quits. Use it to check visuals without the menu bar. Don't commit those PNGs: they contain your real data.
+`DISKPULSE_SNAPSHOT=/tmp/card.png .build/release/DiskPulse` renders the cards and sheets to PNG (light and dark) and quits. Add `DISKPULSE_ACTIVE_FIXTURE=Tests/DiskPulseTests/Fixtures/active-v1.json` for the «Сейчас пишут на диск» section (`-active`, `-active-hover`, `-active-expanded`, and inside `-panel`). Use it to check visuals without the menu bar. Don't commit those PNGs: they contain your real data.
 
 The app never calls file-removal APIs for cache cleanup. Manual previews are stored locally, valid for two minutes and consumed once. `configure --auto-deep on|off` changes the explicit deep preference under the same lock. `terminate --pid PID --identity TOKEN` is separate from cleanup. `DISKCARE_STATE_DIR` isolates test/snapshot state for both Swift and Python.

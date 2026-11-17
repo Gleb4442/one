@@ -297,6 +297,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let demo = await UpdateSnapshotDemo.controller()
             let demoDownloading = await UpdateSnapshotDemo.downloadingController()
             care.refreshAgentsNow()
+            // «Сейчас пишут на диск»: образец из DISKPULSE_ACTIVE_FIXTURE, иначе живой снимок движка.
+            care.loadActiveTasksNow()
             for dark in [false, true] {
                 let snapshotScheme: ColorScheme = dark ? .dark : .light
                 let snapshotSuffix = dark ? "-dark.png" : ".png"
@@ -413,6 +415,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             save(SessionsList(care: care, sample: sampleSessions, initialAgent: "antigravity", previewWholeConfirm: true)
                     .padding(16).frame(width: 440).background(Color.dpWindow).environment(\.colorScheme, .light),
                  path.replacingOccurrences(of: ".png", with: "-sessions-antigravity-confirm.png"))
+            // Раздел «Сейчас пишут на диск» отдельно: свёрнут, под курсором, развёрнут.
+            if let active = care.activeTasks, ActiveTasksLayout.shows(active) {
+                let hoverID = active.tasks.first { ActiveTasksLayout.primaryAction($0) == .pause }?.id
+                for dark in [false, true] {
+                    let scheme: ColorScheme = dark ? .dark : .light
+                    let suffix = dark ? "-dark.png" : ".png"
+                    for (name, expanded, hover) in [("active", false, nil as String?), ("active-hover", false, hoverID),
+                                                    ("active-expanded", true, nil)] {
+                        save(ActiveTasksSection(care: care, initiallyExpanded: expanded, previewHoverID: hover, previewUnclipped: expanded)
+                                .padding(.horizontal, 12).padding(.vertical, 14).frame(width: 440)
+                                .background(Color.dpSheet).environment(\.colorScheme, scheme),
+                             path.replacingOccurrences(of: ".png", with: "-\(name)" + suffix))
+                    }
+                }
+            }
             NSApp.terminate(nil)
         }
     }
