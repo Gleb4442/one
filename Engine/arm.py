@@ -2102,7 +2102,9 @@ def disk_pool_waits(cfg, order, snap, live, obs, now, adaptive):
             live_heads.add(pool)
         d = decide(cfg, t.get("class") or "default", snap, live, obs, cwd=t.get("cwd"),
                    now=now, adaptive_state=adaptive, pool=pool)
-        if d["decision"] == QUEUED:
+        # Admission fails open on an unavailable ps snapshot. Keep the disk
+        # protection for a head that could be admitted on that path.
+        if d["decision"] == QUEUED and obs is not None:
             waits[t["id"]] = pool_wait_reason(d, snap, obs)
         elif d["decision"] == REJECTED:
             waits[t["id"]] = "рабочая папка недоступна"

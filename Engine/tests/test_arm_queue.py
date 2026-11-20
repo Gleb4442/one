@@ -309,9 +309,12 @@ lease("cpu-in-use", need=0, pool="default")
 normal_snapshot = arm.snapshot
 arm.snapshot = lambda with_volumes=True: dict(normal_snapshot(with_volumes), mem={"pressure_level": 2})
 g = arm.disk_gate(c, install, waiting, {}, now)
+without_ps = arm.disk_gate(c, install, waiting, None, now)
 arm.snapshot = normal_snapshot
 check("memory-blocked heads in two pools hold no space for an install",
       g["light"] == "green" and g["ahead_need"] == 0)
+check("heads eligible under fail-open admission still hold disk when ps is unavailable",
+      without_ps["light"] == "red" and without_ps["ahead_need"] == 3 * GB)
 
 reset(free=11)
 c = cfg()
