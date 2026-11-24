@@ -4,6 +4,7 @@
 Песочница: своё состояние в $TMPDIR, свободное место и ps подменены, настоящие сборки и настоящий
 журнал не видны. Никаких сигналов и удалений вне песочницы.
 """
+import io
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import redirect_stderr, redirect_stdout
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 ENGINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -174,23 +176,29 @@ check("with a build running, the full floor applies again", held["light"] == "re
 # simulator held it); its 1.5 GB kept five builds red at 12.4 GB free with the compile pool empty.
 reset(free=12.4)
 c = cfg()
+c["pools"]["sim"]["limit"] = 1
 now = time.time()
 sim = dict(ticket("sim1", need=1.5, enq=now - 13000), **{"class": "sim", "pool": "sim", "label": "zsh"})
 arm._write_json(os.path.join(arm.QUEUE, "sim1.json"), sim)
 ticket("xb", need=4, enq=now - 12000)
 waiting = arm.tickets(now)
 g = arm.disk_gate(c, next(t for t in waiting if t["id"] == "xb"), waiting, {}, now)
-check("a head of unknown state is still held for (12.4 − 1.5 − 4 < floor 8)",
+check("a head with a free slot is held for (12.4 − 1.5 − 4 < floor 8)",
       g["light"] == "red" and g["ahead_need"] == int(1.5 * GB))
-for state in ("disk", "slot"):
-    arm._write_json(os.path.join(arm.QUEUE, "sim1.json"), dict(sim, wait_on=state))
+for occupied in (False, True):
+    stale_state = "disk" if occupied else "slot"
+    arm._write_json(os.path.join(arm.QUEUE, "sim1.json"), dict(sim, wait_on=stale_state))
     waiting = arm.tickets(now)
-    g = arm.disk_gate(c, next(t for t in waiting if t["id"] == "xb"), waiting, {}, now)
+    observed_before = arm.observed
+    obs = {"sim": [(999999, 600)]} if occupied else {}
+    arm.observed = lambda *_args: obs
+    g = arm.disk_gate(c, next(t for t in waiting if t["id"] == "xb"), waiting, obs, now)
     demand = arm.clear_demand(c, 9 * GB, now)
-    check(f"the evictor clears for the first waiter the disk holds back ({state})",
-          demand and demand["queue_id"] == ("q-sim1" if state == "disk" else "q-xb"))
-    if state == "disk":
-        check("a head the disk holds back keeps its reserve", g["light"] == "red")
+    arm.observed = observed_before
+    check(f"the evictor uses current pool capacity (occupied={occupied})",
+          demand and demand["queue_id"] == ("q-xb" if occupied else "q-sim1"))
+    if not occupied:
+        check("a head gets its disk protection back as soon as its slot opens", g["light"] == "red")
     else:
         check("a head that waits for its own slot holds no space: the build starts on the idle floor",
               g["light"] == "green" and g["ahead_need"] == 0 and g["ahead_on_slot"] == 1 and g["floor"] == 6 * GB)
@@ -223,6 +231,108 @@ if marked:
 waiter.join(5)
 arm.observed = saved_observed
 check("the cancelled sim waiter exits", not waiter.is_alive() and box.get("r", ("",))[0] == "cancelled")
+
+# Admission must use the current pool state, even before a waiter has had a
+# chance to update its last decision (or while it is parked and cannot update it).
+for parked in (False, True):
+    reset(free=11)
+    c = cfg()
+    c["pools"]["compile"].update(limit=1, max=1)
+    c["pools"]["sim"].update(limit=1, max=1)
+    arm._write_json(arm.CONFIG_FILE, c)
+    now = time.time()
+    sim = dict(ticket("live-sim", need=1.5, enq=now - 6405, parked=parked),
+               **{"class": "sim", "pool": "sim", "label": "zsh", "wait_on": "disk"})
+    arm._write_json(os.path.join(arm.QUEUE, sim["id"] + ".json"), sim)
+    sim2 = dict(ticket("later-sim", need=1.5, enq=now - 6000),
+                **{"class": "sim", "pool": "sim", "label": "zsh"})
+    arm._write_json(os.path.join(arm.QUEUE, sim2["id"] + ".json"), sim2)
+    observed_sim = arm.ObservedPools({"sim": [(999999, 7200)]}, labels={"999999": "launchd_sim"})
+    arm.observed = lambda managed=(), fresh=False: observed_sim
+    for tid, need in (("swift-test", 4.4), ("build-script", 3), ("last-build", 2.6)):
+        ticket(tid, need=need, enq=now - 5000)
+    xcode = ticket("xcode", need=4, enq=now - 5450, parked=True)
+    xcode["argv_hash"] = "test-xcode"
+    arm._write_json(os.path.join(arm.QUEUE, xcode["id"] + ".json"), xcode)
+    output = io.StringIO()
+    with redirect_stdout(output):
+        arm.main(["queue"])
+        arm.main(["why", sim["queue_id"]])
+    reason = "ждёт слота пула sim"
+    check("queue and why name the observed simulator even with a stale state",
+          output.getvalue().count(reason) >= 2 and output.getvalue().count("симулятор PID 999999") >= 2)
+    print(output.getvalue().replace(CWD, "~/repo").rstrip())
+    outcome, managed, decision, _ = arm.acquire(
+        c, "build", cwd=CWD, label="xcodebuild", max_wait=0,
+        retry_ticket=xcode["queue_id"], argv_hash=xcode["argv_hash"])
+    check(f"15.11: compile starts with an observed simulator and stale disk state (parked={parked})",
+          outcome == "granted")
+    print("   xcodebuild:", outcome, decision["reason"])
+    if managed:
+        managed.release()
+    arm.observed = saved_observed
+
+reset(free=7)
+c = cfg()
+c["pools"]["sim"].update(limit=1, max=1)
+arm._write_json(arm.CONFIG_FILE, c)
+arm.observed = lambda managed=(), fresh=False: observed_sim
+stderr = io.StringIO()
+before_refusal = time.time()
+with redirect_stderr(stderr):
+    rc = arm.run(["zsh", "-f", "-c", "exit 0"], cls="sim", cwd=CWD, max_wait=0, quiet=True)
+refusal = stderr.getvalue().strip()
+print("   run:", refusal)
+check("run refuses on the actual pool limit even below the disk floor",
+      rc == arm.EX_TEMPFAIL and reason in refusal and "красный свет" not in refusal)
+parked_sim = next(t for t in arm.tickets() if t["parked_until"])
+check("pool refusal parks for 15 minutes and wait-space reports the same blocker",
+      before_refusal + 900 <= parked_sim["parked_until"] <= time.time() + 900
+      and reason in arm.wait_space(CWD, timeout=0, ticket_id=parked_sim["queue_id"])["reason"])
+arm.observed = saved_observed
+free_box[0] = 20 * GB
+check("wait-space is ready when the simulator releases its slot",
+      arm.wait_space(CWD, timeout=0, ticket_id=parked_sim["queue_id"])["ready"])
+
+reset(free=11)
+c = cfg()
+now = time.time()
+for tid, pool in (("sim-first", "sim"), ("compile-second", "compile")):
+    t = dict(ticket(tid, need=1.5, enq=now - 60), pool=pool)
+    arm._write_json(os.path.join(arm.QUEUE, tid + ".json"), t)
+install = dict(ticket("install-last", need=2, enq=now), pool="install")
+arm._write_json(os.path.join(arm.QUEUE, install["id"] + ".json"), install)
+waiting = arm.tickets()
+g = arm.disk_gate(c, install, waiting, {}, now)
+check("disk protects the ready heads of both pools", g["light"] == "red" and g["ahead_need"] == 3 * GB)
+lease("cpu-in-use", need=0, pool="default")
+normal_snapshot = arm.snapshot
+arm.snapshot = lambda with_volumes=True: dict(normal_snapshot(with_volumes), mem={"pressure_level": 2})
+g = arm.disk_gate(c, install, waiting, {}, now)
+without_ps = arm.disk_gate(c, install, waiting, None, now)
+arm.snapshot = normal_snapshot
+check("memory-blocked heads in two pools hold no space for an install",
+      g["light"] == "green" and g["ahead_need"] == 0)
+check("heads eligible under fail-open admission still hold disk when ps is unavailable",
+      without_ps["light"] == "red" and without_ps["ahead_need"] == 3 * GB)
+
+reset(free=11)
+c = cfg()
+sim = dict(ticket("sim-ready", need=1.5, enq=time.time() - 60), pool="sim", **{"class": "sim"})
+arm._write_json(os.path.join(arm.QUEUE, sim["id"] + ".json"), sim)
+outcome, _, _, _ = arm.acquire(c, "build", cwd=CWD, label="xcodebuild", max_wait=0)
+check("FIFO protects the ready sim head from a later build", outcome == "timeout")
+outcome, managed, _, _ = arm.acquire(c, "build", cwd=CWD, label="xcodebuild", priority=10, max_wait=0)
+check("--priority 10 moves a managed build ahead of a ready sim head", outcome == "granted")
+if managed:
+    managed.release()
+
+reset(free=20)
+c = cfg()
+ticket("first-compile", enq=time.time() - 60)
+outcome, _, decision, _ = arm.acquire(c, "test", cwd=CWD, label="swift test", max_wait=0)
+check("same-pool FIFO still applies even with spare slots and disk",
+      outcome == "timeout" and "в пуле compile" in decision["reason"])
 
 
 # --- Прогноз ----------------------------------------------------------------------------------------
