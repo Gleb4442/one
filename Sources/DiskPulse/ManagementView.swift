@@ -81,7 +81,11 @@ struct ManagementView: View {
                 }
             }
             .id(selectedPage)
-            .transition(.opacity)
+            .transition(
+                reduceMotion
+                    ? .opacity
+                    : .opacity.combined(with: .scale(scale: 0.99, anchor: .top))
+            )
         }
         .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: selectedPage)
     }
