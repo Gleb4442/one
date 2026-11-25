@@ -142,11 +142,13 @@ public struct ContentView: View {
     @ObservedObject var care: DiskCareBridge
     var onClose: () -> Void = {}
     var isEmbedded = false
+    var showHeaderAndHero = true
     
     /// 0: Вкладки, 1: Приложения, 2: Кэши сборок, 3: Сессии агентов. nil — человек ещё не выбирал:
     /// открываем первый раздел, где есть что освободить на диске.
     @State private var pickedTab: Int? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var pendingAction: DestructiveAction? = nil
     /// Какая кнопка запустила очистку: блик бежит по ней, а не по соседней.
     @State private var deepRunning = false
@@ -154,24 +156,46 @@ public struct ContentView: View {
     @ObservedObject private var updates = UpdateController.shared
     @AppStorage("agents.dismissed") private var dismissedAgentsRaw = ""
     
-    public init(monitor: DiskMonitor, onClose: @escaping () -> Void = {}, initialTab: Int? = nil, isEmbedded: Bool = false) {
+    public init(monitor: DiskMonitor, onClose: @escaping () -> Void = {}, initialTab: Int? = nil,
+                isEmbedded: Bool = false, showHeaderAndHero: Bool = true) {
         self.monitor = monitor
         self.care = monitor.care
         self.onClose = onClose
         self.isEmbedded = isEmbedded
+        self.showHeaderAndHero = showHeaderAndHero
         self._pickedTab = State(initialValue: initialTab)
     }
     
+    private var hasModalOverlay: Bool {
+        !isEmbedded && (pendingAction != nil || care.spaceChecklistOpen)
+    }
+
     public var body: some View {
-        Group {
+        ZStack {
+            dashboard
+                .blur(radius: hasModalOverlay && !reduceTransparency ? 14 : 0)
+                .allowsHitTesting(!hasModalOverlay)
+
             if !isEmbedded, let action = pendingAction {
-                confirmationSheet(action)
+                ConfirmBackdrop(onDismiss: dismissAction) {
+                    confirmationSheet(action)
+                }
             } else if !isEmbedded && care.spaceChecklistOpen {
-                SpaceChecklistSheet(care: care, onClose: closeSpaceChecklist)
-            } else {
-                dashboard
+                ConfirmBackdrop(onDismiss: closeSpaceChecklist) {
+                    SpaceChecklistSheet(care: care, onClose: closeSpaceChecklist)
+                }
             }
         }
+        .background(
+            ZStack {
+                if !isEmbedded && PulseGlass.enabled {
+                    VisualEffectView(material: .popover, blendingMode: .behindWindow)
+                }
+                (isEmbedded ? Color.clear : Color.dpSheet.opacity(scheme == .dark ? 0.9 : 0.82))
+            }
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: hasModalOverlay)
         // Во встроенном виде окно подтверждения показывает окно приложения — поверх всей страницы.
         .preference(key: ConfirmOverlayKey.self, value: isEmbedded ? (
             pendingAction.map { action in
@@ -212,47 +236,53 @@ public struct ContentView: View {
 
     private var hasTopBanner: Bool {
         let dismissed = Set(dismissedAgentsRaw.split(separator: ",").map(String.init))
-        return updates.banner != nil || AgentsAdvice.next(care.agents, dismissed: dismissed) != nil
+        let hasUpdates = showHeaderAndHero && updates.banner != nil
+        return hasUpdates || AgentsAdvice.next(care.agents, dismissed: dismissed) != nil
     }
 
     private var dashboard: some View {
         VStack(spacing: 0) {
             if !isEmbedded {
                 topWindowBar
-                    .padding(.horizontal, 20)
-                    .padding(.top, 12)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 10)
             }
 
             // Обновление и агенты появляются, только когда есть что сказать.
             if hasTopBanner {
                 VStack(spacing: 8) {
-                    UpdateBanner()
+                    if showHeaderAndHero { UpdateBanner() }
                     AgentsBanner(care: care)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
-            storageHero
-                .padding(.horizontal, 20)
-                .padding(.top, isEmbedded ? 4 : 8)
+            if showHeaderAndHero {
+                storageHero
+                    .padding(.horizontal, 18)
+                    .padding(.top, isEmbedded ? 4 : 6)
+            }
 
             DiskCareCard(care: care, onAction: triggerAction, deepRunning: deepRunning,
                          onShowDiskSections: {
-                             pickedTab = autoTab == 1 ? 2 : autoTab
+                             withAnimation(PulseMotion.smooth(reduceMotion: reduceMotion)) {
+                                 pickedTab = autoTab == 1 ? 2 : autoTab
+                             }
                          })
-                .padding(.horizontal, 20)
-                .padding(.top, 12)
+                .padding(.horizontal, 18)
+                .padding(.top, showHeaderAndHero ? 10 : 6)
 
             Rectangle()
                 .fill(Color.primary.opacity(0.07))
                 .frame(height: 1)
-                .padding(.top, 12)
+                .padding(.top, 10)
 
             sectionTabs
                 .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 6)
+                .padding(.top, 8)
+                .padding(.bottom, 5)
 
             // Встроенный вид делит прокрутку со страницей.
             // В панели списки имеют стабильную высоту, исключая дёрганье окна при смене вкладок.
@@ -260,7 +290,7 @@ public struct ContentView: View {
                 if isEmbedded {
                     resourceRows
                 } else if selectedTab == 3 {
-                    SessionsList(care: care, pinnedHeight: Self.listHeight)
+                    SessionsList(care: care, pinnedHeight: Self.listHeight, showRefresh: false)
                         .frame(height: Self.listHeight)
                 } else {
                     ScrollView { resourceRows }
@@ -268,7 +298,10 @@ public struct ContentView: View {
                         .pulseSoftTopEdge()
                 }
             }
+            .id(selectedTab)
+            .transition(.opacity)
             .clipped()
+            .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: selectedTab)
 
             if let msg = monitor.statusMessage ?? care.lastMessage {
                 HStack(spacing: 7) {
@@ -281,26 +314,20 @@ public struct ContentView: View {
                     Spacer()
                 }
                 .help(msg)
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 18)
                 .padding(.top, 6)
+                .transition(.opacity)
             }
 
             footerSection
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 18)
                 .padding(.top, 6)
-                .padding(.bottom, isEmbedded ? 4 : 12)
+                .padding(.bottom, isEmbedded ? 4 : 10)
         }
         .frame(width: isEmbedded ? nil : 440)
         .frame(maxWidth: isEmbedded ? .infinity : nil)
-        .background(
-            ZStack {
-                if !isEmbedded && ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] == nil {
-                    VisualEffectView(material: .popover, blendingMode: .behindWindow)
-                }
-                (isEmbedded ? Color.clear : Color.dpSheet.opacity(scheme == .dark ? 0.9 : 0.82))
-            }
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .animation(PulseMotion.snappy(reduceMotion: reduceMotion), value: hasTopBanner)
+        .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: monitor.statusMessage ?? care.lastMessage)
     }
 
     /// Пока движок исполняет отмеченное, окно не закрывается: итог по каждой строке важнее.
@@ -309,7 +336,7 @@ public struct ContentView: View {
         withAnimation(sheetAnimation) { care.closeSpaceChecklist() }
     }
 
-    static let listHeight: CGFloat = 276
+    static let listHeight: CGFloat = 240
 
     private func dismissAction() {
         care.resetPlan()
@@ -440,10 +467,12 @@ public struct ContentView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(monitor.diskInfo.freeFormatted)
-                        .font(.system(size: 34, weight: .semibold, design: .rounded))
+                        .font(.system(size: 32, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .tracking(-0.5)
                         .foregroundColor(.primary)
+                        .contentTransition(.numericText())
+                        .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: monitor.diskInfo.freeFormatted)
                         .help(monitor.diskInfo.purgeableBytes > 0
                               ? L("+\(monitor.diskInfo.purgeableFormatted) может освободить macOS") + "\n"
                                 + L("Очищаемое место: macOS освобождает его сама, когда место нужно")
@@ -458,20 +487,8 @@ public struct ContentView: View {
             }
             .accessibilityElement(children: .combine)
 
-            GeometryReader { geo in
-                let used = CGFloat(min(1.0, max(0.0, monitor.diskInfo.usedPercentage)))
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.primary.opacity(0.08))
-                    Capsule()
-                        .fill(Color.dpInk.opacity(0.85))
-                        .frame(width: max(4, geo.size.width * used))
-                }
-            }
-            .frame(height: 4)
-            .padding(.top, 8)
-            .accessibilityHidden(true)
-            .padding(.top, 6)
-            .accessibilityHidden(true)
+            PulseProgressBar(value: monitor.diskInfo.usedPercentage, height: 4)
+                .padding(.top, 7)
 
             if reason != nil || trend != nil {
                 VStack(alignment: .leading, spacing: 2) {
@@ -595,7 +612,7 @@ public struct ContentView: View {
                         } label: {
                             Image(systemName: "xmark")
                         }
-                        .buttonStyle(PulseIconButtonStyle(size: 24))
+                        .buttonStyle(PulseIconButtonStyle(size: 22))
                         .pulseHelp(L("Закрыть вкладку"))
                     }
                     .pulseRow()
@@ -673,7 +690,7 @@ public struct ContentView: View {
                         
                         Spacer(minLength: 8)
                         
-                        HStack(spacing: 6) {
+                        HStack(spacing: 4) {
                             if !app.cachePaths.isEmpty {
                                 Button {
                                     if let first = app.cachePaths.first {
@@ -682,7 +699,7 @@ public struct ContentView: View {
                                 } label: {
                                     Image(systemName: "magnifyingglass")
                                 }
-                                .buttonStyle(PulseIconButtonStyle(size: 24))
+                                .buttonStyle(PulseIconButtonStyle(size: 22))
                                 .pulseHelp(L("Показать в Finder"))
                                 
                                 if app.cacheBytes > 5_000_000 && !monitor.supportedCachePaths(app.cachePaths).isEmpty {
@@ -691,7 +708,7 @@ public struct ContentView: View {
                                     } label: {
                                         Image(systemName: "trash")
                                     }
-                                    .buttonStyle(PulseIconButtonStyle(size: 24))
+                                    .buttonStyle(PulseIconButtonStyle(size: 22))
                                     .pulseHelp(L("Очистить кэш"))
                                 }
                             }
@@ -720,6 +737,8 @@ public struct ContentView: View {
             } else {
                 ForEach(monitor.devCaches) { item in
                     HStack(spacing: 10) {
+                        devIconView(item: item)
+
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.name)
                                 .font(.system(size: 12.5, weight: .medium))
@@ -734,22 +753,23 @@ public struct ContentView: View {
                         Text(item.sizeFormatted)
                             .help(L("Размер содержимого: ") + DiskCareBridge.bytes(item.logicalBytes ?? 0) + L("; оценка освобождения уточняется в плане"))
                             .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
                             .foregroundColor(.primary)
                         
-                        HStack(spacing: 6) {
+                        HStack(spacing: 4) {
                             Button {
                                 monitor.revealInFinder(path: item.path)
                             } label: {
                                 Image(systemName: "magnifyingglass")
                             }
-                            .buttonStyle(PulseIconButtonStyle(size: 24))
+                            .buttonStyle(PulseIconButtonStyle(size: 22))
                             .pulseHelp(L("Показать в Finder"))
                             
                             if item.isProtected {
                                 Image(systemName: "lock.fill")
-                                    .font(.system(size: 11))
+                                    .font(.system(size: 10.5))
                                     .foregroundColor(.secondary.opacity(0.7))
-                                    .frame(width: 24, height: 24)
+                                    .frame(width: 22, height: 22)
                                     .help(L("Защищён: общий склад пакетов живых сборок, снос = перекачка гигабайт"))
                             } else if item.cleanedByEngine || DiskScanner.isCleanableCache(item.path) || item.path == NSHomeDirectory() + "/.npm" {
                                 Button {
@@ -757,7 +777,7 @@ public struct ContentView: View {
                                 } label: {
                                     Image(systemName: "trash")
                                 }
-                                .buttonStyle(PulseIconButtonStyle(size: 24))
+                                .buttonStyle(PulseIconButtonStyle(size: 22))
                                 .disabled(item.cleanedByEngine && care.isBusy)
                                 .pulseHelp(item.cleanedByEngine ? L("Убрать мусор сборок через автоуборку") : L("Очистить кэш"))
                             }
@@ -771,6 +791,19 @@ public struct ContentView: View {
     
     // MARK: - Helpers
     @ViewBuilder
+    private func devIconView(item: DeveloperCacheItem) -> some View {
+        let icon: String = item.isProtected ? "lock.shield" : item.cleanedByEngine ? "hammer" : "shippingbox"
+        ZStack {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.primary.opacity(0.06))
+                .frame(width: 24, height: 24)
+            Image(systemName: icon)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(.secondary)
+        }
+    }
+
+    @ViewBuilder
     private func tabIconView(tab: WebTabItem) -> some View {
         if let appUrl = NSWorkspace.shared.urlForApplication(withBundleIdentifier: tab.browserBundleId) {
             let icon = NSWorkspace.shared.icon(forFile: appUrl.path)
@@ -778,8 +811,8 @@ public struct ContentView: View {
                 .resizable()
                 .interpolation(.high)
                 .scaledToFit()
-                .frame(width: 28, height: 28)
-                .shadow(color: .black.opacity(0.1), radius: 1, y: 1)
+                .frame(width: 24, height: 24)
+                .shadow(color: .black.opacity(0.08), radius: 1, y: 1)
         } else if let runningApp = NSWorkspace.shared.runningApplications.first(where: {
             $0.bundleIdentifier == tab.browserBundleId || $0.localizedName?.lowercased() == tab.browserName.lowercased()
         }), let icon = runningApp.icon {
@@ -787,13 +820,13 @@ public struct ContentView: View {
                 .resizable()
                 .interpolation(.high)
                 .scaledToFit()
-                .frame(width: 28, height: 28)
-                .shadow(color: .black.opacity(0.1), radius: 1, y: 1)
+                .frame(width: 24, height: 24)
+                .shadow(color: .black.opacity(0.08), radius: 1, y: 1)
         } else {
             Image(systemName: "safari")
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundColor(.secondary)
-                .frame(width: 28, height: 28)
+                .frame(width: 24, height: 24)
                 .background(Color.dpRaised)
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
@@ -807,46 +840,56 @@ public struct ContentView: View {
                 .resizable()
                 .interpolation(.high)
                 .scaledToFit()
-                .frame(width: 28, height: 28)
-                .shadow(color: .black.opacity(0.1), radius: 1, y: 1)
+                .frame(width: 24, height: 24)
+                .shadow(color: .black.opacity(0.08), radius: 1, y: 1)
         } else if let appUrl = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleId) {
             let icon = NSWorkspace.shared.icon(forFile: appUrl.path)
             Image(nsImage: icon)
                 .resizable()
                 .interpolation(.high)
                 .scaledToFit()
-                .frame(width: 28, height: 28)
-                .shadow(color: .black.opacity(0.1), radius: 1, y: 1)
+                .frame(width: 24, height: 24)
+                .shadow(color: .black.opacity(0.08), radius: 1, y: 1)
         } else {
             Image(systemName: "app.fill")
                 .resizable()
                 .scaledToFit()
-                .frame(width: 28, height: 28)
+                .frame(width: 24, height: 24)
                 .foregroundColor(.secondary)
         }
     }
     
     // MARK: - 7. Подвал: обновить слева, выход справа — мелко и тихо
     private var footerSection: some View {
-        HStack(spacing: 12) {
-            if selectedTab == 3 {
-                // У сессий своя кнопка «проверить заново» над списком.
-                EmptyView()
-            } else if monitor.isScanning {
-                Text(L("Обновление…"))
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .pulseShimmer(!((selectedTab == 0 && monitor.webTabs.isEmpty)
-                        || (selectedTab == 1 && monitor.apps.isEmpty)))
+        let isRefreshing = selectedTab == 3 ? care.isScanningSessions : monitor.isScanning
+        let usesEmptyShimmer = (selectedTab == 0 && monitor.webTabs.isEmpty)
+            || (selectedTab == 1 && monitor.apps.isEmpty)
+            || (selectedTab == 3 && (care.sessions?.shown.isEmpty ?? true))
+
+        return HStack(spacing: 12) {
+            if isRefreshing {
+                HStack(spacing: 5) {
+                    PulseRefreshIcon(spinning: true)
+                    Text(L("Обновление…"))
+                        .pulseShimmer(!usesEmptyShimmer)
+                }
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .transition(.opacity)
             } else {
                 Button {
-                    monitor.refreshFullScan()
+                    if selectedTab == 3 {
+                        care.scanSessions()
+                    } else {
+                        monitor.refreshFullScan()
+                    }
                 } label: {
                     Label(L("Обновить"), systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
+                .transition(.opacity)
             }
 
             Spacer()
@@ -859,25 +902,7 @@ public struct ContentView: View {
             }
         }
         .frame(minHeight: 18)
-    }
-}
-
-// MARK: - Visual Effect View
-struct VisualEffectView: NSViewRepresentable {
-    let material: NSVisualEffectView.Material
-    let blendingMode: NSVisualEffectView.BlendingMode
-
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let visualEffectView = NSVisualEffectView()
-        visualEffectView.material = material
-        visualEffectView.blendingMode = blendingMode
-        visualEffectView.state = .active
-        return visualEffectView
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blendingMode
+        .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: isRefreshing)
     }
 }
 

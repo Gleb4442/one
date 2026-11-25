@@ -13,13 +13,13 @@ struct ManagementView: View {
     }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorScheme) private var scheme
     @State private var confirmShown = false
 
     var body: some View {
         LocalizedRoot {
             content
                 .blur(radius: confirmShown && !reduceTransparency ? 18 : 0)
+                .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: confirmShown)
                 .onPreferenceChange(ConfirmShownKey.self) { confirmShown = $0 }
                 .overlayPreferenceValue(ConfirmOverlayKey.self) { item in
                     ZStack {
@@ -33,71 +33,61 @@ struct ManagementView: View {
     }
 
     private var content: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 16) {
                 Text(L("Управление диском"))
-                    .font(.system(size: 22, weight: .semibold))
+                    .font(.system(size: 20, weight: .semibold))
                 Spacer(minLength: 12)
                 PulseSegmented(items: [
                     .init(id: 0, title: L("Обзор диска")),
                     .init(id: 2, title: L("Очистка")),
                     .init(id: 1, title: L("Настройки")),
-                ], selection: $selectedPage, height: 30, fontSize: 12.5)
-                .frame(width: 360)
+                ], selection: $selectedPage, height: 28, fontSize: 12)
+                .frame(width: 340)
             }
 
             if ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] != nil {
+                pageBody
+            } else {
+                ScrollView {
+                    pageBody
+                }
+                .scrollIndicators(.never)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 20)
+        .padding(.top, PulseGlass.enabled ? 8 : 20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(PulseWindowGlass().ignoresSafeArea())
+        .background(ManagementWindowAppearance())
+    }
+
+    private var pageBody: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            UpdateBanner()
+            Group {
                 switch selectedPage {
                 case 2:
-                    ContentView(monitor: monitor, onClose: { selectedPage = 0 }, isEmbedded: true)
+                    ContentView(monitor: monitor, onClose: { selectedPage = 0 }, isEmbedded: true, showHeaderAndHero: false)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                        .pulseSurface(radius: 18)
+                        .padding(.vertical, 8)
+                        .pulseSurface(radius: 16)
                 case 1:
                     SettingsView(care: monitor.care, standalone: false)
                         .frame(maxWidth: .infinity)
                 default:
                     overview
                 }
-            } else {
-                ScrollView {
-                    switch selectedPage {
-                    case 2:
-                        ContentView(monitor: monitor, onClose: { selectedPage = 0 }, isEmbedded: true)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .pulseSurface(radius: 18)
-                    case 1:
-                        SettingsView(care: monitor.care, standalone: false)
-                            .frame(maxWidth: .infinity)
-                    default:
-                        overview
-                    }
-                }
-                .scrollIndicators(.never)
             }
+            .id(selectedPage)
+            .transition(.opacity)
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(windowGlass.ignoresSafeArea())
-        .background(ManagementWindowAppearance())
-    }
-
-    /// Окно как панель: стекло рабочего стола под лёгким оттенком.
-    private var windowGlass: some View {
-        ZStack {
-            if !reduceTransparency && ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] == nil {
-                VisualEffectView(material: .underWindowBackground, blendingMode: .behindWindow)
-                Color.dpWindow.opacity(scheme == .dark ? 0.55 : 0.5)
-            } else {
-                Color.dpWindow
-            }
-        }
+        .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: selectedPage)
     }
 
     private var overview: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            UpdateBanner()
+        VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 20) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -109,10 +99,11 @@ struct ManagementView: View {
                         StatusChip(text: state.title, attention: state.tone == .attention)
                     }
                     Text(monitor.diskInfo.freeFormatted)
-                        .font(.system(size: 36, weight: .semibold, design: .rounded))
+                        .font(.system(size: 34, weight: .semibold, design: .rounded))
                         .monospacedDigit()
-                    ProgressView(value: monitor.diskInfo.usedPercentage)
-                        .tint(.dpInk)
+                        .contentTransition(.numericText())
+                        .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: monitor.diskInfo.freeFormatted)
+                    PulseProgressBar(value: monitor.diskInfo.usedPercentage, height: 5)
                     Text(L("Занято \(monitor.diskInfo.usedFormatted) из \(monitor.diskInfo.totalFormatted)"))
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                     if let trend = EnginePresentation.trend(monitor.care.status) {
@@ -120,7 +111,7 @@ struct ManagementView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
                     Label { Text(L("Очистка")) } icon: { PulseSparkles(size: 18) }
                         .font(.system(size: 14, weight: .semibold))
                     if let reason = EnginePresentation.reason(monitor.care.status) {
@@ -132,19 +123,19 @@ struct ManagementView: View {
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Button(L("Перейти к очистке")) {
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { selectedPage = 2 }
+                        withAnimation(PulseMotion.smooth(reduceMotion: reduceMotion)) { selectedPage = 2 }
                     }
                     .buttonStyle(PulseButtonStyle(prominent: true, height: 30, expand: false))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(20)
+            .padding(18)
             .pulseSurface()
 
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text(L("Последние чистки"))
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 14.5, weight: .semibold))
                     Spacer()
                     Button {
                         monitor.refreshQuickStats()
@@ -183,7 +174,7 @@ struct ManagementView: View {
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
             }
-            .padding(20)
+            .padding(18)
             .pulseSurface()
             Label(L("Все данные обрабатываются на этом Mac"), systemImage: "lock.shield")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -193,8 +184,7 @@ struct ManagementView: View {
 
 }
 
-/// Keep macOS window controls and title-bar dragging, with the app's own surface
-/// extending behind them. Content still respects the title bar's safe area.
+/// Системные кнопки окна с единым тулбаром (Liquid Glass на macOS 26+) поверх стекла окна.
 private struct ManagementWindowAppearance: NSViewRepresentable {
     func makeNSView(context: Context) -> WindowSurface { WindowSurface() }
     func updateNSView(_ nsView: WindowSurface, context: Context) {}
@@ -204,12 +194,15 @@ private struct ManagementWindowAppearance: NSViewRepresentable {
             super.viewDidMoveToWindow()
             guard let window else { return }
             window.styleMask.insert(.fullSizeContentView)
+            if window.toolbar == nil {
+                let toolbar = NSToolbar(identifier: "DiskPulse.ManagementToolbar")
+                toolbar.showsBaselineSeparator = false
+                window.toolbar = toolbar
+            }
+            window.toolbarStyle = .unified
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
-            // Стекло под окном: фон рисует ManagementView (или сплошной цвет при «Уменьшить прозрачность»).
-            window.isOpaque = false
-            window.backgroundColor = .clear
         }
     }
 }

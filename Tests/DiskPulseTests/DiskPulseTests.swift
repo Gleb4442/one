@@ -262,7 +262,7 @@ import Testing
     let panel = FloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 610))
     #expect(!panel.styleMask.contains(.titled))
     #expect(!panel.styleMask.contains(.resizable))
-    #expect(!panel.hasShadow)
+    #expect(panel.hasShadow)
     #expect(!panel.isOpaque)
     #expect(panel.backgroundColor == .clear)
     #expect(panel.canBecomeKey)

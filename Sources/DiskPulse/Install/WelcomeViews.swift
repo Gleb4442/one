@@ -51,6 +51,7 @@ final class MoveToApplicationsController: ObservableObject {
 
 struct MoveToApplicationsView: View {
     @ObservedObject var controller: MoveToApplicationsController
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -69,13 +70,14 @@ struct MoveToApplicationsView: View {
             if let failure = controller.failure {
                 Text(failure).font(.system(size: 11)).foregroundColor(.dpSignal)
                     .fixedSize(horizontal: false, vertical: true)
+                    .transition(.opacity)
             }
             HStack(spacing: 8) {
                 Button(L("Не сейчас")) { controller.decline() }
                     .buttonStyle(PulseButtonStyle(prominent: false, height: 30, expand: false))
                     .disabled(controller.working)
                 Spacer()
-                if controller.working { ProgressView().controlSize(.small) }
+                if controller.working { PulseActivityIndicator(size: 16) }
                 Button(L("Переместить и открыть")) { controller.move() }
                     .buttonStyle(PulseButtonStyle(prominent: true, height: 30, expand: false))
                     .keyboardShortcut(.defaultAction)
@@ -84,7 +86,8 @@ struct MoveToApplicationsView: View {
         }
         .padding(24)
         .frame(width: 440)
-        .background(Color.dpWindow)
+        .background(PulseWindowGlass().ignoresSafeArea())
+        .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: controller.failure)
     }
 }
 
@@ -95,11 +98,13 @@ struct WelcomeView: View {
     var onFinish: () -> Void = {}
 
     @State private var step: Int
+    @State private var movingForward = true
     @State private var autoClean = true
     @State private var notify = true
     @State private var checkUpdates = true
     @State private var openAtLogin = true
     @State private var pythonReady = SystemReadiness.pythonAvailable()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let stableLocation = !AppLocation.isTemporary(Bundle.main.bundleURL)
 
     init(care: DiskCareBridge, updates: UpdateController = .shared, initialStep: Int = 0, onFinish: @escaping () -> Void = {}) {
@@ -118,8 +123,14 @@ struct WelcomeView: View {
                 default: done
                 }
             }
+            .id(step)
             .frame(maxWidth: .infinity, alignment: .topLeading)
-            .transition(.opacity)
+            .transition(reduceMotion
+                        ? .opacity
+                        : .asymmetric(
+                            insertion: .move(edge: movingForward ? .trailing : .leading).combined(with: .opacity),
+                            removal: .move(edge: movingForward ? .leading : .trailing).combined(with: .opacity)
+                        ))
 
             HStack(spacing: 6) {
                 ForEach(0..<3, id: \.self) { index in
@@ -128,8 +139,11 @@ struct WelcomeView: View {
                 }
                 Spacer()
                 if step > 0 && step < 2 {
-                    Button(L("Назад")) { withAnimation { step -= 1 } }
-                        .buttonStyle(PulseButtonStyle(prominent: false, height: 30, expand: false))
+                    Button(L("Назад")) {
+                        movingForward = false
+                        withAnimation(PulseMotion.snappy(reduceMotion: reduceMotion)) { step -= 1 }
+                    }
+                    .buttonStyle(PulseButtonStyle(prominent: false, height: 30, expand: false))
                 }
                 Button(step == 2 ? L("Открыть DiskPulse") : L("Дальше")) { advance() }
                     .buttonStyle(PulseButtonStyle(prominent: true, height: 30, expand: false))
@@ -137,8 +151,10 @@ struct WelcomeView: View {
             }
         }
         .padding(28)
-        .frame(width: 560)
-        .background(Color.dpWindow)
+        .frame(width: 540)
+        .clipped()
+        .background(PulseWindowGlass().ignoresSafeArea())
+        .animation(PulseMotion.snappy(reduceMotion: reduceMotion), value: step)
     }
 
     private var appIcon: NSImage {
@@ -270,15 +286,16 @@ struct WelcomeView: View {
     }
 
     private func advance() {
+        movingForward = true
         switch step {
         case 1:
             applySettings()
-            withAnimation { step = 2 }
+            withAnimation(PulseMotion.snappy(reduceMotion: reduceMotion)) { step = 2 }
         case 2:
             FirstRun.completeWelcome()
             onFinish()
         default:
-            withAnimation { step += 1 }
+            withAnimation(PulseMotion.snappy(reduceMotion: reduceMotion)) { step += 1 }
         }
     }
 

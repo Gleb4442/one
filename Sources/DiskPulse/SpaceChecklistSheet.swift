@@ -9,27 +9,45 @@ struct SpaceChecklistSheet: View {
     var onClose: () -> Void
     var framed = true
     @State private var picked: Set<String> = []
+    @State private var hoveredID: String? = nil
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var phaseKey: String {
+        if care.isApplyingSpace { return "applying" }
+        if care.isLoadingSpace && care.spaceOptions == nil && care.spaceError == nil { return "searching" }
+        if care.spaceReport != nil { return "report" }
+        if let options = care.spaceOptions { return options.items.isEmpty ? "empty" : "options" }
+        if care.spaceError != nil { return "error" }
+        return "searching"
+    }
 
     var body: some View {
         Group {
             if care.isApplyingSpace {
                 applyingView
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
             } else if care.isLoadingSpace && care.spaceOptions == nil && care.spaceError == nil {
                 searchingView
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
             } else if let report = care.spaceReport {
                 reportView(report)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
             } else if let options = care.spaceOptions {
                 if options.items.isEmpty {
                     emptyOptionsView(options)
+                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
                 } else {
                     optionsView(options)
+                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
                 }
             } else if let error = care.spaceError {
                 errorView(error)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
             } else {
                 searchingView
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
         }
         .padding(16)
@@ -39,46 +57,58 @@ struct SpaceChecklistSheet: View {
                 .fill(framed ? Color.dpSheet : Color.dpSurface)
         )
         .shadow(color: Color.black.opacity(framed ? (scheme == .dark ? 0.35 : 0.12) : 0), radius: 14, y: 4)
+        .animation(PulseMotion.snappy(reduceMotion: reduceMotion), value: phaseKey)
         .onAppear { picked = []; care.loadSpaceOptions() }   // список живёт 10 мин — всегда свежий
         .onChange(of: care.spaceOptions) { _, _ in picked = [] }
     }
 
-    private var sheetWidth: CGFloat {
-        if care.isApplyingSpace || (care.isLoadingSpace && care.spaceOptions == nil)
-            || care.spaceOptions?.items.isEmpty == true || (care.spaceError != nil && care.spaceOptions == nil) {
-            return 360
-        }
-        return 400
-    }
+    private var sheetWidth: CGFloat { 400 }
 
     private var searchingView: some View {
-        HStack(spacing: 10) {
-            PulseActivityIndicator(size: 20)
-            Text(L("Ищу, что можно освободить…"))
-                .font(.system(size: 12.5, weight: .semibold))
-                .pulseShimmer(true)
-            Spacer(minLength: 6)
-            Button(L("Отмена"), action: onClose)
-                .buttonStyle(PulseButtonStyle(prominent: false, height: 28, expand: false))
-                .keyboardShortcut(.cancelAction)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.primary.opacity(0.055))
+                        .frame(width: 36, height: 36)
+                    PulseActivityIndicator(size: 20)
+                }
+                Text(L("Ищу, что можно освободить…"))
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer(minLength: 4)
+            }
+            PulseSweepBar(height: 3)
+            HStack {
+                Spacer()
+                Button(L("Отмена"), action: onClose)
+                    .buttonStyle(PulseButtonStyle(prominent: false, height: 28, expand: false))
+                    .keyboardShortcut(.cancelAction)
+            }
         }
     }
 
     private var applyingView: some View {
-        HStack(spacing: 10) {
-            PulseActivityIndicator(size: 20)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(L("Проверяю ещё раз и освобождаю…"))
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .pulseShimmer(true)
-                if pickedBytes > 0 {
-                    Text(DecisionCard.size(pickedBytes))
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                        .monospacedDigit()
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.primary.opacity(0.055))
+                        .frame(width: 36, height: 36)
+                    PulseActivityIndicator(size: 20)
                 }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L("Проверяю ещё раз и освобождаю…"))
+                        .font(.system(size: 13, weight: .semibold))
+                    if pickedBytes > 0 {
+                        Text(DecisionCard.size(pickedBytes))
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            PulseSweepBar(height: 3)
         }
     }
 
@@ -133,7 +163,7 @@ struct SpaceChecklistSheet: View {
                     .font(.system(size: 14.5, weight: .semibold))
                 Spacer(minLength: 0)
             }
-            PulseCappedScroll(height: 300) { results(report) }
+            PulseCappedScroll(height: 260) { results(report) }
             if let error = care.spaceError {
                 Text(localizedDiagnostic(error))
                     .font(.system(size: 11))
@@ -190,13 +220,13 @@ struct SpaceChecklistSheet: View {
             }
             Spacer(minLength: 0)
             if care.isLoadingSpace {
-                ProgressView().controlSize(.mini)
+                PulseActivityIndicator(size: 16)
             }
         }
     }
 
     private func list(_ options: SpaceOptions) -> some View {
-        PulseCappedScroll(height: 320) {
+        PulseCappedScroll(height: 280) {
             VStack(alignment: .leading, spacing: 6) {
                 group(L("Потребуется пересборка или загрузка"), icon: "arrow.clockwise",
                       items: options.items.filter { ["rebuild", "redownload"].contains($0.safety) })
@@ -236,13 +266,16 @@ struct SpaceChecklistSheet: View {
 
     private func row(_ item: SpaceOptions.Item) -> some View {
         let on = picked.contains(item.id)
+        let hovered = hoveredID == item.id
         return Button {
-            if on { picked.remove(item.id) } else { picked.insert(item.id) }
+            withAnimation(PulseMotion.snappy(reduceMotion: reduceMotion)) {
+                if on { picked.remove(item.id) } else { picked.insert(item.id) }
+            }
         } label: {
             HStack(alignment: .top, spacing: 9) {
                 Image(systemName: on ? "checkmark.square.fill" : "square")
                     .font(.system(size: 14))
-                    .foregroundColor(on ? .primary : .secondary)
+                    .foregroundColor(on ? .dpInk : .secondary)
                     .padding(.top, 1)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -258,6 +291,7 @@ struct SpaceChecklistSheet: View {
                             Text(DecisionCard.size(item.bytes))
                                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                                 .foregroundColor(.primary)
+                                .monospacedDigit()
                         }
                     }
                     Text(item.explain)
@@ -272,11 +306,14 @@ struct SpaceChecklistSheet: View {
             }
             .padding(9)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.dpRaised.opacity(on ? 0.85 : 0.5))
+            .background(Color.dpRaised.opacity(on ? 0.9 : hovered ? 0.68 : 0.48))
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .animation(PulseMotion.hover(reduceMotion: reduceMotion), value: hovered)
+            .animation(PulseMotion.hover(reduceMotion: reduceMotion), value: on)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { isHovered in hoveredID = isHovered ? item.id : (hoveredID == item.id ? nil : hoveredID) }
         .accessibilityAddTraits(on ? .isSelected : [])
         .disabled(care.isApplyingSpace || care.isLoadingSpace)
     }
@@ -322,14 +359,18 @@ struct SpaceChecklistSheet: View {
             Button(L("Отмена"), action: onClose)
                 .buttonStyle(PulseButtonStyle(prominent: false, height: 30, expand: false))
                 .keyboardShortcut(.cancelAction)
-            Button(pickedBytes > 0
-                   ? L("Освободить выбранное (\(DecisionCard.size(pickedBytes)))")
-                   : L("Освободить выбранное")) {
+            Button {
                 care.applySpace(ids: (care.spaceOptions?.items ?? []).map(\.id).filter { picked.contains($0) })
+            } label: {
+                Text(pickedBytes > 0
+                     ? L("Освободить выбранное (\(DecisionCard.size(pickedBytes)))")
+                     : L("Освободить выбранное"))
+                    .contentTransition(.numericText())
             }
             .buttonStyle(PulseButtonStyle(prominent: true, height: 30, expand: true))
             .keyboardShortcut(.defaultAction)
             .disabled(picked.isEmpty || care.isLoadingSpace)
+            .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: pickedBytes)
         }
     }
 

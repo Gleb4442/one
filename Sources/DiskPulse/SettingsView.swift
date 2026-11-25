@@ -37,10 +37,10 @@ struct SettingsView: View {
 
             footer
         }
-        .padding(standalone ? 24 : 0)
-        .frame(width: standalone ? 660 : nil)
+        .padding(standalone ? 20 : 0)
+        .frame(width: standalone ? 640 : nil)
         .frame(maxWidth: standalone ? nil : .infinity, alignment: .topLeading)
-        .background(standalone ? Color.dpWindow : Color.clear)
+        .background(standalone ? AnyView(PulseWindowGlass()) : AnyView(Color.clear))
         .onAppear {
             care.refresh()
             openAtLogin = LoginItem.isEnabled
@@ -74,9 +74,22 @@ struct SettingsView: View {
             row(L("Сборки"), L("Сообщать, когда можно продолжить"),
                 Binding(get: { care.status?.auto.notify_build_ready ?? false },
                         set: { care.setBuildReadyNotifications($0) }))
-            Button(L("Разрешить уведомления в macOS")) {
-                PulseNotificationManager.shared.requestPermission()
+            divider
+            HStack {
+                Button {
+                    PulseNotificationManager.shared.requestPermission()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(L("Разрешить уведомления в macOS"))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .accessibilityHidden(true)
+                    }
+                }
+                .buttonStyle(PulseLinkStyle())
+                Spacer()
             }
+            .padding(.vertical, 8)
 
         }
     }

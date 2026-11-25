@@ -11,9 +11,11 @@ struct DiskCareCard: View {
     /// Открыть разделы панели, где видно, что занимает диск (сессии, сборки).
     var onShowDiskSections: (() -> Void)? = nil
     @State private var showDetails = false
+    @State private var crisisExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             if care.engineMissing {
                 Label(L("Движок автоуборки не найден — переустанови DiskPulse через ./install.sh"),
                       systemImage: "exclamationmark.triangle.fill")
@@ -21,18 +23,41 @@ struct DiskCareCard: View {
                     .foregroundColor(.dpSignal)
             } else {
                 crisisBlock
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 if care.decisions.contains(where: \.isFresh) {
                     Button(L("Открыть решения")) {
                         NotificationCenter.default.post(name: Notification.Name("DiskPulse.openDecisions"), object: nil)
                     }
                     .buttonStyle(PulseLinkStyle())
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
                 buttons
-                caption
+                if care.isBusy {
+                    cleaningProgress
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                } else {
+                    caption
+                        .transition(.opacity)
+                }
                 notice
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .animation(PulseMotion.snappy(reduceMotion: reduceMotion), value: care.status?.crisis_explain != nil)
+        .animation(PulseMotion.snappy(reduceMotion: reduceMotion), value: care.decisions.contains(where: \.isFresh))
+        .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: currentNoticeKey)
+        .animation(PulseMotion.snappy(reduceMotion: reduceMotion), value: care.isBusy)
+    }
+
+    private var currentNoticeKey: String {
+        switch currentNotice {
+        case .memory: return "memory"
+        case .nothingFound(let n): return "nothing-\(n)"
+        case .orphans(let n): return "orphans-\(n)"
+        case .advice(let s): return "advice-\(s)"
+        case nil: return ""
+        }
     }
 
     // MARK: - Части
@@ -66,46 +91,86 @@ struct DiskCareCard: View {
         return L("Последняя: \(Self.time(c.ts)), \(Self.trigger(c.trigger))") + " — " + EnginePresentation.cleanResult(c)
     }
 
-    /// Место кончается: сводка движка (сколько, как быстро, кто пишет, своп, что уже сделано)
-    /// и что стоит на паузе. Кнопки паузы приходят панелью решений; здесь только объяснение.
-    /// Текст движка — по-русски.
+    /// Место кончается: одна компактная строка с кнопкой «Что удалить…» справа;
+    /// подробности раскрываются по клику, чтобы блок не раздувал окно.
     @ViewBuilder
     private var crisisBlock: some View {
         let crisis = care.status?.crisis_explain
         let paused = (care.status?.throttle?.paused ?? []).compactMap(\.text)
-        if crisis != nil || !paused.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(L("МЕСТО КОНЧАЕТСЯ"))
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .tracking(0.6)
-                    .foregroundColor(.dpSignal)
-                if let crisis {
-                    ForEach(Array(crisis.lines.enumerated()), id: \.offset) { index, line in
-                        Text(line)
-                            .font(.system(size: index == 0 ? 11 : 10.5, weight: index == 0 ? .semibold : .regular))
-                            .foregroundColor(index == 0 ? .primary : .secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+        let lines = crisis?.lines ?? paused
+        if !lines.isEmpty || crisis != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 7) {
+                    Circle()
+                        .fill(Color.dpSignal)
+                        .frame(width: 5, height: 5)
+                    Text(Self.compactNumbers(lines.first ?? L("Место на диске заканчивается")))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.primary.opacity(0.9))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    if lines.count > 1 {
+                        Button {
+                            withAnimation(PulseMotion.snappy(reduceMotion: reduceMotion)) {
+                                crisisExpanded.toggle()
+                            }
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .rotationEffect(.degrees(crisisExpanded ? 180 : 0))
+                        }
+                        .buttonStyle(PulseIconButtonStyle(size: 20))
+                        .pulseHelp(crisisExpanded ? L("Свернуть") : L("Подробнее"))
                     }
-                } else {
-                    ForEach(Array(paused.enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    Button(L("Что удалить…")) { care.spaceChecklistOpen = true }
+                        .buttonStyle(PulseButtonStyle(prominent: false, height: 22, expand: false))
+                        .fixedSize()
+                        .disabled(care.isApplyingSpace)
                 }
-                Button(L("Что удалить…")) { care.spaceChecklistOpen = true }
-                    .buttonStyle(PulseButtonStyle(prominent: false, height: 26, expand: false))
-                    .padding(.top, 2)
-                    .disabled(care.isApplyingSpace)
+
+                if crisisExpanded && lines.count > 1 {
+                    PulseCappedScroll(height: 100) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                                Text(Self.compactNumbers(line))
+                                    .font(.system(size: index == 0 ? 11 : 10.5, weight: index == 0 ? .medium : .regular))
+                                    .foregroundColor(index == 0 ? .primary : .secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .transition(.opacity)
+                }
             }
             .textSelection(.enabled)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.dpRaised.opacity(0.6))
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.dpSignal.opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(Color.dpSignal.opacity(0.16), lineWidth: 1)
+            )
+            .animation(PulseMotion.snappy(reduceMotion: reduceMotion), value: crisisExpanded)
         }
+    }
+
+    private var cleaningProgress: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            PulseSweepBar(height: 2.5)
+            Text(L("Идёт очистка…"))
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+        }
+    }
+
+    /// Убирает лишние знаки после запятой в строках вроде «11.9321 ГБ» → «11.9 ГБ».
+    private static func compactNumbers(_ text: String) -> String {
+        text.replacingOccurrences(of: #"(\d+[.,]\d)\d+"#, with: "$1", options: .regularExpression)
     }
 
     /// «Память: …» — уровень, своп и кто ест больше всех. Вопросы о закрытии
@@ -222,21 +287,37 @@ struct DiskCareCard: View {
     }
 
     private var buttons: some View {
-        HStack(spacing: 8) {
+        let cleaningSafe = care.isBusy && !deepRunning
+        let cleaningDeep = care.isBusy && deepRunning
+        return HStack(spacing: 8) {
             Button {
                 onAction(.cleanAll)
             } label: {
-                Text(care.isBusy && !deepRunning ? L("Чищу…") : L("Почистить"))
-                    .frame(minWidth: 84)
+                HStack(spacing: 6) {
+                    if cleaningSafe {
+                        PulseActivityIndicator(size: 13, tint: .dpOnInk)
+                    }
+                    Text(cleaningSafe ? L("Чищу…") : L("Почистить"))
+                }
+                .frame(minWidth: 84)
             }
-            .buttonStyle(PulseButtonStyle(prominent: true, height: 30, expand: false, busy: care.isBusy && !deepRunning))
+            .buttonStyle(PulseButtonStyle(prominent: true, height: 30, expand: false, busy: cleaningSafe))
             .disabled(care.isBusy)
             .help(L("Только мусор по белому списку — пересоздаётся сам"))
 
-            Button(care.isBusy && deepRunning ? L("Чищу…") : L("Глубже…")) { onAction(.cleanDeep) }
-                .buttonStyle(PulseButtonStyle(prominent: false, height: 30, expand: false, busy: care.isBusy && deepRunning))
-                .disabled(care.isBusy)
-                .help(L("Ещё сборки неактивных воркtree и симуляторы завершённых задач"))
+            Button {
+                onAction(.cleanDeep)
+            } label: {
+                HStack(spacing: 6) {
+                    if cleaningDeep {
+                        PulseActivityIndicator(size: 13, tint: .dpInk)
+                    }
+                    Text(cleaningDeep ? L("Чищу…") : L("Глубже…"))
+                }
+            }
+            .buttonStyle(PulseButtonStyle(prominent: false, height: 30, expand: false, busy: cleaningDeep))
+            .disabled(care.isBusy)
+            .help(L("Ещё сборки неактивных воркtree и симуляторы завершённых задач"))
 
             Spacer(minLength: 0)
 

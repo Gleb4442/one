@@ -18,8 +18,8 @@ final class FloatingPanel: NSPanel {
         self.isMovableByWindowBackground = true
         self.backgroundColor = .clear
         self.isOpaque = false
-        self.hasShadow = false
-        self.animationBehavior = .utilityWindow
+        self.hasShadow = true
+        self.animationBehavior = .none
         self.isReleasedWhenClosed = false
         // Avoid hidesOnDeactivate leaving isVisible == true behind the scenes
         self.hidesOnDeactivate = false
@@ -63,6 +63,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var eventHandlerRef: EventHandlerRef?
     private var lastCloseTimestamp: TimeInterval = 0
     private var lastVisualKey = ""
+    private var panelShown = false
+    private var panelAnimGeneration = 0
     
     func applicationWillFinishLaunching(_ notification: Notification) {
         // Manage startup explicitly; do not restore stale Settings windows.
@@ -160,6 +162,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.title = title
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
+        window.titlebarSeparatorStyle = .none
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.isReleasedWhenClosed = false
         let hosting = NSHostingController(rootView: LocalizedRoot { [weak window] in
             view.fixedSize(horizontal: false, vertical: true)
@@ -231,8 +236,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         closePanel()
         if updateWindow == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 220),
-                                  styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+                                  styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
             window.title = L("Обновление DiskPulse")
+            let toolbar = NSToolbar(identifier: "DiskPulse.UpdateToolbar")
+            toolbar.showsBaselineSeparator = false
+            window.toolbar = toolbar
+            window.toolbarStyle = .unified
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
             window.isReleasedWhenClosed = false
             window.contentMinSize.width = 480
             let hosting = NSHostingController(rootView: LocalizedRoot { [weak window] in
@@ -339,10 +351,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                      path.replacingOccurrences(of: ".png", with: "-agents-banner" + suffix))
                 save(SettingsView(care: care).environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-settings" + suffix))
-                save(ManagementView(monitor: monitor).frame(width: 760, height: 720)
+                save(ManagementView(monitor: monitor).frame(width: 700, height: 600)
                         .environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-management" + suffix))
-                save(ManagementView(monitor: monitor, initialPage: 1).frame(width: 760, height: 720)
+                save(ManagementView(monitor: monitor, initialPage: 1).frame(width: 700, height: 600)
                         .environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-management-settings" + suffix))
                 save(ContentView(monitor: monitor).environment(\.colorScheme, scheme),
@@ -486,6 +498,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         p.onResignKey = { [weak self] in
             guard let self = self else { return }
             if self.panel?.isVisible == false {   // Esc already hid it
+                self.panelShown = false
                 self.monitor.dashboardVisible = false
                 return
             }
@@ -613,12 +626,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     public func showManagement() {
         closePanel()
         if managementWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 660),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 580),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
             window.title = "DiskPulse"
             window.isReleasedWhenClosed = false
-            window.minSize = NSSize(width: 720, height: 620)
+            window.minSize = NSSize(width: 660, height: 540)
             window.contentViewController = NSHostingController(rootView: ManagementView(monitor: monitor))
             window.center()
             managementWindow = window
@@ -631,15 +644,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func closePanel() {
-        guard let panel = panel, panel.isVisible else { return }
+        guard let panel = panel, panelShown || panel.isVisible else { return }
+        panelShown = false
+        panelAnimGeneration += 1
+        let gen = panelAnimGeneration
         lastCloseTimestamp = ProcessInfo.processInfo.systemUptime
-        panel.orderOut(nil)
         monitor.dashboardVisible = false
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || !panel.isVisible {
+            panel.orderOut(nil)
+            panel.alphaValue = 1
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.12
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.panelAnimGeneration == gen, !self.panelShown else { return }
+                self.panel?.orderOut(nil)
+                self.panel?.alphaValue = 1
+            }
+        })
     }
     
     public func toggleDashboard() {
         guard let panel = panel else { return }
-        if panel.isVisible {
+        if panelShown && panel.isVisible {
             closePanel()
         } else {
             showCentered()
@@ -654,8 +685,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor.refreshFullScan(forceTabs: true)
         panel.contentView?.layoutSubtreeIfNeeded()
         panel.center()
-        panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        presentPanel(targetOrigin: panel.frame.origin, slideOffsetY: -6)
     }
     
     public func showNearButton(_ sender: NSStatusBarButton) {
@@ -687,13 +717,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 origin.y = max(screenFrame.minY, origin.y)
             }
             
-            panel.setFrameOrigin(origin)
+            presentPanel(targetOrigin: origin, slideOffsetY: 6)
         } else {
             panel.center()
+            presentPanel(targetOrigin: panel.frame.origin, slideOffsetY: -6)
         }
-        
+    }
+
+    private func presentPanel(targetOrigin: NSPoint, slideOffsetY: CGFloat) {
+        guard let panel else { return }
+        panelAnimGeneration += 1
+        panelShown = true
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.setFrameOrigin(targetOrigin)
+            panel.alphaValue = 1
+            panel.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        panel.setFrameOrigin(NSPoint(x: targetOrigin.x, y: targetOrigin.y + slideOffsetY))
+        panel.alphaValue = 0
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.15
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().alphaValue = 1
+            panel.animator().setFrameOrigin(targetOrigin)
+        }
     }
     
     @objc private func statusBarButtonClicked(_ sender: NSStatusBarButton) {
@@ -704,7 +755,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         
-        if panel.isVisible {
+        if panelShown && panel.isVisible {
             closePanel()
         } else {
             showNearButton(sender)

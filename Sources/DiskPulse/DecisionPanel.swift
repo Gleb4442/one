@@ -34,6 +34,7 @@ struct DecisionCard: View {
     var onDelete: () -> Void = {}
     var onLater: () -> Void = {}
     var onReveal: () -> Void = {}
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Group {
@@ -41,18 +42,23 @@ struct DecisionCard: View {
             case .ask:
                 askBody
                     .frame(width: 340)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
             case .working:
                 workingBody
-                    .frame(width: 308)
+                    .frame(width: 316)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
             case .done(let message):
                 doneBody(message)
-                    .frame(width: 308)
+                    .frame(width: 316)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
             case .failed(let message):
                 failedBody(message)
-                    .frame(width: 320)
+                    .frame(width: 328)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
         }
         .pulseSurface(radius: 16)
+        .animation(PulseMotion.snappy(reduceMotion: reduceMotion), value: state)
     }
 
     private var askBody: some View {
@@ -113,19 +119,26 @@ struct DecisionCard: View {
     }
 
     private var workingBody: some View {
-        HStack(spacing: 10) {
-            PulseActivityIndicator(size: 20)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(decision.isMemory || decision.isBuild ? L("Проверяю ещё раз…") : L("Проверяю ещё раз и удаляю…"))
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .pulseShimmer(true)
-                Text(Self.sessionTitle(decision) ?? decision.short)
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 11) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.primary.opacity(0.055))
+                        .frame(width: 34, height: 34)
+                    PulseActivityIndicator(size: 19)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(decision.isMemory || decision.isBuild ? L("Проверяю ещё раз…") : L("Проверяю ещё раз и удаляю…"))
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text(Self.sessionTitle(decision) ?? decision.short)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            PulseSweepBar(height: 2.5)
         }
         .padding(14)
     }
@@ -163,13 +176,9 @@ struct DecisionCard: View {
                 Spacer(minLength: 0)
                 Button(action: onLater) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .frame(width: 20, height: 20)
-                        .background(Circle().fill(Color.dpRaised))
                 }
-                .buttonStyle(.plain)
-                .foregroundColor(.secondary)
-                .help(L("Спросить позже"))
+                .buttonStyle(PulseIconButtonStyle(size: 22))
+                .pulseHelp(L("Спросить позже"))
             }
             Text(message)
                 .font(.system(size: 11))
@@ -205,13 +214,9 @@ struct DecisionCard: View {
             Spacer(minLength: 0)
             Button(action: onLater) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .frame(width: 20, height: 20)
-                    .background(Circle().fill(Color.dpRaised))
             }
-            .buttonStyle(.plain)
-            .foregroundColor(.secondary)
-            .help(L("Спросить позже"))
+            .buttonStyle(PulseIconButtonStyle(size: 22))
+            .pulseHelp(L("Спросить позже"))
         }
     }
 
@@ -315,18 +320,74 @@ final class DecisionWindow: NSPanel {
 }
 
 @MainActor
+private final class DecisionViewModel: ObservableObject {
+    @Published var decision: DiskDecision?
+    @Published var state: DecisionState = .ask
+    @Published var more: Int = 0
+}
+
+private struct DecisionHostView: View {
+    @ObservedObject var model: DecisionViewModel
+    var onKeep: () -> Void
+    var onDelete: () -> Void
+    var onLater: () -> Void
+    var onReveal: () -> Void
+    var onSize: (CGSize) -> Void
+
+    var body: some View {
+        Group {
+            if let decision = model.decision {
+                DecisionCard(
+                    decision: decision,
+                    state: model.state,
+                    more: model.more,
+                    onKeep: onKeep,
+                    onDelete: onDelete,
+                    onLater: onLater,
+                    onReveal: onReveal
+                )
+            }
+        }
+        .fixedSize()
+        .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in
+            onSize(size)
+        }
+    }
+}
+
+@MainActor
 final class DecisionPresenter {
     private let care: DiskCareBridge
     private let anchor: () -> NSStatusBarButton?
     private let window = DecisionWindow()
+    private let viewModel = DecisionViewModel()
+    private var hostingController: NSHostingController<DecisionHostView>?
     private var current: DiskDecision?
     private var state: DecisionState = .ask
     private var subscription: AnyCancellable?
     private var retry: Task<Void, Never>?
+    private var hideGeneration = 0
 
     init(care: DiskCareBridge, anchor: @escaping () -> NSStatusBarButton?) {
         self.care = care
         self.anchor = anchor
+        let host = NSHostingController(rootView: DecisionHostView(
+            model: viewModel,
+            onKeep: { [weak self] in self?.respond(delete: false) },
+            onDelete: { [weak self] in self?.respond(delete: true) },
+            onLater: { [weak self] in self?.later() },
+            onReveal: { [weak self] in
+                guard let path = self?.current?.path else { return }
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+            },
+            onSize: { [weak self] size in
+                self?.fit(to: size)
+            }
+        ))
+        host.sizingOptions = []
+        self.hostingController = host
+        window.contentViewController = host
+
         subscription = care.$decisions
             .receive(on: RunLoop.main)
             .sink { [weak self] list in self?.update(list) }
@@ -383,48 +444,65 @@ final class DecisionPresenter {
     }
 
     private func show(_ decision: DiskDecision, waiting: Int) {
+        hideGeneration += 1
         current = decision
         state = .ask
         render(more: max(0, waiting))
-        place()
-        window.alphaValue = 0
-        window.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.2
-            window.animator().alphaValue = 1
+        if let size = hostingController?.view.fittingSize, size.width > 0, size.height > 0 {
+            window.setFrame(targetRect(for: size), display: false)
+        }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            window.alphaValue = 1
+            window.orderFrontRegardless()
+        } else {
+            window.alphaValue = 0
+            window.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                window.animator().alphaValue = 1
+            }
         }
     }
 
     private func render(more: Int = 0) {
-        guard let decision = current else { return }
-        let card = DecisionCard(
-            decision: decision, state: state, more: more,
-            onKeep: { [weak self] in self?.respond(delete: false) },
-            onDelete: { [weak self] in self?.respond(delete: true) },
-            onLater: { [weak self] in self?.later() },
-            onReveal: { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: decision.path)]) })
-        let host = NSHostingView(rootView: card)
-        host.frame.size = host.fittingSize
-        window.contentView = host
-        window.setContentSize(host.fittingSize)
-        place()
+        viewModel.decision = current
+        viewModel.state = state
+        viewModel.more = more
+    }
+
+    private func fit(to size: CGSize) {
+        guard current != nil, size.width > 0, size.height > 0 else { return }
+        let target = targetRect(for: NSSize(width: ceil(size.width), height: ceil(size.height)))
+        let old = window.frame
+        guard abs(old.width - target.width) > 0.5 || abs(old.height - target.height) > 0.5
+                || abs(old.origin.x - target.origin.x) > 0.5 || abs(old.origin.y - target.origin.y) > 0.5 else { return }
+        if window.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                window.animator().setFrame(target, display: true)
+            }
+        } else {
+            window.setFrame(target, display: window.isVisible)
+        }
     }
 
     /// Под значком, правым краем не за экран.
-    private func place() {
-        let size = window.frame.size
+    private func targetRect(for size: NSSize) -> NSRect {
         guard let button = anchor(), let bar = button.window else {
             if let screen = NSScreen.main?.visibleFrame {
-                window.setFrameOrigin(NSPoint(x: screen.maxX - size.width - 12, y: screen.maxY - size.height - 8))
+                let origin = NSPoint(x: screen.maxX - size.width - 12, y: screen.maxY - size.height - 8)
+                return NSRect(origin: origin, size: size)
             }
-            return
+            return NSRect(origin: window.frame.origin, size: size)
         }
         let rect = bar.convertToScreen(button.convert(button.bounds, to: nil))
         var origin = NSPoint(x: rect.midX - size.width / 2, y: rect.minY - size.height - 6)
         if let screen = (bar.screen ?? NSScreen.main)?.visibleFrame {
             origin.x = min(max(origin.x, screen.minX + 8), screen.maxX - size.width - 8)
         }
-        window.setFrameOrigin(origin)
+        return NSRect(origin: origin, size: size)
     }
 
     private func respond(delete: Bool) {
@@ -484,6 +562,27 @@ final class DecisionPresenter {
     private func hide() {
         current = nil
         state = .ask
-        window.orderOut(nil)
+        guard window.isVisible else {
+            viewModel.decision = nil
+            return
+        }
+        hideGeneration += 1
+        let gen = hideGeneration
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            window.orderOut(nil)
+            viewModel.decision = nil
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.14
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            window.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.hideGeneration == gen, self.current == nil else { return }
+                self.window.orderOut(nil)
+                self.viewModel.decision = nil
+            }
+        })
     }
 }

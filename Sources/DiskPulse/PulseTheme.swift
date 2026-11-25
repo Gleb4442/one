@@ -34,6 +34,59 @@ enum PulseGlass {
     static let enabled = ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] == nil
 }
 
+enum PulseMotion {
+    static func snappy(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.25, dampingFraction: 0.86)
+    }
+
+    static func spring(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.86)
+    }
+
+    static func smooth(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .easeOut(duration: 0.16)
+    }
+
+    static func hover(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .easeOut(duration: 0.12)
+    }
+}
+
+/// Монохромный фон окна: стекло рабочего стола под лёгким оттенком темы.
+struct PulseWindowGlass: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        ZStack {
+            if !reduceTransparency && PulseGlass.enabled {
+                VisualEffectView(material: .underWindowBackground, blendingMode: .behindWindow)
+                Color.dpWindow.opacity(scheme == .dark ? 0.55 : 0.5)
+            } else {
+                Color.dpWindow
+            }
+        }
+    }
+}
+
+struct VisualEffectView: NSViewRepresentable {
+    let material: NSVisualEffectView.Material
+    let blendingMode: NSVisualEffectView.BlendingMode
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let visualEffectView = NSVisualEffectView()
+        visualEffectView.material = material
+        visualEffectView.blendingMode = blendingMode
+        visualEffectView.state = .active
+        return visualEffectView
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = blendingMode
+    }
+}
+
 /// Плита без рамки. На macOS 26+ — жидкое стекло с лёгким оттенком плиты,
 /// раньше — плита чуть светлее окна.
 extension View {
@@ -212,6 +265,7 @@ struct PulseBadge: View {
 struct StatusChip: View {
     let text: String
     var attention = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 6) {
@@ -224,6 +278,7 @@ struct StatusChip: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
         }
+        .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: attention)
     }
 }
 
@@ -263,8 +318,10 @@ struct PulseButtonStyle: ButtonStyle {
                         .fill(prominent ? Color.dpInk : Color.primary.opacity(hover ? 0.11 : 0.07))
                 )
                 .pulseShimmer(busy, tint: prominent ? .dpOnInk : .primary)
-                .opacity(busy ? 1 : !isEnabled ? 0.4 : configuration.isPressed ? 0.75 : (prominent && hover ? 0.9 : 1))
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hover)
+                .opacity(busy ? 1 : !isEnabled ? 0.4 : configuration.isPressed ? 0.78 : (prominent && hover ? 0.9 : 1))
+                .scaleEffect(!reduceMotion && configuration.isPressed && isEnabled && !busy ? 0.985 : 1)
+                .animation(PulseMotion.hover(reduceMotion: reduceMotion), value: hover)
+                .animation(reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.8), value: configuration.isPressed)
                 .contentShape(Capsule())
                 .onHover { hover = $0 && isEnabled }
         }
@@ -283,6 +340,7 @@ struct PulseIconButtonStyle: ButtonStyle {
         let configuration: Configuration
         let size: CGFloat
         @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @State private var hover = false
 
         var body: some View {
@@ -291,7 +349,10 @@ struct PulseIconButtonStyle: ButtonStyle {
                 .foregroundColor(hover ? .primary : .secondary)
                 .frame(width: size, height: size)
                 .background(Circle().fill(Color.primary.opacity(hover || configuration.isPressed ? 0.08 : 0)))
-                .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.6 : 1)
+                .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.65 : 1)
+                .scaleEffect(!reduceMotion && configuration.isPressed && isEnabled ? 0.92 : 1)
+                .animation(PulseMotion.hover(reduceMotion: reduceMotion), value: hover)
+                .animation(reduceMotion ? nil : .spring(response: 0.16, dampingFraction: 0.8), value: configuration.isPressed)
                 .contentShape(Circle())
                 .onHover { hover = $0 && isEnabled }
         }
@@ -301,16 +362,19 @@ struct PulseIconButtonStyle: ButtonStyle {
 /// Строка списка без плиты: воздух вокруг, мягкая подсветка при наведении.
 struct PulseRowModifier: ViewModifier {
     var selected = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hover = false
 
     func body(content: Content) -> some View {
         content
             .padding(.horizontal, 8)
-            .padding(.vertical, 7)
+            .padding(.vertical, 5.5)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.primary.opacity(selected ? 0.04 : hover ? 0.05 : 0))
+                    .fill(Color.primary.opacity(selected ? 0.045 : hover ? 0.045 : 0))
             )
+            .animation(PulseMotion.hover(reduceMotion: reduceMotion), value: hover)
+            .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: selected)
             .contentShape(Rectangle())
             .onHover { hover = $0 }
     }
@@ -498,25 +562,39 @@ extension NSImage {
 }
 
 
-/// Три тихие точки — только там, где нет кнопки или строки, которую можно оживить бликом.
+/// Фирменный минималистичный индикатор DiskPulse: тонкая вращающаяся дуга
+/// и мягко дышащие звёздочки в центре. При «Уменьшить движение» дуга неподвижна.
 struct PulseActivityIndicator: View {
     var size: CGFloat = 22
+    var tint: Color = .dpInk
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 60)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
-            HStack(spacing: size * 0.14) {
-                ForEach(0..<3, id: \.self) { i in
-                    let v = reduceMotion
-                        ? (1 + sin(t * 2 * .pi / 2.4)) / 2
-                        : (1 + sin((t / 1.1 - Double(i) * 0.16) * 2 * .pi)) / 2
-                    Circle()
-                        .fill(Color.primary)
-                        .opacity(0.22 + 0.55 * v)
-                        .frame(width: size * 0.2, height: size * 0.2)
-                        .offset(y: reduceMotion ? 0 : -size * 0.07 * v)
-                }
+            let angle = reduceMotion ? 0.0 : (t.truncatingRemainder(dividingBy: 1.15) / 1.15) * 360.0
+            let pulse = (1 + sin(t * 2 * .pi / 1.8)) / 2
+
+            ZStack {
+                Circle()
+                    .stroke(tint.opacity(0.12), lineWidth: max(1.4, size * 0.08))
+                Circle()
+                    .trim(from: 0.05, to: 0.68)
+                    .stroke(
+                        AngularGradient(
+                            colors: [tint.opacity(0.05), tint.opacity(0.88)],
+                            center: .center,
+                            startAngle: .degrees(0),
+                            endAngle: .degrees(240)
+                        ),
+                        style: StrokeStyle(lineWidth: max(1.5, size * 0.085), lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(angle))
+
+                PulseSparkles(size: size * 0.44, variant: .astroid)
+                    .foregroundColor(tint)
+                    .opacity(0.68 + 0.32 * pulse)
+                    .scaleEffect(reduceMotion ? 1.0 : 0.92 + 0.10 * pulse)
             }
         }
         .frame(width: size, height: size)
@@ -524,6 +602,163 @@ struct PulseActivityIndicator: View {
     }
 }
 
+/// Лаконичная бегущая полоска во время поиска кандидатов или чистки.
+struct PulseSweepBar: View {
+    var height: CGFloat = 3
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            GeometryReader { geo in
+                let w = geo.size.width
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.08))
+                    if reduceMotion {
+                        let pulse = 0.35 + 0.4 * (1 + sin(t * 2 * .pi / 2.0)) / 2
+                        Capsule()
+                            .fill(Color.dpInk.opacity(pulse))
+                            .frame(width: w)
+                    } else {
+                        let period = 1.35
+                        let p = t.truncatingRemainder(dividingBy: period) / period
+                        let ease = 0.5 - cos(p * .pi) / 2
+                        let seg = max(28, w * 0.34)
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.dpInk.opacity(0.12), Color.dpInk.opacity(0.85), Color.dpInk.opacity(0.12)],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: seg)
+                            .offset(x: -seg + (w + seg) * ease)
+                    }
+                }
+                .clipShape(Capsule())
+            }
+        }
+        .frame(height: height)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Кастомная волна сканирования: плавно бегущая гауссова волна по ряду тонких капсул.
+struct PulseWaveBar: View {
+    var count: Int = 22
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            let period = 1.6
+            // Плавное движение туда-обратно (0 -> 1 -> 0) без резкого сброса
+            let raw = t.truncatingRemainder(dividingBy: period * 2) / period
+            let pingPong = raw <= 1.0 ? raw : 2.0 - raw
+            let phase = 0.5 - cos(pingPong * .pi) / 2
+            let breathe = 0.5 + 0.5 * sin(t * 2 * .pi / 2.2)
+
+            HStack(spacing: 0) {
+                ForEach(0..<count, id: \.self) { i in
+                    let norm = Double(i) / Double(max(1, count - 1))
+                    let bell: Double = reduceMotion
+                        ? exp(-pow((norm - 0.5) / 0.24, 2)) * (0.45 + 0.55 * breathe)
+                        : exp(-pow((norm - phase) / 0.14, 2))
+                    let h = 4 + CGFloat(bell) * 16
+                    Capsule()
+                        .fill(Color.dpInk.opacity(0.14 + 0.72 * bell))
+                        .frame(width: 3, height: h)
+                    if i < count - 1 {
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+            .frame(height: 22)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(0.04))
+        )
+        .accessibilityHidden(true)
+    }
+}
+
+
+/// Монохромный чекбокс без системного синего акцента.
+struct PulseCheckboxStyle: ToggleStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hover = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: configuration.isOn ? "checkmark.square.fill" : "square")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundColor(configuration.isOn ? .dpInk : .secondary.opacity(hover ? 0.9 : 0.65))
+                .scaleEffect(!reduceMotion && configuration.isOn ? 1 : 0.95)
+                .padding(.top, 1)
+            configuration.label
+        }
+        .opacity(isEnabled ? 1 : 0.5)
+        .contentShape(Rectangle())
+        .onHover { hover = $0 && isEnabled }
+        .onTapGesture {
+            guard isEnabled else { return }
+            withAnimation(PulseMotion.snappy(reduceMotion: reduceMotion)) {
+                configuration.isOn.toggle()
+            }
+        }
+        .animation(PulseMotion.hover(reduceMotion: reduceMotion), value: configuration.isOn)
+        .animation(PulseMotion.hover(reduceMotion: reduceMotion), value: hover)
+    }
+}
+
+/// Тонкая капсульная полоса прогресса / занятого места в монохромной палитре.
+struct PulseProgressBar: View {
+    var value: Double
+    var height: CGFloat = 4
+    var trackOpacity: Double = 0.08
+    var fillOpacity: Double = 0.85
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var clamped: Double { min(1.0, max(0.0, value)) }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(trackOpacity))
+                Capsule()
+                    .fill(Color.dpInk.opacity(fillOpacity))
+                    .frame(width: max(height, geo.size.width * CGFloat(clamped)))
+            }
+        }
+        .frame(height: height)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: clamped)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Иконка обновления: плавное вращение во время сканирования (без блика и скачков ширины).
+struct PulseRefreshIcon: View {
+    var spinning: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if spinning && !reduceMotion {
+            TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                let angle = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.9) / 0.9 * 360
+                Image(systemName: "arrow.clockwise")
+                    .rotationEffect(.degrees(angle))
+            }
+        } else {
+            Image(systemName: "arrow.clockwise")
+                .opacity(spinning ? 0.5 : 1)
+        }
+    }
+}
 
 /// Short content takes its intrinsic height. Longer content scrolls within the limit.
 struct PulseCappedScroll<Content: View>: View {

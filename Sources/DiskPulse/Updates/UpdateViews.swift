@@ -91,6 +91,7 @@ struct ReleaseNotesText: View {
 /// Compact card for the menu-bar panel and the management window.
 struct UpdateBanner: View {
     @ObservedObject var updates: UpdateController = .shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if let banner = updates.banner {
@@ -99,6 +100,7 @@ struct UpdateBanner: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .pulseSurface()
                 .transition(.opacity.combined(with: .move(edge: .top)))
+                .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: updates.phase)
         }
     }
 
@@ -147,17 +149,7 @@ struct UpdateBanner: View {
                     }
                 }
                 if let progress = UpdateText.progress(updates.phase) {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(Color.primary.opacity(0.12))
-                                .frame(height: 5)
-                            Capsule()
-                                .fill(Color.primary)
-                                .frame(width: max(5, geo.size.width * CGFloat(min(1.0, max(0.0, progress)))), height: 5)
-                        }
-                    }
-                    .frame(height: 5)
+                    PulseProgressBar(value: progress, height: 5, trackOpacity: 0.12, fillOpacity: 1.0)
                 }
             }
         case .failed(let error):
@@ -237,7 +229,7 @@ struct UpdateSettingsRows: View {
                     }
                 }
                 Spacer()
-                if updates.isWorking, UpdateText.progress(updates.phase) == nil { ProgressView().controlSize(.small) }
+                if updates.isWorking, UpdateText.progress(updates.phase) == nil { PulseActivityIndicator(size: 16) }
             }
             if updates.config.isConfigured {
                 Toggle(isOn: Binding(get: { updates.autoCheck ?? false }, set: { updates.setAutoCheck($0) })) {
@@ -283,6 +275,7 @@ struct UpdateSettingsRows: View {
 struct UpdateWindowView: View {
     @ObservedObject var updates: UpdateController = .shared
     var onClose: () -> Void = {}
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -327,18 +320,9 @@ struct UpdateWindowView: View {
 
             if let progress = UpdateText.progress(updates.phase) {
                 VStack(alignment: .leading, spacing: 6) {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(Color.primary.opacity(0.12))
-                                .frame(height: 6)
-                            Capsule()
-                                .fill(Color.primary)
-                                .frame(width: max(6, geo.size.width * CGFloat(min(1.0, max(0.0, progress)))), height: 6)
-                        }
-                    }
-                    .frame(height: 6)
+                    PulseProgressBar(value: progress, height: 6, trackOpacity: 0.12, fillOpacity: 1.0)
                     Text(UpdateText.phase(updates)).font(.system(size: 11, weight: .medium, design: .rounded)).foregroundColor(.secondary)
+                        .contentTransition(.numericText())
                 }
             } else if case .failed = updates.phase {
                 Text(UpdateText.phase(updates)).font(.system(size: 11.5)).foregroundColor(.dpSignal)
@@ -360,7 +344,8 @@ struct UpdateWindowView: View {
         .padding(22)
         .frame(minWidth: 480)
         .fixedSize(horizontal: false, vertical: true)
-        .background(Color.dpWindow)
+        .background(PulseWindowGlass().ignoresSafeArea())
+        .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: updates.phase)
     }
 
     private var title: String {

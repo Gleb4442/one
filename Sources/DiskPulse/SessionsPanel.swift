@@ -279,11 +279,13 @@ struct SessionRow: View {
     var onKeep: () -> Void = {}
     var onPin: () -> Void = {}
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var model: SessionCardModel { SessionCardModel(session) }
 
     var body: some View {
         let m = model
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 8) {
             Button(action: onToggle) {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -321,12 +323,12 @@ struct SessionRow: View {
 
             if expanded && !isDone {
                 details(m)
-                    .padding(.leading, 2)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .pulseRow(selected: expanded && !isDone)
         .opacity(isDone ? 0.55 : 1)
+        .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: state)
     }
 
     private var isDone: Bool { if case .done = state { return true } else { return false } }
@@ -335,52 +337,61 @@ struct SessionRow: View {
         switch state {
         case .confirmWhole, .working, .failed:
             footer(m)
+                .padding(.top, 2)
+                .transition(.opacity)
         case .idle, .done:
             VStack(alignment: .leading, spacing: 8) {
-                if !m.facts.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(m.facts.enumerated()), id: \.offset) { _, f in
-                            contextLine(f.label, f.text, lines: f.lines, primary: f.primary)
+                VStack(alignment: .leading, spacing: 7) {
+                    if !m.facts.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(m.facts.enumerated()), id: \.offset) { _, f in
+                                contextLine(f.label, f.text, lines: f.lines, primary: f.primary)
+                            }
+                        }
+                        .textSelection(.enabled)
+                    }
+                    HStack(spacing: 10) {
+                        ForEach(Array(m.checks.enumerated()), id: \.offset) { _, c in
+                            HStack(spacing: 3) {
+                                Image(systemName: c.state == .ok ? "checkmark" : c.state == .bad ? "xmark" : "questionmark")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                Text(c.label).font(.system(size: 10.5))
+                            }
+                            .foregroundColor(c.state == .bad ? Color.dpSignal.opacity(0.85) : .secondary)
                         }
                     }
-                    .textSelection(.enabled)
-                }
-                HStack(spacing: 10) {
-                    ForEach(Array(m.checks.enumerated()), id: \.offset) { _, c in
-                        HStack(spacing: 3) {
-                            Image(systemName: c.state == .ok ? "checkmark" : c.state == .bad ? "xmark" : "questionmark")
-                                .font(.system(size: 8.5, weight: .bold))
-                            Text(c.label).font(.system(size: 10.5))
+                    if let why = m.wholeReason {
+                        Text(L("Целиком нельзя: \(why)"))
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color.dpSignal.opacity(0.85))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    VStack(spacing: 3) {
+                        ForEach(Array(m.lines.enumerated()), id: \.offset) { _, line in
+                            HStack(spacing: 6) {
+                                Text(line.label)
+                                Spacer(minLength: 4)
+                                Text(DecisionCard.size(line.bytes)).monospacedDigit()
+                            }
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary.opacity(line.isCache || m.canWhole ? 1 : 0.6))
+                            .help(line.path)
                         }
-                        .foregroundColor(c.state == .bad ? Color.dpSignal.opacity(0.85) : .secondary)
+                    }
+                    if m.viewOnly {
+                        Text(L("Только просмотр: удалять сессии этого агента DiskPulse пока не умеет"))
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                if let why = m.wholeReason {
-                    Text(L("Целиком нельзя: \(why)"))
-                        .font(.system(size: 10.5))
-                        .foregroundColor(Color.dpSignal.opacity(0.85))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                VStack(spacing: 3) {
-                    ForEach(Array(m.lines.enumerated()), id: \.offset) { _, line in
-                        HStack(spacing: 6) {
-                            Text(line.label)
-                            Spacer(minLength: 4)
-                            Text(DecisionCard.size(line.bytes)).monospacedDigit()
-                        }
-                        .font(.system(size: 10.5))
-                        .foregroundColor(.secondary.opacity(line.isCache || m.canWhole ? 1 : 0.6))
-                        .help(line.path)
-                    }
-                }
-                if m.viewOnly {
-                    Text(L("Только просмотр: удалять сессии этого агента DiskPulse пока не умеет"))
-                        .font(.system(size: 10.5))
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.032))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 footer(m)
             }
+            .transition(.opacity)
         }
     }
 
@@ -492,14 +503,17 @@ struct SessionsList: View {
     /// Высота в панели: выбор агента и сводка закреплены сверху, прокручиваются только строки.
     /// nil — встроенный вид, список делит прокрутку со страницей.
     var pinnedHeight: CGFloat? = nil
+    /// Показывать ли кнопку «Проверить заново» в шапке (в поповере её заменяет общий футер).
+    var showRefresh: Bool = true
     @Namespace private var agentPill
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var report: SessionsReport? { sample ?? care.sessions }
     private var listed: [AgentSession] { report?.shown ?? [] }
     private var groups: [SessionAgents.Group] { SessionAgents.groups(listed) }
     private var agent: String { SessionAgents.effective(initialAgent ?? agentFilter, in: groups) }
     private var shown: [AgentSession] { SessionAgents.filter(listed, by: agent) }
-    private let spring = Animation.spring(response: 0.32, dampingFraction: 0.86)
+    private var spring: Animation? { PulseMotion.snappy(reduceMotion: reduceMotion) }
 
     var body: some View {
         Group {
@@ -639,12 +653,16 @@ struct SessionsList: View {
             .foregroundColor(.secondary)
             .lineLimit(1)
             .help(backups)
-        let refreshBtn = Button { care.scanSessions() } label: {
-            Image(systemName: "arrow.clockwise").pulseShimmer(care.isScanningSessions)
+        let refreshBtn = Group {
+            if showRefresh {
+                Button { care.scanSessions() } label: {
+                    PulseRefreshIcon(spinning: care.isScanningSessions)
+                }
+                .buttonStyle(PulseIconButtonStyle(size: 22))
+                .disabled(care.isScanningSessions || sample != nil)
+                .help(L("Проверить заново"))
+            }
         }
-        .buttonStyle(PulseIconButtonStyle(size: 22))
-        .disabled(care.isScanningSessions || sample != nil)
-        .help(L("Проверить заново"))
         let showCacheBtn = (cacheAll > 0 || allWorking) && !(wholeConfirm || wholeWorking || previewWholeConfirm)
         let cacheSize = DecisionCard.size(cacheAll)
         let busyCache = allWorking || report?.scan_id == nil || sample != nil
@@ -665,6 +683,7 @@ struct SessionsList: View {
                         Spacer(minLength: 4)
                         refreshBtn
                     }
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
                 } else {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 6) {
@@ -688,8 +707,9 @@ struct SessionsList: View {
                             cleanAllButton(allShort + " · " + cacheSize, disabled: busyCache)
                         }
                     }
+                    .transition(.opacity)
                 }
-            } else {
+            } else if showRefresh || !wholeConfirm {
                 HStack(spacing: 6) {
                     summaryText
                     Spacer(minLength: 4)
@@ -698,14 +718,19 @@ struct SessionsList: View {
             }
             if (!whole.isEmpty || wholeWorking) && !allWorking {
                 wholeAllRow(count: whole.count, bytes: wholeBytes)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
             if let message {
                 Text(message).font(.system(size: 10.5)).foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .transition(.opacity)
             }
         }
         .padding(.horizontal, 8)
-        .padding(.bottom, 5)
+        .padding(.bottom, 3)
+        .animation(spring, value: cacheConfirm)
+        .animation(spring, value: wholeConfirm)
+        .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: message)
     }
 
     private func cleanAllButton(_ text: String, disabled: Bool) -> some View {

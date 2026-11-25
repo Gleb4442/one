@@ -14,18 +14,30 @@ struct ConfirmSheet: View {
     var framed = true
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var editedSelection: CleanupPlan.Selection?
+
+    private var phaseKey: String {
+        if isInitialPlanning { return "planning" }
+        if planFailed, planError != nil { return "error" }
+        if planIsEmpty { return "empty" }
+        return "standard"
+    }
 
     var body: some View {
         Group {
             if isInitialPlanning {
                 planningView
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
             } else if planFailed, let planError {
                 errorView(planError)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
             } else if let plan, planIsEmpty {
                 emptyPlanView(plan)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
             } else {
                 standardView
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
         }
         .padding(framed ? 16 : 0)
@@ -35,13 +47,11 @@ struct ConfirmSheet: View {
                 .fill(framed ? Color.dpSheet : Color.clear)
         )
         .shadow(color: Color.black.opacity(framed ? (scheme == .dark ? 0.35 : 0.12) : 0), radius: 14, y: 4)
+        .animation(PulseMotion.snappy(reduceMotion: reduceMotion), value: phaseKey)
     }
 
     private var sheetWidth: CGFloat {
-        if isInitialPlanning || planFailed || planIsEmpty {
-            return framed ? 340 : 320
-        }
-        return framed ? 360 : 340
+        framed ? 376 : 352
     }
 
     private var isInitialPlanning: Bool {
@@ -63,23 +73,24 @@ struct ConfirmSheet: View {
     }
 
     private var planningView: some View {
-        HStack(spacing: 10) {
-            PulseActivityIndicator(size: 20)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(L("Проверяем кандидатов…"))
-                    .font(.system(size: 13, weight: .semibold))
-                    .pulseShimmer(true)
-                if let scope = planningScope {
-                    Text(scope)
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L("Проверяем кандидатов…"))
+                        .font(.system(size: 13.5, weight: .semibold))
+                    if let scope = planningScope {
+                        Text(scope)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
                 }
+                Spacer(minLength: 8)
+                Button(L("Отмена"), action: onCancel)
+                    .buttonStyle(PulseButtonStyle(prominent: false, height: 28, expand: false))
+                    .keyboardShortcut(.cancelAction)
             }
-            Spacer(minLength: 6)
-            Button(L("Отмена"), action: onCancel)
-                .buttonStyle(PulseButtonStyle(prominent: false, height: 28, expand: false))
-                .keyboardShortcut(.cancelAction)
+            PulseWaveBar()
         }
     }
 
@@ -183,12 +194,16 @@ struct ConfirmSheet: View {
                     .buttonStyle(PulseButtonStyle(prominent: false, height: 30, expand: false))
                     .keyboardShortcut(.cancelAction)
                 // Пока план составляется, работу показывает сама кнопка — других значков нет.
-                Button(isPlanning ? planningTitle : confirmTitle) {
+                Button {
                     onConfirm(plan.map { CleanupPlan.Selection(planID: $0.id, indices: selectedIndices(in: $0)) })
+                } label: {
+                    Text(isPlanning ? planningTitle : confirmTitle)
+                        .contentTransition(.numericText())
                 }
                     .buttonStyle(PulseButtonStyle(prominent: true, height: 30, expand: true, busy: isPlanning))
                     .keyboardShortcut(.defaultAction)
                     .disabled(action.requiresPlan && (isPlanning || plan?.isFresh != true || selectionIsEmpty || planError != nil))
+                    .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: confirmTitle)
             }
             .padding(.top, 2)
         }
@@ -271,7 +286,7 @@ struct ConfirmSheet: View {
                             .fixedSize()
                     }
                 }
-                .toggleStyle(.checkbox)
+                .toggleStyle(PulseCheckboxStyle())
             }
         }
     }
