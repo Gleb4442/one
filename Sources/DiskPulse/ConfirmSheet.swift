@@ -28,16 +28,16 @@ struct ConfirmSheet: View {
         Group {
             if isInitialPlanning {
                 planningView
-                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                    .transition(.opacity)
             } else if planFailed, let planError {
                 errorView(planError)
-                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                    .transition(.opacity)
             } else if let plan, planIsEmpty {
                 emptyPlanView(plan)
-                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                    .transition(.opacity)
             } else {
                 standardView
-                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                    .transition(.opacity)
             }
         }
         .padding(framed ? 16 : 0)
@@ -46,8 +46,8 @@ struct ConfirmSheet: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(framed ? Color.dpSheet : Color.clear)
         )
-        .shadow(color: Color.black.opacity(framed ? (scheme == .dark ? 0.35 : 0.12) : 0), radius: 14, y: 4)
-        .animation(PulseMotion.snappy(reduceMotion: reduceMotion), value: phaseKey)
+        .shadow(color: Color.black.opacity(framed ? (scheme == .dark ? 0.30 : 0.10) : 0), radius: 14, y: 4)
+        .animation(PulseMotion.spring(reduceMotion: reduceMotion), value: phaseKey)
     }
 
     private var sheetWidth: CGFloat {
@@ -78,6 +78,7 @@ struct ConfirmSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(L("Проверяем кандидатов…"))
                         .font(.system(size: 13.5, weight: .semibold))
+                        .pulseShimmer(true)
                     if let scope = planningScope {
                         Text(scope)
                             .font(.system(size: 11.5))
@@ -90,7 +91,7 @@ struct ConfirmSheet: View {
                     .buttonStyle(PulseButtonStyle(prominent: false, height: 28, expand: false))
                     .keyboardShortcut(.cancelAction)
             }
-            PulseWaveBar()
+            PulsePlanScanner(rows: 3)
         }
     }
 

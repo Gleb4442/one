@@ -28,23 +28,26 @@ extension Color {
     }
 }
 
-/// Жидкое стекло — только вживую: снимки вида (ImageRenderer) не рисуют стекло
-/// и теряют вместе с ним содержимое, там остаётся обычная плита.
+/// Матовая безрамочная система: без Liquid Glass и стеклянных бликов.
 enum PulseGlass {
-    static let enabled = ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] == nil
+    static let enabled = false
 }
 
 enum PulseMotion {
     static func snappy(reduceMotion: Bool) -> Animation? {
-        reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.25, dampingFraction: 0.86)
+        reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.88)
     }
 
     static func spring(reduceMotion: Bool) -> Animation? {
-        reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.86)
+        reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.88)
+    }
+
+    static func page(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.34, dampingFraction: 0.90)
     }
 
     static func smooth(reduceMotion: Bool) -> Animation? {
-        reduceMotion ? nil : .easeOut(duration: 0.16)
+        reduceMotion ? nil : .easeOut(duration: 0.18)
     }
 
     static func hover(reduceMotion: Bool) -> Animation? {
@@ -52,20 +55,10 @@ enum PulseMotion {
     }
 }
 
-/// Монохромный фон окна: стекло рабочего стола под лёгким оттенком темы.
+/// Однородный матовый фон окна без системного стекла.
 struct PulseWindowGlass: View {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorScheme) private var scheme
-
     var body: some View {
-        ZStack {
-            if !reduceTransparency && PulseGlass.enabled {
-                VisualEffectView(material: .underWindowBackground, blendingMode: .behindWindow)
-                Color.dpWindow.opacity(scheme == .dark ? 0.55 : 0.5)
-            } else {
-                Color.dpWindow
-            }
-        }
+        Color.dpWindow
     }
 }
 
@@ -87,18 +80,11 @@ struct VisualEffectView: NSViewRepresentable {
     }
 }
 
-/// Плита без рамки. На macOS 26+ — жидкое стекло с лёгким оттенком плиты,
-/// раньше — плита чуть светлее окна.
+/// Мягкий округлый матовый блок без рамки, обводки и Liquid Glass.
 extension View {
-    @ViewBuilder
-    func pulseSurface(radius: CGFloat = 12) -> some View {
-        if #available(macOS 26.0, *), PulseGlass.enabled {
-            glassEffect(.regular.tint(Color.dpSurface.opacity(0.45)),
-                        in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-        } else {
-            background(Color.dpSurface)
-                .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-        }
+    func pulseSurface(radius: CGFloat = 14) -> some View {
+        background(Color.dpSurface)
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
     }
 
     /// Блик, бегущий по элементу, пока идёт работа (кнопка «Чищу…», строка «Проверяю…»).
@@ -153,21 +139,13 @@ struct PulseShimmer: ViewModifier {
     }
 }
 
-/// Выбранный сегмент: стеклянная капсула, которая переезжает между пунктами.
+/// Выбранный сегмент: мягкая округлая матовая плашка без стекла и теней.
 struct PulseGlassPill: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        if #available(macOS 26.0, *), PulseGlass.enabled {
-            Color.clear
-                .glassEffect(.regular.tint(scheme == .dark ? Color.white.opacity(0.14) : Color.dpSurface.opacity(0.8)),
-                             in: Capsule(style: .continuous))
-                .shadow(color: .black.opacity(scheme == .dark ? 0.28 : 0.10), radius: 4, y: 1)
-        } else {
-            Capsule(style: .continuous)
-                .fill(scheme == .dark ? Color.white.opacity(0.14) : Color.dpSurface)
-                .shadow(color: .black.opacity(scheme == .dark ? 0.28 : 0.10), radius: 4, y: 1)
-        }
+        Capsule(style: .continuous)
+            .fill(scheme == .dark ? Color.white.opacity(0.11) : Color.dpSurface)
     }
 }
 
@@ -225,8 +203,8 @@ struct PulseSegmented: View {
             }
         }
         .padding(3)
-        .background(Capsule(style: .continuous).fill(Color.primary.opacity(scheme == .dark ? 0.08 : 0.055)))
-        .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.86), value: selection)
+        .background(Capsule(style: .continuous).fill(Color.primary.opacity(scheme == .dark ? 0.06 : 0.045)))
+        .animation(PulseMotion.spring(reduceMotion: reduceMotion), value: selection)
     }
 }
 
@@ -602,9 +580,9 @@ struct PulseActivityIndicator: View {
     }
 }
 
-/// Лаконичная бегущая полоска во время поиска кандидатов или чистки.
+/// Лаконичный односторонний луч сканирования без рамок и рывков на краях.
 struct PulseSweepBar: View {
-    var height: CGFloat = 3
+    var height: CGFloat = 2
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -613,21 +591,21 @@ struct PulseSweepBar: View {
             GeometryReader { geo in
                 let w = geo.size.width
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Color.primary.opacity(0.08))
+                    Capsule().fill(Color.primary.opacity(0.06))
                     if reduceMotion {
-                        let pulse = 0.35 + 0.4 * (1 + sin(t * 2 * .pi / 2.0)) / 2
+                        let pulse = 0.25 + 0.35 * (1 + sin(t * 2 * .pi / 2.2)) / 2
                         Capsule()
                             .fill(Color.dpInk.opacity(pulse))
                             .frame(width: w)
                     } else {
-                        let period = 1.35
-                        let p = t.truncatingRemainder(dividingBy: period) / period
-                        let ease = 0.5 - cos(p * .pi) / 2
-                        let seg = max(28, w * 0.34)
+                        let period = 1.45
+                        let raw = t.truncatingRemainder(dividingBy: period) / period
+                        let ease = 0.5 - cos(raw * .pi) / 2
+                        let seg = max(48, w * 0.36)
                         Capsule()
                             .fill(
                                 LinearGradient(
-                                    colors: [Color.dpInk.opacity(0.12), Color.dpInk.opacity(0.85), Color.dpInk.opacity(0.12)],
+                                    colors: [.clear, Color.dpInk.opacity(0.28), Color.dpInk.opacity(0.88), Color.dpInk.opacity(0.18), .clear],
                                     startPoint: .leading,
                                     endPoint: .trailing
                                 )
@@ -636,7 +614,9 @@ struct PulseSweepBar: View {
                             .offset(x: -seg + (w + seg) * ease)
                     }
                 }
-                .clipShape(Capsule())
+                .mask(
+                    LinearGradient(colors: [.clear, .black, .black, .clear], startPoint: .leading, endPoint: .trailing)
+                )
             }
         }
         .frame(height: height)
@@ -644,47 +624,83 @@ struct PulseSweepBar: View {
     }
 }
 
-/// Кастомная волна сканирования: плавно бегущая гауссова волна по ряду тонких капсул.
-struct PulseWaveBar: View {
-    var count: Int = 22
+/// Современный безрамочный индикатор поиска кандидатов:
+/// сверхтонкий однонаправленный луч (Precision Comet) + призрачный скелетон будущего списка (Ghost Plan Skeleton).
+struct PulsePlanScanner: View {
+    var rows: Int = 3
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
+
+    private let specs: [(title: CGFloat, size: CGFloat, alpha: Double)] = [
+        (162, 46, 1.0),
+        (124, 38, 0.72),
+        (144, 42, 0.44),
+        (112, 34, 0.28),
+    ]
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 60)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
-            let period = 1.6
-            // Плавное движение туда-обратно (0 -> 1 -> 0) без резкого сброса
-            let raw = t.truncatingRemainder(dividingBy: period * 2) / period
-            let pingPong = raw <= 1.0 ? raw : 2.0 - raw
-            let phase = 0.5 - cos(pingPong * .pi) / 2
+            let period = 1.55
+            let raw = t.truncatingRemainder(dividingBy: period) / period
+            let ease = 0.5 - cos(raw * .pi) / 2
             let breathe = 0.5 + 0.5 * sin(t * 2 * .pi / 2.2)
 
-            HStack(spacing: 0) {
-                ForEach(0..<count, id: \.self) { i in
-                    let norm = Double(i) / Double(max(1, count - 1))
-                    let bell: Double = reduceMotion
-                        ? exp(-pow((norm - 0.5) / 0.24, 2)) * (0.45 + 0.55 * breathe)
-                        : exp(-pow((norm - phase) / 0.14, 2))
-                    let h = 4 + CGFloat(bell) * 16
-                    Capsule()
-                        .fill(Color.dpInk.opacity(0.14 + 0.72 * bell))
-                        .frame(width: 3, height: h)
-                    if i < count - 1 {
-                        Spacer(minLength: 0)
+            let skeleton = VStack(spacing: 8) {
+                ForEach(0..<min(rows, specs.count), id: \.self) { idx in
+                    let spec = specs[idx]
+                    let a = spec.alpha * (reduceMotion ? (0.65 + 0.35 * breathe) : 1.0)
+                    HStack(spacing: 9) {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color.primary.opacity(0.085 * a))
+                            .frame(width: 13, height: 13)
+                        Capsule()
+                            .fill(Color.primary.opacity(0.095 * a))
+                            .frame(width: spec.title, height: 8)
+                        Spacer(minLength: 8)
+                        Capsule()
+                            .fill(Color.primary.opacity(0.075 * a))
+                            .frame(width: spec.size, height: 8)
                     }
+                    .padding(.vertical, 1.5)
                 }
             }
-            .frame(height: 22)
+
+            VStack(alignment: .leading, spacing: 11) {
+                PulseSweepBar(height: 1.5)
+
+                skeleton
+                    .overlay {
+                        if !reduceMotion {
+                            GeometryReader { geo in
+                                let w = geo.size.width
+                                let beam: CGFloat = 110
+                                LinearGradient(
+                                    colors: [
+                                        .clear,
+                                        Color.dpInk.opacity(scheme == .dark ? 0.22 : 0.14),
+                                        Color.dpInk.opacity(scheme == .dark ? 0.36 : 0.24),
+                                        Color.dpInk.opacity(scheme == .dark ? 0.22 : 0.14),
+                                        .clear,
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                                .frame(width: beam)
+                                .offset(x: -beam + (w + beam) * ease)
+                            }
+                            .mask(skeleton)
+                            .allowsHitTesting(false)
+                        }
+                    }
+            }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.primary.opacity(0.04))
-        )
         .accessibilityHidden(true)
     }
 }
+
+/// Обратная совместимость: прежнее имя указывает на безрамочный сканер.
+typealias PulseWaveBar = PulsePlanScanner
 
 
 /// Монохромный чекбокс без системного синего акцента.

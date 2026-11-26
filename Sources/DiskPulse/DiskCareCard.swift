@@ -144,16 +144,12 @@ struct DiskCareCard: View {
                 }
             }
             .textSelection(.enabled)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.dpSignal.opacity(0.06))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(Color.dpSignal.opacity(0.16), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.dpSignal.opacity(0.075))
             )
             .animation(PulseMotion.snappy(reduceMotion: reduceMotion), value: crisisExpanded)
         }

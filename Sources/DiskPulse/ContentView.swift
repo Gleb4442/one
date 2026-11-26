@@ -150,6 +150,7 @@ public struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var pendingAction: DestructiveAction? = nil
+    @State private var tabDirection: CGFloat = 1
     /// Какая кнопка запустила очистку: блик бежит по ней, а не по соседней.
     @State private var deepRunning = false
     @Environment(\.colorScheme) private var scheme
@@ -186,14 +187,7 @@ public struct ContentView: View {
                 }
             }
         }
-        .background(
-            ZStack {
-                if !isEmbedded && PulseGlass.enabled {
-                    VisualEffectView(material: .popover, blendingMode: .behindWindow)
-                }
-                (isEmbedded ? Color.clear : Color.dpSheet.opacity(scheme == .dark ? 0.9 : 0.82))
-            }
-        )
+        .background(isEmbedded ? Color.clear : Color.dpSheet)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: hasModalOverlay)
         // Во встроенном виде окно подтверждения показывает окно приложения — поверх всей страницы.
@@ -213,11 +207,17 @@ public struct ContentView: View {
         // Меню приложения «Неактивные сессии» открывает панель сразу на этом разделе.
         .onChange(of: care.sessionsOpen) { _, open in
             guard open else { return }
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) { pickedTab = 3 }
+            withAnimation(PulseMotion.spring(reduceMotion: reduceMotion)) { pickedTab = 3 }
             care.sessionsOpen = false
         }
+        .onChange(of: selectedTab) { oldTab, newTab in
+            tabDirection = Self.tabOrder(newTab) >= Self.tabOrder(oldTab) ? 1 : -1
+        }
         .onAppear {
-            if isEmbedded { monitor.refreshFullScan() }
+            if isEmbedded {
+                monitor.refreshFullScan()
+                care.loadSessions()
+            }
             if care.sessionsOpen { pickedTab = 3; care.sessionsOpen = false }
         }
         .onReceive(Timer.publish(every: 10, on: .main, in: .common).autoconnect()) { _ in
@@ -285,23 +285,52 @@ public struct ContentView: View {
                 .padding(.bottom, 5)
 
             // Встроенный вид делит прокрутку со страницей.
-            // В панели списки имеют стабильную высоту, исключая дёрганье окна при смене вкладок.
-            Group {
-                if isEmbedded {
-                    resourceRows
-                } else if selectedTab == 3 {
-                    SessionsList(care: care, pinnedHeight: Self.listHeight, showRefresh: false)
-                        .frame(height: Self.listHeight)
-                } else {
-                    ScrollView { resourceRows }
-                        .frame(height: Self.listHeight)
-                        .pulseSoftTopEdge()
+            // В панели все 4 вкладки живут в едином ZStack со стабильной высотой:
+            // скролл, раскрытые строки и переключение остаются плавными и без пересоздания.
+            if isEmbedded {
+                Group {
+                    embeddedResourceRows(for: selectedTab)
                 }
+                .id(selectedTab)
+                .transition(embeddedTabTransition)
+                .clipped()
+                .animation(PulseMotion.spring(reduceMotion: reduceMotion), value: selectedTab)
+            } else if ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] != nil {
+                Group {
+                    if selectedTab == 3 {
+                        SessionsList(care: care, pinnedHeight: Self.listHeight, showRefresh: false)
+                            .frame(height: Self.listHeight)
+                    } else {
+                        ScrollView { resourceRows(for: selectedTab) }
+                            .frame(height: Self.listHeight)
+                            .pulseSoftTopEdge()
+                    }
+                }
+            } else {
+                ZStack(alignment: .top) {
+                    ForEach([3, 2, 1, 0], id: \.self) { tabID in
+                        let active = selectedTab == tabID
+                        let delta = Self.tabOrder(tabID) - Self.tabOrder(selectedTab)
+                        Group {
+                            if tabID == 3 {
+                                SessionsList(care: care, pinnedHeight: Self.listHeight, showRefresh: false)
+                                    .frame(height: Self.listHeight)
+                            } else {
+                                ScrollView { resourceRows(for: tabID) }
+                                    .frame(height: Self.listHeight)
+                                    .pulseSoftTopEdge()
+                            }
+                        }
+                        .opacity(active ? 1 : 0)
+                        .offset(x: reduceMotion ? 0 : CGFloat(delta) * 16)
+                        .allowsHitTesting(active)
+                        .accessibilityHidden(!active)
+                    }
+                }
+                .frame(height: Self.listHeight)
+                .clipped()
+                .animation(PulseMotion.spring(reduceMotion: reduceMotion), value: selectedTab)
             }
-            .id(selectedTab)
-            .transition(.opacity)
-            .clipped()
-            .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: selectedTab)
 
             if let msg = monitor.statusMessage ?? care.lastMessage {
                 HStack(spacing: 7) {
@@ -416,19 +445,42 @@ public struct ContentView: View {
         withAnimation(sheetAnimation) { pendingAction = action }
     }
 
-    private var resourceRows: some View {
+    private static func tabOrder(_ tabID: Int) -> Int {
+        switch tabID {
+        case 3: return 0
+        case 2: return 1
+        case 1: return 2
+        default: return 3
+        }
+    }
+
+    private var embeddedTabTransition: AnyTransition {
+        if reduceMotion { return .opacity }
+        return .asymmetric(
+            insertion: .opacity.combined(with: .offset(x: tabDirection * 18)),
+            removal: .opacity.combined(with: .offset(x: -tabDirection * 14))
+        )
+    }
+
+    @ViewBuilder
+    private func embeddedResourceRows(for tabID: Int) -> some View {
+        resourceRows(for: tabID)
+            .padding(.horizontal, isEmbedded ? 2 : 0)
+    }
+
+    private func resourceRows(for tabID: Int) -> some View {
         LazyVStack(spacing: 2) {
-            if selectedTab == 0 {
+            if tabID == 0 {
                 heavyWebTabsList
-            } else if selectedTab == 1 {
+            } else if tabID == 1 {
                 activeAppsList
-            } else if selectedTab == 2 {
+            } else if tabID == 2 {
                 developerCachesList
             } else {
                 SessionsList(care: care)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, isEmbedded ? 4 : 12)
         .padding(.vertical, 2)
     }
 
@@ -548,15 +600,16 @@ public struct ContentView: View {
     private var heavyWebTabsList: some View {
         VStack(spacing: 2) {
             if monitor.isScanning && monitor.webTabs.isEmpty {
-                VStack(spacing: 8) {
-                    PulseActivityIndicator(size: 18)
+                VStack(alignment: .leading, spacing: 10) {
                     Text(L("Сканирование открытых вкладок..."))
-                        .font(.system(size: 12))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundColor(.secondary)
                         .pulseShimmer(true)
+                    PulsePlanScanner(rows: 3)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 10)
             } else if monitor.webTabs.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "safari")
@@ -625,15 +678,16 @@ public struct ContentView: View {
     private var activeAppsList: some View {
         VStack(spacing: 2) {
             if monitor.isScanning && monitor.apps.isEmpty {
-                VStack(spacing: 8) {
-                    PulseActivityIndicator(size: 18)
+                VStack(alignment: .leading, spacing: 10) {
                     Text(L("Сканирование запущенных программ..."))
-                        .font(.system(size: 12))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundColor(.secondary)
                         .pulseShimmer(true)
+                    PulsePlanScanner(rows: 3)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 10)
             } else if monitor.apps.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "square.grid.2x2")

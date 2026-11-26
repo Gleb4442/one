@@ -33,7 +33,8 @@ struct ManagementView: View {
     }
 
     private var content: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let isSnapshot = ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] != nil
+        return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 16) {
                 Text(L("Управление диском"))
                     .font(.system(size: 20, weight: .semibold))
@@ -46,48 +47,61 @@ struct ManagementView: View {
                 .frame(width: 340)
             }
 
-            if ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] != nil {
-                pageBody
+            if isSnapshot {
+                pageContent(selectedPage)
             } else {
-                ScrollView {
-                    pageBody
+                ZStack(alignment: .topLeading) {
+                    ForEach([0, 2, 1], id: \.self) { pageID in
+                        let active = selectedPage == pageID
+                        let delta = Self.pageOrder(pageID) - Self.pageOrder(selectedPage)
+                        ScrollView {
+                            pageContent(pageID)
+                        }
+                        .scrollIndicators(.never)
+                        .opacity(active ? 1 : 0)
+                        .offset(x: reduceMotion ? 0 : CGFloat(delta) * 22)
+                        .allowsHitTesting(active)
+                        .accessibilityHidden(!active)
+                    }
                 }
-                .scrollIndicators(.never)
+                .clipped()
+                .animation(PulseMotion.page(reduceMotion: reduceMotion), value: selectedPage)
             }
         }
         .padding(.horizontal, 20)
         .padding(.bottom, 20)
-        .padding(.top, PulseGlass.enabled ? 8 : 20)
+        .padding(.top, isSnapshot ? 20 : 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(PulseWindowGlass().ignoresSafeArea())
         .background(ManagementWindowAppearance())
     }
 
-    private var pageBody: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            UpdateBanner()
-            Group {
-                switch selectedPage {
-                case 2:
-                    ContentView(monitor: monitor, onClose: { selectedPage = 0 }, isEmbedded: true, showHeaderAndHero: false)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .pulseSurface(radius: 16)
-                case 1:
-                    SettingsView(care: monitor.care, standalone: false)
-                        .frame(maxWidth: .infinity)
-                default:
-                    overview
-                }
-            }
-            .id(selectedPage)
-            .transition(
-                reduceMotion
-                    ? .opacity
-                    : .opacity.combined(with: .scale(scale: 0.99, anchor: .top))
-            )
+    private static func pageOrder(_ pageID: Int) -> Int {
+        switch pageID {
+        case 0: return 0
+        case 2: return 1
+        default: return 2
         }
-        .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: selectedPage)
+    }
+
+    @ViewBuilder
+    private func pageContent(_ pageID: Int) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if pageID == selectedPage {
+                UpdateBanner()
+            }
+            switch pageID {
+            case 2:
+                ContentView(monitor: monitor, onClose: { selectedPage = 0 }, isEmbedded: true, showHeaderAndHero: false)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+            case 1:
+                SettingsView(care: monitor.care, standalone: false)
+                    .frame(maxWidth: .infinity)
+            default:
+                overview
+            }
+        }
     }
 
     private var overview: some View {

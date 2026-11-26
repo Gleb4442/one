@@ -341,54 +341,58 @@ struct SessionRow: View {
                 .transition(.opacity)
         case .idle, .done:
             VStack(alignment: .leading, spacing: 8) {
-                VStack(alignment: .leading, spacing: 7) {
-                    if !m.facts.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(Array(m.facts.enumerated()), id: \.offset) { _, f in
-                                contextLine(f.label, f.text, lines: f.lines, primary: f.primary)
+                HStack(alignment: .top, spacing: 10) {
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(Color.primary.opacity(0.14))
+                        .frame(width: 2)
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        if !m.facts.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(Array(m.facts.enumerated()), id: \.offset) { _, f in
+                                    contextLine(f.label, f.text, lines: f.lines, primary: f.primary)
+                                }
+                            }
+                            .textSelection(.enabled)
+                        }
+                        HStack(spacing: 10) {
+                            ForEach(Array(m.checks.enumerated()), id: \.offset) { _, c in
+                                HStack(spacing: 3) {
+                                    Image(systemName: c.state == .ok ? "checkmark" : c.state == .bad ? "xmark" : "questionmark")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                    Text(c.label).font(.system(size: 10.5))
+                                }
+                                .foregroundColor(c.state == .bad ? Color.dpSignal.opacity(0.85) : .secondary)
                             }
                         }
-                        .textSelection(.enabled)
-                    }
-                    HStack(spacing: 10) {
-                        ForEach(Array(m.checks.enumerated()), id: \.offset) { _, c in
-                            HStack(spacing: 3) {
-                                Image(systemName: c.state == .ok ? "checkmark" : c.state == .bad ? "xmark" : "questionmark")
-                                    .font(.system(size: 8.5, weight: .bold))
-                                Text(c.label).font(.system(size: 10.5))
+                        if let why = m.wholeReason {
+                            Text(L("Целиком нельзя: \(why)"))
+                                .font(.system(size: 10.5))
+                                .foregroundColor(Color.dpSignal.opacity(0.85))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        VStack(spacing: 3) {
+                            ForEach(Array(m.lines.enumerated()), id: \.offset) { _, line in
+                                HStack(spacing: 6) {
+                                    Text(line.label)
+                                    Spacer(minLength: 4)
+                                    Text(DecisionCard.size(line.bytes)).monospacedDigit()
+                                }
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.secondary.opacity(line.isCache || m.canWhole ? 1 : 0.6))
+                                .help(line.path)
                             }
-                            .foregroundColor(c.state == .bad ? Color.dpSignal.opacity(0.85) : .secondary)
+                        }
+                        if m.viewOnly {
+                            Text(L("Только просмотр: удалять сессии этого агента DiskPulse пока не умеет"))
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    if let why = m.wholeReason {
-                        Text(L("Целиком нельзя: \(why)"))
-                            .font(.system(size: 10.5))
-                            .foregroundColor(Color.dpSignal.opacity(0.85))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    VStack(spacing: 3) {
-                        ForEach(Array(m.lines.enumerated()), id: \.offset) { _, line in
-                            HStack(spacing: 6) {
-                                Text(line.label)
-                                Spacer(minLength: 4)
-                                Text(DecisionCard.size(line.bytes)).monospacedDigit()
-                            }
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.secondary.opacity(line.isCache || m.canWhole ? 1 : 0.6))
-                            .help(line.path)
-                        }
-                    }
-                    if m.viewOnly {
-                        Text(L("Только просмотр: удалять сессии этого агента DiskPulse пока не умеет"))
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.032))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.vertical, 2)
                 footer(m)
             }
             .transition(.opacity)
@@ -505,15 +509,17 @@ struct SessionsList: View {
     var pinnedHeight: CGFloat? = nil
     /// Показывать ли кнопку «Проверить заново» в шапке (в поповере её заменяет общий футер).
     var showRefresh: Bool = true
+    @State private var agentDirection: CGFloat = 1
     @Namespace private var agentPill
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
 
     private var report: SessionsReport? { sample ?? care.sessions }
     private var listed: [AgentSession] { report?.shown ?? [] }
     private var groups: [SessionAgents.Group] { SessionAgents.groups(listed) }
     private var agent: String { SessionAgents.effective(initialAgent ?? agentFilter, in: groups) }
     private var shown: [AgentSession] { SessionAgents.filter(listed, by: agent) }
-    private var spring: Animation? { PulseMotion.snappy(reduceMotion: reduceMotion) }
+    private var spring: Animation? { PulseMotion.spring(reduceMotion: reduceMotion) }
 
     var body: some View {
         Group {
@@ -527,9 +533,13 @@ struct SessionsList: View {
                             LazyVStack(spacing: 2) { pinnedRows }
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 2)
+                                .id(agent)
+                                .transition(agentListTransition)
                         }
                         .frame(maxHeight: .infinity)
+                        .clipped()
                         .pulseSoftTopEdge()
+                        .animation(spring, value: agent)
                         .onChange(of: agent) { _, _ in proxy.scrollTo("top", anchor: .top) }
                     }
                 }
@@ -541,8 +551,12 @@ struct SessionsList: View {
                     } else {
                         header
                         rows
+                            .id(agent)
+                            .transition(agentListTransition)
                     }
                 }
+                .clipped()
+                .animation(spring, value: agent)
             }
         }
         .onAppear {
@@ -552,14 +566,22 @@ struct SessionsList: View {
         }
     }
 
+    private var agentListTransition: AnyTransition {
+        if reduceMotion { return .opacity }
+        return .asymmetric(
+            insertion: .opacity.combined(with: .offset(x: agentDirection * 12)),
+            removal: .opacity.combined(with: .offset(x: -agentDirection * 10))
+        )
+    }
+
     private var emptyState: some View {
-        VStack(spacing: 8) {
+        VStack(alignment: care.isScanningSessions ? .leading : .center, spacing: 10) {
             if care.isScanningSessions {
-                PulseActivityIndicator(size: 18)
                 Text(L("Проверяю сессии…"))
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(.secondary)
                     .pulseShimmer(true)
+                PulsePlanScanner(rows: 3)
             } else {
                 Image(systemName: "rectangle.stack")
                     .font(.system(size: 18, weight: .light))
@@ -569,8 +591,9 @@ struct SessionsList: View {
                     .foregroundColor(.secondary)
             }
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, alignment: care.isScanningSessions ? .leading : .center)
+        .padding(.horizontal, care.isScanningSessions ? 8 : 0)
+        .padding(.vertical, 12)
     }
 
     private var header: some View {
@@ -598,39 +621,45 @@ struct SessionsList: View {
         }
     }
 
-    /// Переключатель агентов: «Все» и по сегменту на агента с числом сессий.
+    /// Переключатель агентов: лёгкие округлые безрамочные чипы без внешней дорожки-клетки.
     private var agentSwitcher: some View {
         let chips = [SessionAgents.Group(id: SessionAgents.all, name: L("Все"), count: listed.count)] + groups
-        let row = HStack(spacing: 2) {
+        let chipOrder = Dictionary(uniqueKeysWithValues: chips.enumerated().map { ($0.element.id, $0.offset) })
+        let row = HStack(spacing: 4) {
             ForEach(chips) { g in
                 let on = g.id == agent
                 Button {
+                    let oldIdx = chipOrder[agent] ?? 0
+                    let newIdx = chipOrder[g.id] ?? 0
+                    agentDirection = newIdx >= oldIdx ? 1 : -1
                     withAnimation(spring) { agentFilter = g.id; expanded = []; message = nil; cacheConfirm = false; wholeConfirm = false }
                 } label: {
                     HStack(spacing: 4) {
-                        Text(g.name).font(.system(size: 10.5, weight: on ? .semibold : .regular)).lineLimit(1)
+                        Text(g.name).font(.system(size: 10.5, weight: on ? .semibold : .medium)).lineLimit(1)
                         Text(String(g.count)).font(.system(size: 9.5, weight: .medium, design: .rounded))
                             .foregroundColor(.secondary).fixedSize()
                     }
                     .foregroundColor(on ? .primary : .secondary)
-                    .padding(.horizontal, 9)
-                    .frame(height: 22)
+                    .padding(.horizontal, 10)
+                    .frame(height: 24)
                     .background {
-                        if on { PulseGlassPill().matchedGeometryEffect(id: "agent", in: agentPill) }
+                        if on {
+                            Capsule(style: .continuous)
+                                .fill(Color.primary.opacity(scheme == .dark ? 0.11 : 0.065))
+                                .matchedGeometryEffect(id: "agent", in: agentPill)
+                        }
                     }
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(2)
-        .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.055)))
         return ViewThatFits(in: .horizontal) {
             HStack { row; Spacer(minLength: 0) }
             ScrollView(.horizontal, showsIndicators: false) { row }
         }
         .padding(.horizontal, 4)
-        .padding(.bottom, 2)
+        .padding(.bottom, 3)
     }
 
     private var summary: some View {
