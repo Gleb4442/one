@@ -1289,6 +1289,12 @@ ARMQ._write_json(os.path.join(ARMQ.QUEUE, "w1.json"), {"id": "w1", "class": "bui
                                                        "enqueued": time.time(), "label": "swift build", "cwd": None})
 ARMQ._write_json(os.path.join(ARMQ.LEASES, "ok.json"), {"id": "ok", "class": "build", "pool": "compile", "cwd": os.path.dirname(admitted),
                                                         "started": time.time(), "expires": time.time() + 45, "need": GB})
+real_arm_snapshot = ARMQ.snapshot
+ARMQ.snapshot = lambda with_volumes=True: {"cpu": {"load1": 0, "ncpu": 8}, "mem": {"pressure_level": 1}}
+ARMQ._write_json(ARMQ.CONFIG_FILE, {"pools": {"compile": {"limit": 1}}})
+check("расчистка заранее: занятый пул не запрашивает место", ARMQ.clear_demand(ARMQ.load_config(), 12 * GB) is None)
+# Keep the admitted task's disk reserve but give the waiter a free compile slot.
+ARMQ._write_json(ARMQ.CONFIG_FILE, {"pools": {"compile": {"limit": 2, "max": 2}}})
 write_config(heuristics={"pressure_crisis": "shadow", "pressure_evict": "shadow", "arm_disk_queue": "shadow"})
 d = P.Daemon(dc, evictor=evictor(), free_fn=lambda: dc.free_bytes(), mono=lambda: 0.0, throttle=False)
 world.arm_roots = ARMQ.active_paths()
@@ -1300,6 +1306,7 @@ rec = d.clear_tick(12 * GB, P.PRESSURE, time.time(), inline=True)
 check("расчистка заранее, on: чужая старая сборка удалена", rec and rec["acted"] and not os.path.lexists(stale_wt))
 check("расчистка заранее: сборку только что допущенного не удаляем", os.path.isdir(admitted))
 check("точечная расчистка берёт меньший достаточный кэш", os.path.isdir(larger_stale))
+ARMQ.snapshot = real_arm_snapshot
 sc = scn(X)
 sc.begin(P.CRISIS, 12 * GB, None, 0, 0, 0)
 rec = sc.run(12 * GB, None, target=30 * GB, proactive=True, refresh_target=lambda _: None)

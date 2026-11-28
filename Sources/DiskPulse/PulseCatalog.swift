@@ -493,5 +493,15 @@ enum PulseCatalog {
         "Освободить выбранное ({0})": ["en": "Free selected ({0})", "es": "Liberar lo elegido ({0})", "fr": "Libérer la sélection ({0})", "de": "Auswahl freigeben ({0})", "zh-Hans": "释放所选（{0}）", "hi": "चुना हुआ खाली करें ({0})", "ar": "تحرير المحدد ({0})"],
         "Освободить выбранное": ["en": "Free selected", "es": "Liberar lo elegido", "fr": "Libérer la sélection", "de": "Auswahl freigeben", "zh-Hans": "释放所选", "hi": "चुना हुआ खाली करें", "ar": "تحرير المحدد"],
         "Точно очистить кэш?": ["en": "Really clear cache?", "es": "¿Seguro que quieres borrar la caché?", "fr": "Vraiment vider le cache ?", "de": "Cache wirklich leeren?", "zh-Hans": "确定清除缓存？", "hi": "सच में कैश साफ़ करें?", "ar": "هل تريد حقًا مسح ذاكرة التخزين المؤقت؟"],
+        "Сейчас пишут на диск": ["en": "Writing to disk now", "es": "Escribiendo en el disco ahora", "fr": "En écriture sur le disque", "de": "Schreiben gerade auf die Festplatte", "zh-Hans": "正在写入磁盘", "hi": "अभी डिस्क पर लिख रहे हैं", "ar": "يكتب على القرص الآن"],
+        "Приостановить": ["en": "Pause", "es": "Pausar", "fr": "Mettre en pause", "de": "Pausieren", "zh-Hans": "暂停", "hi": "रोकें", "ar": "إيقاف مؤقت"],
+        "Пропустить вперёд": ["en": "Let it go first", "es": "Dejar pasar primero", "fr": "Faire passer en premier", "de": "Vorlassen", "zh-Hans": "优先执行", "hi": "पहले जाने दें", "ar": "تقديمه أولًا"],
+        "Свернуть": ["en": "Show less", "es": "Mostrar menos", "fr": "Réduire", "de": "Weniger anzeigen", "zh-Hans": "收起", "hi": "कम दिखाएँ", "ar": "عرض أقل"],
+        "{0}/с": ["en": "{0}/s", "es": "{0}/s", "fr": "{0}/s", "de": "{0}/s", "zh-Hans": "{0}/秒", "hi": "{0}/से", "ar": "{0}/ث"],
+        "Идёт": ["en": "Running", "es": "En curso", "fr": "En cours", "de": "Läuft", "zh-Hans": "进行中", "hi": "चल रहा है", "ar": "قيد التشغيل"],
+        "На паузе": ["en": "Paused", "es": "En pausa", "fr": "En pause", "de": "Pausiert", "zh-Hans": "已暂停", "hi": "रुका हुआ", "ar": "متوقف مؤقتًا"],
+        "В очереди": ["en": "Queued", "es": "En cola", "fr": "En file d’attente", "de": "In der Warteschlange", "zh-Hans": "排队中", "hi": "कतार में", "ar": "في قائمة الانتظار"],
+        "Образец: команда не отправлена": ["en": "Sample data: no command was sent", "es": "Datos de ejemplo: no se envió ningún comando", "fr": "Données d’exemple : aucune commande envoyée", "de": "Beispieldaten: kein Befehl gesendet", "zh-Hans": "示例数据：未发送命令", "hi": "नमूना डेटा: कोई कमांड नहीं भेजी गई", "ar": "بيانات نموذجية: لم يُرسل أي أمر"],
+        "Запись на диск всего Mac сейчас": ["en": "Disk writes across the whole Mac right now", "es": "Escritura en disco de todo el Mac ahora", "fr": "Écritures disque de tout le Mac en ce moment", "de": "Schreibrate des gesamten Mac gerade", "zh-Hans": "整台 Mac 当前的磁盘写入速度", "hi": "अभी पूरे Mac का डिस्क लेखन", "ar": "الكتابة على القرص في جهاز Mac كله الآن"],
     ]
 }

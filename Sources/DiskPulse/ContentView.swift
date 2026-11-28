@@ -272,6 +272,14 @@ public struct ContentView: View {
                     .padding(.top, isEmbedded ? 4 : 6)
             }
 
+            // Что прямо сейчас пишет на диск. Только в панели: опрос идёт, пока она открыта.
+            if !isEmbedded && ActiveTasksLayout.shows(care.activeTasks) {
+                ActiveTasksSection(care: care)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 12)
+                    .transition(.opacity)
+            }
+
             DiskCareCard(care: care, onAction: triggerAction, deepRunning: deepRunning,
                          onShowDiskSections: {
                              withAnimation(PulseMotion.smooth(reduceMotion: reduceMotion)) {

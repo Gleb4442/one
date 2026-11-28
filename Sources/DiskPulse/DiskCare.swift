@@ -423,6 +423,11 @@ public final class DiskCareBridge: ObservableObject {
     @Published public var sessionsOpen = false
     /// Подключены ли агенты (Claude Code, Codex) к менеджеру ресурсов ARM (`arm.py agents`).
     @Published public private(set) var agents: AgentsStatus?
+    /// «Сейчас пишут на диск»: последний хороший снимок `arm.py active --json`.
+    /// nil — снимка ещё не было (или движок старый, без `active`): раздела нет.
+    @Published public private(set) var activeTasks: ActiveSnapshot?
+    /// Задачи, над которыми сейчас выполняется действие человека (пауза, продолжение, вперёд).
+    @Published public private(set) var activeTaskBusy: Set<String> = []
     /// Окно «Что удалить»: список способов освободить место, идёт ли поиск или исполнение, итог.
     @Published public var spaceChecklistOpen = false
     @Published public private(set) var spaceOptions: SpaceOptions?
@@ -682,6 +687,81 @@ public final class DiskCareBridge: ObservableObject {
         agents = try? JSONDecoder().decode(AgentsStatus.self, from: data)
     }
 
+    // MARK: - Сейчас пишут на диск (arm.py active / task)
+
+    private lazy var activePoller: ActiveTasksPoller = {
+        let arm = self.armScript
+        let fixture = ActiveTasksFixture.path()
+        return ActiveTasksPoller(
+            fetch: { await Task.detached(priority: .utility) { Self.readActive(arm: arm, fixture: fixture) }.value },
+            apply: { [weak self] snapshot in self?.applyActive(snapshot) })
+    }()
+
+    /// Опрос раз в 2 с, только пока панель открыта (DiskMonitor.dashboardVisible).
+    public func setActiveTasksVisible(_ visible: Bool) {
+        activePoller.setVisible(visible)
+    }
+
+    public var isPollingActiveTasks: Bool { activePoller.isRunning }
+
+    func applyActive(_ snapshot: ActiveSnapshot) {
+        if snapshot != activeTasks { activeTasks = snapshot }
+    }
+
+    /// Снимки вида (DISKPULSE_SNAPSHOT): снимок сразу, без фоновой задачи.
+    public func loadActiveTasksNow() {
+        if let snapshot = Self.readActive(arm: armScript, fixture: ActiveTasksFixture.path()) {
+            activeTasks = snapshot
+        }
+    }
+
+    /// Образец из файла (режим снимков, отладка) или `arm.py active --json` (~0,3 с, кэш движка 2 с).
+    nonisolated static func readActive(arm: String, fixture: String?) -> ActiveSnapshot? {
+        if let fixture {
+            return FileManager.default.contents(atPath: fixture).flatMap(ActiveSnapshot.decode)
+        }
+        guard FileManager.default.fileExists(atPath: arm),
+              let data = try? runPython([arm, "active", "--json"], timeout: 5) else { return nil }
+        return ActiveSnapshot.decode(data)
+    }
+
+    /// Пауза, продолжение или «пропустить вперёд» от человека. Движок перепроверяет задачу
+    /// (тот же pid, время старта, команда) и отвечает одной фразой — она уходит в строку уведомления.
+    public func taskAction(_ action: ActiveTaskAction, id: String) {
+        guard !activeTaskBusy.contains(id) else { return }
+        activeTaskBusy.insert(id)
+        let arm = armScript
+        let fixture = ActiveTasksFixture.path()
+        Task { @MainActor in
+            let result = await Task.detached(priority: .userInitiated) {
+                Self.runTaskAction(action, id: id, arm: arm, fixture: fixture)
+            }.value
+            self.activeTaskBusy.remove(id)
+            self.lastMessage = result.message
+            await self.activePoller.refreshNow()
+        }
+    }
+
+    nonisolated static func runTaskAction(_ action: ActiveTaskAction, id: String, arm: String,
+                                          fixture: String?) -> ActiveTaskActionResult {
+        if fixture != nil {
+            return ActiveTaskActionResult(ok: false, id: id, action: action.rawValue,
+                                          text: L("Образец: команда не отправлена"))
+        }
+        guard FileManager.default.fileExists(atPath: arm) else {
+            return ActiveTaskActionResult(ok: false, id: id, action: action.rawValue, text: L("Движок не найден"))
+        }
+        do {
+            // Отказ движок печатает JSON-ом; код выхода при этом может быть ненулевым — ответ всё равно читаем.
+            let data = try runPython([arm, "task", action.rawValue, id, "--by", "human", "--json"],
+                                     timeout: 30, keepOutputOnFailure: true)
+            return ActiveTaskActionResult.parse(data)
+        } catch {
+            return ActiveTaskActionResult(ok: false, id: id, action: action.rawValue,
+                                          text: L("Не удалось выполнить действие"))
+        }
+    }
+
     /// Подключить / отключить агента. Меняет только хуки ARM в его настройках
     /// (с резервной копией); разрешения агента не трогаются.
     public func setAgent(_ name: String, connected: Bool) {
@@ -935,12 +1015,16 @@ public final class DiskCareBridge: ObservableObject {
     }
 
     nonisolated private static func runPython(_ args: [String], timeout: TimeInterval = 950,
-                                                cancellation: ReadOnlyProcessCancellation? = nil) throws -> Data {
-        try run("/usr/bin/python3", args, timeout: timeout, cancellation: cancellation)
+                                                cancellation: ReadOnlyProcessCancellation? = nil,
+                                                keepOutputOnFailure: Bool = false) throws -> Data {
+        try run("/usr/bin/python3", args, timeout: timeout, cancellation: cancellation,
+                keepOutputOnFailure: keepOutputOnFailure)
     }
 
+    /// keepOutputOnFailure: при ненулевом коде выхода вернуть непустой stdout (ответ-отказ в JSON), а не ошибку.
     nonisolated static func run(_ exe: String, _ args: [String], timeout: TimeInterval = 950,
-                                cancellation: ReadOnlyProcessCancellation? = nil) throws -> Data {
+                                cancellation: ReadOnlyProcessCancellation? = nil,
+                                keepOutputOnFailure: Bool = false) throws -> Data {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: cancellation == nil ? exe : "/usr/bin/python3")
         p.arguments = cancellation == nil ? args : ["-c",
@@ -969,7 +1053,7 @@ public final class DiskCareBridge: ObservableObject {
         if cancellation != nil, DispatchTime.now() >= deadline {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
         }
-        guard p.terminationStatus == 0 else {
+        guard p.terminationStatus == 0 || (keepOutputOnFailure && !data.isEmpty && p.terminationReason == .exit) else {
             let detail = (try? String(contentsOf: errorURL, encoding: .utf8)) ?? ""
             throw NSError(domain: "DiskPulse", code: Int(p.terminationStatus),
                           userInfo: [NSLocalizedDescriptionKey: detail.isEmpty ? L("Команда не завершилась успешно") : String(detail.suffix(500))])

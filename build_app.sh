@@ -55,8 +55,10 @@ strip -x "$MACOS_DIR/DiskPulse"
 if [ -f "$DIR/AppIcon.icns" ]; then cp "$DIR/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"; fi
 
 # Cleanup engine (Python 3, standard library only) travels inside the app.
-# cmdclass.py: command parser shared by the guard and ARM; arm.py: Agent Resource Manager.
-cp "$DIR/Engine/diskcare.py" "$DIR/Engine/cmdclass.py" "$DIR/Engine/arm.py" "$DIR/Engine/pressure.py" "$DIR/Engine/schedule.sh" \
+# cmdclass.py: command parser shared by the guard and ARM; arm.py: Agent Resource Manager;
+# activity.py: the live snapshot behind `arm.py active` (imported by arm.py from its own folder).
+cp "$DIR/Engine/diskcare.py" "$DIR/Engine/cmdclass.py" "$DIR/Engine/arm.py" "$DIR/Engine/activity.py" \
+   "$DIR/Engine/pressure.py" "$DIR/Engine/schedule.sh" \
    "$RESOURCES_DIR/engine/"
 chmod +x "$RESOURCES_DIR/engine/diskcare.py" "$RESOURCES_DIR/engine/arm.py" "$RESOURCES_DIR/engine/schedule.sh"
 

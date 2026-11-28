@@ -46,7 +46,11 @@ public final class DiskMonitor: ObservableObject {
     public let care = DiskCareBridge()
     
     @Published public var dashboardVisible = false {
-        didSet { if !dashboardVisible { cancelFullScan() } }
+        didSet {
+            if !dashboardVisible { cancelFullScan() }
+            // «Сейчас пишут на диск» опрашивается только при открытой панели.
+            care.setActiveTasksVisible(dashboardVisible)
+        }
     }
     private var scanTask: Task<Void, Never>?
     private var scanGeneration = UUID()

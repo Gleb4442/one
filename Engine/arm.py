@@ -72,6 +72,8 @@ RESERVATION_TTL = 45              # s: hook grant until the process shows up in 
 RESERVATION_KEEP = 6 * 3600       # s: an unanswered reservation file is dropped after this
 OBSERVED_TTL = 2.0                # s: waiters share one ps scan
 SCHED_LOCK_WAIT = 10.0
+ACQUIRE_LOCK_WAIT = 2.0           # s: one try for the lock in acquire(); busy means "still queued"
+SCHED_BUSY_REASON = "the ARM scheduler is busy"
 HOOK_MAX_WAIT = 5                 # s: briefly wait for a slot before returning to the agent
 TICKET_STALE = 30.0               # s without a waiter heartbeat: skipped for queue order            # s: longer means a bug, so fail open
 EX_TEMPFAIL = 75                  # exit code for rejected or cancelled `arm run`
@@ -517,10 +519,14 @@ def observe(rows, managed_pids=()):
         tool = os.path.basename(command.split()[0]) if command.split() else ""
         return {"swift-build": "swift build", "swift-test": "swift test"}.get(tool) or cmdclass.heavy_command(command)
 
-    out = ObservedPools(parents={str(r[0]): r[1] for r in rows},
-                        labels={str(r[0]): process_label(r[3]) for r in rows})
+    # Labels only for matches: observed_lease() looks up no other pid, and running the
+    # classifier over all ~800 processes took 0.4–9 s on a loaded Mac (16.11).
+    out = ObservedPools(parents={str(r[0]): r[1] for r in rows})
     for pool, rx in OBSERVED_RX.items():
         hits = {r[0] for r in rows if rx.search(r[3])}
+        for pid in hits:
+            if str(pid) not in out.labels:
+                out.labels[str(pid)] = process_label(by_pid[pid][3])
         keep = []
         for pid in hits:
             chain = set(ancestors(pid))
@@ -544,6 +550,9 @@ def observed(managed_pids=(), fresh=False):
     if rows is None:
         return None
     pools = observe(rows, managed_pids)
+    # Stamped when the scan is done: stamped at the start, a scan slower than OBSERVED_TTL
+    # (ps alone takes 2–4 s on a loaded Mac) was never shared and every waiter ran its own.
+    now = time.time()
     try:
         _write_json(OBSERVED_CACHE, {"ts": now, "managed": sorted(managed_pids), "pools": pools,
                                    "parents": pools.parents, "labels": pools.labels})
@@ -554,8 +563,15 @@ def observed(managed_pids=(), fresh=False):
 
 # --- leases, tickets, sessions ----------------------------------------------
 
+class SchedBusy(TimeoutError):
+    """SchedLock stayed busy for its whole wait. acquire() treats it as "still queued"."""
+
+
 class SchedLock:
-    """Short global lock around "read the queue, decide, write the lease"."""
+    """Short global lock around "read the queue, decide, write the lease".
+    Only small file reads and writes belong under it: ps, the classifier, the system
+    snapshot and module imports are taken before (_admission_inputs). Holding it across
+    ps (2–4 s on a loaded Mac) made the other waiters give up (16.11)."""
 
     def __init__(self, wait=SCHED_LOCK_WAIT):
         self.wait = wait
@@ -573,7 +589,7 @@ class SchedLock:
                 if time.monotonic() > deadline:
                     os.close(self.fd)
                     self.fd = None
-                    raise TimeoutError("ARM scheduler lock is busy")
+                    raise SchedBusy("ARM scheduler lock is busy")
                 time.sleep(0.02)
 
     def __exit__(self, *exc):
@@ -759,9 +775,12 @@ def effective_limit(cfg, pool, snap, adaptive_state=None):
 def occupancy(cfg, pool, live_leases, obs, now):
     """How many tasks of this pool are running: managed leases + reservations not yet
     matched by a process in ps + observed processes."""
-    managed = [l for l in live_leases if l.get("pool") == pool and l.get("expires") is None]
-    reservations = sorted((l for l in live_leases if l.get("pool") == pool and l.get("expires") is not None),
-                          key=lambda l: l.get("started", 0))
+    # Paused by a person or an agent (control.json): the slot is free, the disk reserve is not.
+    released_ids, released_pids = _released()
+    managed = [l for l in live_leases if l.get("pool") == pool and l.get("expires") is None
+               and l.get("id") not in released_ids]
+    reservations = sorted((l for l in live_leases if l.get("pool") == pool and l.get("expires") is not None
+                           and l.get("id") not in released_ids), key=lambda l: l.get("started", 0))
     seen = list((obs or {}).get(pool, []))
     # A reservation is "claimed" by an observed process that started after it.
     starts = sorted(now - age for _pid, age in seen)
@@ -773,8 +792,9 @@ def occupancy(cfg, pool, live_leases, obs, now):
             unclaimed += 1
         else:
             starts.pop(hit)
-    return {"managed": len(managed), "reserved": unclaimed, "observed": len(seen),
-            "total": len(managed) + unclaimed + len(seen)}
+    observed_n = sum(1 for pid, _age in seen if pid not in released_pids)
+    return {"managed": len(managed), "reserved": unclaimed, "observed": observed_n,
+            "total": len(managed) + unclaimed + observed_n}
 
 
 def disk_check(cfg, cwd, snap):
@@ -797,10 +817,10 @@ def disk_check(cfg, cwd, snap):
     return None
 
 
-def decide(cfg, cls, snap, live_leases, obs, cwd=None, now=None, adaptive_state=None):
+def decide(cfg, cls, snap, live_leases, obs, cwd=None, now=None, adaptive_state=None, *, pool=None):
     """GRANTED / QUEUED / REJECTED for one task. Pure function of its inputs."""
     now = now or time.time()
-    pool = pool_of(cfg, cls)
+    pool = pool or pool_of(cfg, cls)
     p = cfg["pools"][pool]
     limit = effective_limit(cfg, pool, snap, adaptive_state)
     occ = occupancy(cfg, pool, live_leases, obs, now)
@@ -821,23 +841,24 @@ def decide(cfg, cls, snap, live_leases, obs, cwd=None, now=None, adaptive_state=
     if occ["total"] == 0 and heavy_running == 0:
         return dict(base, decision=GRANTED, reason="nothing heavy is running")
     if occ["total"] >= limit:
-        return dict(base, decision=QUEUED, reason=f"{occ['total']} of {limit} {pool} slots busy")
+        return dict(base, decision=QUEUED, blocked_on="slots", reason=f"{occ['total']} of {limit} {pool} slots busy")
 
     m = snap.get("mem") or {}
     if p.get("mem") and heavy_running > 0:
         pressure = m.get("pressure_level") or 0
         avail = m.get("available")
         if pressure >= 2:
-            return dict(base, decision=QUEUED, reason="memory pressure (kernel level warn or worse)")
+            return dict(base, decision=QUEUED, blocked_on="memory_pressure",
+                        reason="memory pressure (kernel level warn or worse)")
         if avail is not None and avail < p.get("mem_gb", 0) * GB and _swap_frac(snap) >= 0.75:
-            return dict(base, decision=QUEUED,
+            return dict(base, decision=QUEUED, blocked_on="memory_available",
                         reason=f"only {avail / GB:.1f} GB memory available and swap is "
                                f"{_swap_frac(snap) * 100:.0f}% full")
     c = snap.get("cpu") or {}
     if p.get("cpu") and occ["total"] > 0 and c.get("load1") is not None:
         room = (c.get("ncpu") or 1) - cfg.get("reserve_cores", 2)
         if c["load1"] > max(1, room):
-            return dict(base, decision=QUEUED,
+            return dict(base, decision=QUEUED, blocked_on="cpu",
                         reason=f"CPU busy (load {c['load1']:.1f} on {c.get('ncpu')} cores)")
     return dict(base, decision=GRANTED, reason="capacity available")
 
@@ -845,7 +866,8 @@ def decide(cfg, cls, snap, live_leases, obs, cwd=None, now=None, adaptive_state=
 # --- C. Scheduler ----------------------------------------------------------------
 
 def _effective_priority(cfg, t, now):
-    return t.get("priority", 0) + (now - t.get("enqueued", now)) / max(1, cfg.get("aging_s", 300))
+    boost = PRIORITY_BOOST if _prioritized(t) else 0   # arm.py task prioritize
+    return boost + t.get("priority", 0) + (now - t.get("enqueued", now)) / max(1, cfg.get("aging_s", 300))
 
 
 def queue_head(cfg, pool, all_tickets, now):
@@ -853,6 +875,34 @@ def queue_head(cfg, pool, all_tickets, now):
     if not mine:
         return None
     return sorted(mine, key=lambda t: (-_effective_priority(cfg, t, now), t.get("enqueued", 0), t["id"]))[0]
+
+
+def pool_order_reason(pool):
+    return f"ждёт своей очереди в пуле {pool}"
+
+
+def pool_wait_reason(decision, snap, obs):
+    pool = decision["pool"]
+    blocked = decision.get("blocked_on")
+    if blocked == "slots":
+        running = decision["running"]
+        _, paused_pids = _released()
+        labels = getattr(obs, "labels", {})
+        holders = [f"{'симулятор' if pool == 'sim' else labels.get(str(pid)) or 'внешняя задача'} PID {pid}"
+                   for pid, _ in (obs or {}).get(pool, []) if pid not in paused_pids]
+        if running["managed"]:
+            holders.append(f"задач ARM: {running['managed']}")
+        if running["reserved"]:
+            holders.append(f"резервов хука: {running['reserved']}")
+        return f"ждёт слота пула {pool} (занято {running['total']} из {decision['limit']}: {', '.join(holders)})"
+    if blocked == "memory_pressure":
+        return f"ждёт памяти для пула {pool} (высокая нагрузка на память)"
+    if blocked == "memory_available":
+        available = snap["mem"]["available"]
+        return f"ждёт памяти для пула {pool} (доступно {_gb(available)}, swap заполнен на {_swap_frac(snap):.0%})"
+    if blocked == "cpu":
+        return f"ждёт разгрузки процессора для пула {pool}"
+    return decision["reason"]
 
 
 def load_adaptive():
@@ -937,13 +987,34 @@ class QueueWake:
         self.fds.clear()
 
 
+def _admission_inputs(with_volumes=True):
+    """The slow reads of one decision, taken before SchedLock: ps and its classification
+    (2–14 s on a loaded Mac), the system snapshot and the adaptive limits. Under the lock
+    acquire() re-reads leases and tickets and checks the managed set still matches."""
+    live = leases()
+    managed = sorted(l.get("child_pid") for l in live if l.get("child_pid"))
+    snap = snapshot(with_volumes=with_volumes)
+    return {"snap": snap, "obs": observed(managed), "managed": managed, "live": live,
+            "adaptive": load_adaptive(), "ts": time.time()}
+
+
+def _lock_wait(deadline):
+    return min(ACQUIRE_LOCK_WAIT, max(0.05, deadline - time.time()))
+
+
 def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run", max_wait=None,
             reservation_ttl=None, extra=None, on_wait=None, sleep=time.sleep, task_id=None, queue_key=None, retry_ticket=None, argv_hash=None, backfill=False):
     """Wait for permission to start a task of class cls.
 
     Returns (outcome, lease_or_None, decision, info). outcome is one of
     granted | rejected | timeout | cancelled | bypass. Never raises for policy
-    reasons; the caller decides what to do on timeout (cfg on_timeout)."""
+    reasons; the caller decides what to do on timeout (cfg on_timeout).
+    A busy scheduler lock is not an error: the waiter stays queued and tries again."""
+    if (cfg["pools"].get(pool_of(cfg, cls)) or {}).get("disk") and "diskcare" not in sys.modules:
+        try:   # reserves() needs proc_start: never import under the lock, nor on max_wait's clock
+            import diskcare  # noqa: F401
+        except Exception:
+            pass
     t_cpu0, t0 = time.process_time(), time.time()
     if not retry_ticket and bypassed() and not disk_enforced(cfg, cls):
         return "bypass", None, {"decision": GRANTED, "reason": "ARM bypass is on"}, {"wait_s": 0.0}
@@ -953,7 +1024,10 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
     ticket = {"v": V, "id": task_id or uuid.uuid4().hex[:12], "class": cls if cls in cfg["classes"] else "default",
               "pool": pool, "priority": cls_cfg.get("priority", 0) if priority is None else priority,
               "pid": os.getpid(), "cwd": cwd, "paths": paths or [], "label": label, "source": source,
-              "enqueued": t0}
+              "enqueued": t0, "session": (extra or {}).get("session")}
+    max_wait = cfg.get("max_wait_s", 1800) if max_wait is None else max_wait
+    deadline = t0 + max_wait
+    busy = {"decision": QUEUED, "pool": pool, "class": ticket["class"], "reason": SCHED_BUSY_REASON, "busy": True}
     disk_mode = queue_mode() if (cfg["pools"].get(pool) or {}).get("disk") else "off"
     if disk_mode != "off":
         try:
@@ -976,31 +1050,40 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
     if disk_mode != "off" and (retry_ticket or (parked_key and any(
             t.get("parked_until") and t.get("queue_id") == parked_key for t in tickets(t0)))):
         # Claim a parked ticket and replace it atomically for other admissions.
-        with SchedLock():
-            parked = next((t for t in tickets()
-                           if t.get("parked_until") and t.get("queue_id") == parked_key), None)
-            if retry_ticket and (not parked or not argv_hash or argv_hash != parked.get("argv_hash")
-                                 or not cwd or os.path.realpath(parked.get("cwd") or "") != cwd
-                                 or parked.get("class") != ticket["class"]):
-                return "rejected", None, {"reason": "ticket expired, already claimed, or for a different command or folder"}, _info(t0, t_cpu0)
-            if parked:
-                ticket["queue_id"] = parked["queue_id"]
-                ticket["enqueued"] = parked.get("enqueued", t0)
-                ticket["agent"] = parked.get("agent")
-                ticket["session"] = parked.get("session")
-            _write_json(tpath, ticket)
-            if parked and parked["id"] != ticket["id"]:
-                _unlink(os.path.join(QUEUE, parked["id"] + ".json"))
+        while True:
+            try:
+                with SchedLock(wait=_lock_wait(deadline)):
+                    parked = next((t for t in tickets()
+                                   if t.get("parked_until") and t.get("queue_id") == parked_key), None)
+                    if retry_ticket and (not parked or not argv_hash or argv_hash != parked.get("argv_hash")
+                                         or not cwd or os.path.realpath(parked.get("cwd") or "") != cwd
+                                         or parked.get("class") != ticket["class"]):
+                        return "rejected", None, {"reason": "ticket expired, already claimed, or for a different command or folder"}, _info(t0, t_cpu0)
+                    if parked:
+                        ticket["queue_id"] = parked["queue_id"]
+                        ticket["enqueued"] = parked.get("enqueued", t0)
+                        if priority is None:
+                            ticket["priority"] = parked.get("priority", ticket["priority"])
+                        ticket["agent"] = parked.get("agent")
+                        ticket["session"] = parked.get("session")
+                    _write_json(tpath, ticket)
+                    if parked and parked["id"] != ticket["id"]:
+                        _unlink(os.path.join(QUEUE, parked["id"] + ".json"))
+                break
+            except SchedBusy:
+                if time.time() >= deadline:   # the parked ticket, if any, keeps its place
+                    return "timeout", None, dict(busy), dict(_info(t0, t_cpu0), ticket=ticket)
+                sleep(random.uniform(0.05, 0.25))
     else:
         _write_json(tpath, ticket)
     logged = None
     backfill_logged = None
     wake = None
     gate = None
-    max_wait = cfg.get("max_wait_s", 1800) if max_wait is None else max_wait
-    deadline = t0 + max_wait
     poll = float(cfg.get("poll_s", 1.0))
     last = None
+    inputs = None
+    refreshes = 0
     try:
         while True:
             if not os.path.exists(tpath):
@@ -1013,64 +1096,97 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
                 pass
             if wake is not None:
                 wake.wait(0)  # discard changes already covered by the next decision
-            with SchedLock():
-                if not os.path.exists(tpath):
-                    return "cancelled", None, {"decision": REJECTED, "reason": "cancelled"}, dict(_info(t0, t_cpu0), ticket=ticket)
-                live = leases(now)
-                everyone = tickets(now)
-                waiting = [t for t in everyone if not t.get("parked_until")]   # nobody there to grant
-                head = queue_head(cfg, pool, waiting, now)
-                if head is not None and head["id"] != ticket["id"]:
-                    ahead = sum(1 for t in waiting if t.get("pool") == pool and t["id"] != ticket["id"]
-                                and _effective_priority(cfg, t, now) >= _effective_priority(cfg, ticket, now))
-                    d = {"decision": QUEUED, "pool": pool, "class": ticket["class"],
-                         "reason": f"{ahead} task(s) ahead in the {pool} queue"}
-                else:
-                    snap = snapshot()
-                    managed = [l.get("child_pid") for l in live if l.get("child_pid")]
-                    obs = observed(managed)
-                    d = decide(decide_cfg, ticket["class"], snap, live, obs, cwd=cwd, now=now,
-                               adaptive_state=load_adaptive())
-                    if obs is None and d["decision"] == QUEUED:
-                        d = dict(d, decision=GRANTED, reason="ps unavailable: failing open")
-                    if disk_mode != "off" and d["decision"] != REJECTED:
-                        gate = disk_gate(cfg, ticket, everyone, obs, now)
-                        red = gate.get("light") == RED
-                        if d["decision"] == GRANTED and red and disk_mode == "on" and backfill_logged is not True:
-                            opportunity = backfill_shadow(cfg, ticket, everyone, now, gate)
-                            if opportunity and opportunity["head_protected"] != backfill_logged:
-                                _log_decision(ticket, gate, "backfill_shadow", opportunity)
-                                backfill_logged = opportunity["head_protected"]
-                        if d["decision"] == GRANTED and red and disk_mode == "on" and backfill:
-                            gate = backfill_gate(cfg, ticket, everyone, gate, now)
+            # Slow reads first, outside the lock, and only for the likely head of the pool
+            # (the others decide nothing but their place). Re-validated under the lock.
+            guess = queue_head(cfg, pool, [t for t in tickets(now) if not t.get("parked_until")], now)
+            likely_head = guess is None or guess["id"] == ticket["id"] or refreshes
+            inputs = _admission_inputs() if likely_head else None
+            logs = []         # queue log lines: written after the lock is released
+            result = None
+            retry_now = False
+            try:
+                with SchedLock(wait=_lock_wait(deadline)):
+                    if not os.path.exists(tpath):
+                        return "cancelled", None, {"decision": REJECTED, "reason": "cancelled"}, dict(_info(t0, t_cpu0), ticket=ticket)
+                    live = leases(now)
+                    everyone = tickets(now)
+                    waiting = [t for t in everyone if not t.get("parked_until")]   # nobody there to grant
+                    head = queue_head(cfg, pool, waiting, now)
+                    managed = sorted(l.get("child_pid") for l in live if l.get("child_pid"))
+                    if head is not None and head["id"] != ticket["id"]:
+                        d = {"decision": QUEUED, "pool": pool, "class": ticket["class"],
+                             "reason": pool_order_reason(pool), "pool_wait": True}
+                        refreshes = 0
+                    elif inputs is None or (inputs["managed"] != managed and refreshes < 2):
+                        # Became the head since the last look, or a managed task started or
+                        # ended after ps ran: read again outside the lock, then decide.
+                        retry_now = True
+                        refreshes += 1
+                    else:
+                        refreshes = 0
+                        snap, obs = inputs["snap"], inputs["obs"]
+                        d = decide(decide_cfg, ticket["class"], snap, live, obs, cwd=cwd, now=now,
+                                   adaptive_state=inputs["adaptive"])
+                        if obs is None and d["decision"] == QUEUED:
+                            d = dict(d, decision=GRANTED, reason="ps unavailable: failing open")
+                        if d["decision"] == QUEUED:
+                            d = dict(d, reason=pool_wait_reason(d, snap, obs), pool_wait=True)
+                        if disk_mode != "off" and d["decision"] == GRANTED:
+                            gate = disk_gate(cfg, ticket, everyone, obs, now, snap=snap, live=live,
+                                             adaptive=inputs["adaptive"])
                             red = gate.get("light") == RED
-                        if d["decision"] == GRANTED and red and disk_mode == "on":
-                            d = dict(d, decision=QUEUED, reason=gate["reason"], disk_red=True, gate=gate)
-                            if logged != gate.get("position"):
-                                logged = gate.get("position")
-                                _log_decision(ticket, gate, "red")
-                        elif d["decision"] == GRANTED and red and logged != "shadow":
-                            logged = "shadow"
-                            _log_decision(ticket, gate, "would_red")
-                    if d["decision"] == GRANTED:
-                        info = _info(t0, t_cpu0)
-                        grant_extra = {}
-                        if disk_mode != "off" and gate:
-                            grant_extra = {"need": ticket.get("need"), "free0": gate.get("free"),
-                                           "others_at_grant": 1 if gate.get("reserves") else 0,
-                                           "queue_id": ticket.get("queue_id"), "typical_s": 900,
-                                           "agent": ticket.get("agent"), "session": ticket.get("session")}
-                            if gate.get("light") == GREEN:
-                                _log_decision(ticket, gate, "grant" if disk_mode == "on" else "would_grant",
-                                              {"wait_s": info["wait_s"], "backfilled": bool(gate.get("backfilled"))})
-                        lease = _grant_lease(cfg, ticket, d, reservation_ttl,
-                                             dict(extra or {}, snap0=_brief(snap), wait_s=info["wait_s"],
-                                                  sched_cpu_s=info["sched_cpu_s"], **grant_extra))
-                        _unlink(tpath)
-                        return "granted", lease, d, info
-                    if d["decision"] == REJECTED:
-                        _unlink(tpath)
-                        return "rejected", None, d, dict(_info(t0, t_cpu0), ticket=ticket)
+                            if red and disk_mode == "on" and backfill_logged is not True:
+                                opportunity = backfill_shadow(everyone, gate)
+                                if opportunity and opportunity["head_protected"] != backfill_logged:
+                                    logs.append((ticket, gate, "backfill_shadow", opportunity))
+                                    backfill_logged = opportunity["head_protected"]
+                            if red and disk_mode == "on" and backfill:
+                                gate = backfill_gate(cfg, ticket, everyone, gate, now)
+                                red = gate.get("light") == RED
+                            if red and disk_mode == "on":
+                                d = dict(d, decision=QUEUED, reason=gate["reason"], disk_red=True, gate=gate)
+                                if logged != gate.get("position"):
+                                    logged = gate.get("position")
+                                    logs.append((ticket, gate, "red", None))
+                            elif red and logged != "shadow":
+                                logged = "shadow"
+                                logs.append((ticket, gate, "would_red", None))
+                        if d["decision"] == GRANTED:
+                            info = _info(t0, t_cpu0)
+                            grant_extra = {}
+                            if disk_mode != "off" and gate:
+                                grant_extra = {"need": ticket.get("need"), "free0": gate.get("free"),
+                                               "others_at_grant": 1 if gate.get("reserves") else 0,
+                                               "queue_id": ticket.get("queue_id"), "typical_s": 900,
+                                               "agent": ticket.get("agent"), "session": ticket.get("session")}
+                                if gate.get("light") == GREEN:
+                                    logs.append((ticket, gate, "grant" if disk_mode == "on" else "would_grant",
+                                                 {"wait_s": info["wait_s"], "backfilled": bool(gate.get("backfilled"))}))
+                            lease = _grant_lease(cfg, ticket, d, reservation_ttl,
+                                                 dict(extra or {}, snap0=_brief(snap), wait_s=info["wait_s"],
+                                                      sched_cpu_s=info["sched_cpu_s"], **grant_extra))
+                            _unlink(tpath)
+                            result = ("granted", lease, d, info)
+                        elif d["decision"] == REJECTED:
+                            _unlink(tpath)
+                            result = ("rejected", None, d, dict(_info(t0, t_cpu0), ticket=ticket))
+                    if result is None and not retry_now:
+                        # Still queued. Say what holds this waiter back, for everyone else's disk gate:
+                        # space is not kept for one that waits for a slot (see disk_gate).
+                        wait_on = "disk" if d.get("disk_red") else "slot"
+                        if ticket.get("wait_on") != wait_on:
+                            ticket["wait_on"] = wait_on
+                            _write_json(tpath, ticket)
+            except SchedBusy:
+                # Someone holds the lock past our try: still queued, the place is kept. Never
+                # an error and never a start without a lease (16.11: 278 such errors in a day).
+                d = dict(busy)
+            for rec in logs:
+                _log_decision(*rec)
+            if result is not None:
+                return result
+            if retry_now:
+                continue
             if on_wait and (last is None or last.get("reason") != d.get("reason")):
                 on_wait(d, now - t0)
             last = d
@@ -1078,19 +1194,17 @@ def acquire(cfg, cls, cwd=None, label="", priority=None, paths=None, source="run
                 _unlink(tpath)
                 info = _info(t0, t_cpu0)
                 info["ticket"] = ticket
-                if disk_mode == "on" and not d.get("disk_red"):
-                    # No timeout path may start without an atomic disk reservation.
-                    g = disk_gate(cfg, ticket, tickets(now) + [ticket], None, now)
-                    d = dict(d, disk_red=g["light"] == RED, gate=g,
-                             reason=g["reason"] if g["light"] == RED else d["reason"])
-                elif source == "hook" and disk_mode != "on" and cfg["pools"][pool].get("disk"):
+                if source == "hook" and disk_mode != "on" and cfg["pools"][pool].get("disk"):
                     # A hook behind another ticket might never have checked its volume.
                     why = disk_check(cfg, cwd, snapshot())
                     if why:
                         return "rejected", None, dict(d, decision=REJECTED, reason=why), info
                 return "timeout", None, d, info
-            # Back off to 3 s while waiting long; jitter so waiters don't align.
-            step = min(3.0, poll * (1 + (now - t0) / 60.0)) * random.uniform(0.8, 1.2)
+            if d.get("busy"):
+                step = random.uniform(0.05, 0.25)   # the lock frees within moments: no backoff
+            else:
+                # Back off to 3 s while waiting long; jitter so waiters don't align.
+                step = min(3.0, poll * (1 + (now - t0) / 60.0)) * random.uniform(0.8, 1.2)
             delay = max(0.05, min(step, deadline - now))
             if source == "run" and disk_mode == "on" and sleep is time.sleep:
                 if wake is None:
@@ -1291,6 +1405,20 @@ def adapt(cfg, pool, now=None, records=None, state=None, save=True):
     return state, change
 
 
+def adapt_unlocked(cfg, pool):
+    """adapt() under SchedLock, with the task log (up to 1 MB of JSON) read before the lock
+    and only when an evaluation is due: parsing it under the lock held it for seconds."""
+    a = cfg.get("adaptive") or {}
+    if not a.get("enabled"):
+        return
+    now = time.time()
+    if now - ((load_adaptive().get("pools") or {}).get(pool) or {}).get("last_eval", 0) < a.get("eval_s", 120):
+        return
+    recs = read_tasks(now - a.get("window_s", 1800))
+    with SchedLock(wait=2):
+        adapt(cfg, pool, now=now, records=recs)
+
+
 # --- D. Process controller: arm run ------------------------------------------------
 
 def _say(msg):
@@ -1318,9 +1446,9 @@ def finish(cfg, lease, outcome, rc, admission, info, t_start, cls, label, source
     record_task(rec)
     if lease is not None:
         lease.release()
+        control_tick(ended="lease:" + lease.data["id"])
     try:
-        with SchedLock(wait=2):
-            adapt(cfg, pool_of(cfg, cls))
+        adapt_unlocked(cfg, pool_of(cfg, cls))
     except Exception as exc:
         log_error("adapt", exc)
 
@@ -1447,8 +1575,9 @@ class HangWatch:
     """Watches one managed command from the wrapper. Never touches anything but that command's tree."""
 
     def __init__(self, cfg, child, label, t_start, quiet=False, clock=time.time, cpu=tree_cpu_s,
-                 waiting=None, say=None):
+                 waiting=None, say=None, paused=None):
         self.wd = watchdog_cfg(cfg)
+        self.paused = paused   # arm.py task pause: a stopped tree spends no CPU and is not hung
         self.child, self.label, self.t_start, self.quiet = child, label, t_start, quiet
         self.clock, self.cpu = clock, cpu
         self.waiting = waiting or (lambda: len(disk_order(cfg, tickets(self.clock()), self.clock())))
@@ -1461,6 +1590,9 @@ class HangWatch:
     def tick(self):
         """One check; returns the verdict acted on."""
         now = self.clock()
+        if self.paused is not None and self.paused():
+            self.samples, self.warned_at = [], None
+            return None
         cpu = self.cpu(self.child.pid)
         if cpu is None:
             return None
@@ -1564,14 +1696,19 @@ def run(argv, cls=None, cwd=None, priority=None, nice=None, max_wait=None, paths
         else:
             def on_wait(d, waited):
                 if not quiet:
-                    _say(f"waiting ({d.get('reason')})")
+                    _say(f"ожидание: {d['reason']}" if d.get("pool_wait") else f"waiting ({d.get('reason')})")
             session = os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_SESSION_ID") or ""
             admission, lease, decision, info = acquire(cfg, cls, cwd=cwd, label=label, priority=priority,
                                                        paths=paths, max_wait=max_wait, on_wait=on_wait,
                                                        retry_ticket=retry_ticket, argv_hash=argv_digest(swift),
+                                                       extra={"session": _env_session()},
                                                        backfill=bool(swift and swift[1] == "test" and "--skip-build" in swift),
                                                        queue_key=_queue_key({"session_id": session}, cwd,
                                                                             "run:" + repr(argv)))
+    except SchedBusy as exc:   # acquire() waits through a busy lock; never a start without a lease
+        log_error("run/acquire", exc)
+        _say("not started: the ARM scheduler stayed busy, retry the command")
+        return EX_TEMPFAIL
     except Exception as exc:   # ARM itself failed: run the command anyway
         log_error("run/acquire", exc)
         if retry_ticket or disk_enforced(cfg or default_config(), cls):
@@ -1594,6 +1731,9 @@ def run(argv, cls=None, cwd=None, priority=None, nice=None, max_wait=None, paths
         if admission == "timeout" and decision.get("disk_red"):
             ticket = park_ticket(info["ticket"], decision["gate"], cfg)
             _say(red_text(ticket, decision["gate"], info["wait_s"]))
+        elif admission == "timeout" and decision.get("pool_wait") and disk_enforced(cfg, cls):
+            ticket = park_ticket(info["ticket"], {}, cfg)
+            _say(pool_refusal_text(ticket, decision["reason"], cfg))
         else:
             _say(f"not started: {decision.get('reason')}")
         return EX_TEMPFAIL
@@ -1629,7 +1769,7 @@ def run(argv, cls=None, cwd=None, priority=None, nice=None, max_wait=None, paths
     stop_sampling = sampler = None
     if lease is not None:
         from diskcare import proc_start
-        lease.update(child_pid=child.pid, child_start=proc_start(child.pid))
+        lease.update(child_pid=child.pid, child_start=proc_start(child.pid), session=_env_session())
         if allocated_before is not None:
             stop_sampling = threading.Event()
 
@@ -1644,15 +1784,25 @@ def run(argv, cls=None, cwd=None, priority=None, nice=None, max_wait=None, paths
     # it. SIGTERM/SIGHUP sent to the wrapper (an agent cancelling the command, or
     # `arm cancel`) are forwarded to the child.
     def forward(signum, _frame):
+        if ctl is not None and ctl.paused():
+            ctl.continue_for_signal()
         try:
             child.send_signal(signum)
         except OSError:
             pass
 
+    ctl = None
+    if lease is not None:
+        try:
+            ctl = ControlWatch(lease.data["id"], label)
+            ctl.start()
+        except Exception as exc:
+            log_error("control watch start", exc)
+            ctl = None
     watch = None
     if lease is not None and cfg:
         try:
-            watch = HangWatch(cfg, child, label, t_start, quiet=quiet)
+            watch = HangWatch(cfg, child, label, t_start, quiet=quiet, paused=ctl.paused if ctl else None)
             watch.start()
         except Exception as exc:
             log_error("hang watch start", exc)
@@ -1671,6 +1821,8 @@ def run(argv, cls=None, cwd=None, priority=None, nice=None, max_wait=None, paths
     finally:
         if watch is not None:
             watch.stop()
+        if ctl is not None:
+            ctl.stop()
         if sampler is not None:
             stop_sampling.set()
             sampler.join()
@@ -1933,14 +2085,41 @@ def disk_order(cfg, all_tickets, now):
     return sorted(mine, key=lambda t: (-_effective_priority(cfg, t, now), t.get("enqueued", 0), t["id"]))
 
 
-def disk_gate(cfg, ticket, all_tickets, obs, now, free=None):
-    """Green only if free − reserves − what the head of the line needs − own need stays above the floor.
-    Only the head is held for (13.11): summing every waiter ahead asked the fourth in line for
-    floor + 3 × 3 GB + its own, so on a Mac hovering at 9–12 GB free nothing ever started and the
-    queue stood for hours with no build running. The head still cannot be overtaken by anyone who
-    would delay it, and each waiter becomes the head in its turn (aging).
-    With no build running or reserved, the lower idle floor applies: a lone build may start.
-    Missing measurements and errors deny admission in enforced mode."""
+def disk_pool_waits(cfg, order, snap, live, obs, now, adaptive):
+    """Check pool readiness in disk order using the same inputs as admission.
+
+    Parked tickets retain their place but do not become the live head of a pool.
+    They can protect disk space as long as a retry could take a slot.
+    """
+    cfg = dict(cfg, guard_gb=0)
+    waits = {}
+    live_heads = set()
+    for t in order:
+        pool = t["pool"]
+        if pool in live_heads:
+            waits[t["id"]] = pool_order_reason(pool)
+            continue
+        if not t.get("parked_until"):
+            live_heads.add(pool)
+        d = decide(cfg, t.get("class") or "default", snap, live, obs, cwd=t.get("cwd"),
+                   now=now, adaptive_state=adaptive, pool=pool)
+        # Admission fails open on an unavailable ps snapshot. Keep the disk
+        # protection for a head that could be admitted on that path.
+        if d["decision"] == QUEUED and obs is not None:
+            waits[t["id"]] = pool_wait_reason(d, snap, obs)
+        elif d["decision"] == REJECTED:
+            waits[t["id"]] = "рабочая папка недоступна"
+    return waits
+
+
+def disk_queue_inputs(cfg, order, now):
+    inputs = _admission_inputs(with_volumes=False)
+    waits = disk_pool_waits(cfg, order, inputs["snap"], inputs["live"], inputs["obs"], now, inputs["adaptive"])
+    return inputs["obs"], waits
+
+
+def disk_gate(cfg, ticket, all_tickets, obs, now, free=None, *, snap=None, live=None, adaptive=None, waits=None):
+    """Protect the first eligible ticket per pool and enforce the disk floor."""
     try:
         floor = float(disk_cfg(cfg)["floor_gb"]) * GB
         idle_floor = float(disk_cfg(cfg).get("floor_idle_gb", disk_cfg(cfg)["floor_gb"])) * GB
@@ -1949,13 +2128,23 @@ def disk_gate(cfg, ticket, all_tickets, obs, now, free=None):
         ids = [t["id"] for t in order]
         pos = ids.index(ticket["id"]) + 1 if ticket["id"] in ids else len(ids) + 1
         ahead = order[:pos - 1]
-        ahead_need = int(ahead[0].get("need") or 0) if ahead else 0
+        if waits is None:
+            waits = disk_pool_waits(cfg, ahead, snapshot(with_volumes=False) if snap is None else snap,
+                                    leases(now) if live is None else live, obs, now,
+                                    load_adaptive() if adaptive is None else adaptive)
+        contenders = [t for t in ahead if t["id"] not in waits]
+        first_by_pool = {}
+        for t in contenders:
+            first_by_pool.setdefault(t["pool"], t)
+        ahead_need = sum(int(t.get("need") or 0) for t in first_by_pool.values())
         res_items, res = reserves(cfg, now, obs)
-        if not res and not ahead:
+        if not res and not contenders:
             floor = min(floor, idle_floor)
         need = int(ticket.get("need") or 0)
         out = {"position": pos, "waiting": len(order), "free": free, "reserves": res, "need": need,
-               "ahead_need": ahead_need, "floor": int(floor), "need_why": ticket.get("need_why"),
+               "ahead_need": ahead_need, "ahead_on_slot": len(ahead) - len(contenders),
+               "ready_ahead": [t["id"] for t in contenders],
+               "floor": int(floor), "need_why": ticket.get("need_why"),
                "observed_reserved": sum(i["bytes"] for i in res_items if i.get("observed"))}
         if free is None:
             return dict(out, light=RED, reason="не удалось измерить диск")
@@ -1967,7 +2156,8 @@ def disk_gate(cfg, ticket, all_tickets, obs, now, free=None):
         if res:
             parts.append(f"идущие сборки держат {_gb(res)}")
         if ahead_need:
-            parts.append(f"первому в очереди нужно {_gb(ahead_need)}")
+            who = "первому в очереди" if len(first_by_pool) == 1 else "готовым заявкам впереди"
+            parts.append(f"{who} нужно {_gb(ahead_need)}")
         parts.append(f"вам нужно ~{_gb(need)}")
         parts.append(f"пол {_gb(floor)}")
         return dict(out, light=RED, reason=", ".join(parts))
@@ -1976,14 +2166,14 @@ def disk_gate(cfg, ticket, all_tickets, obs, now, free=None):
         return {"light": RED, "reason": "ошибка проверки диска", "position": 0, "error": True}
 
 
-def backfill_shadow(cfg, ticket, all_tickets, now, gate):
+def backfill_shadow(all_tickets, gate):
     """Observe which disk-blocked candidates fit, with or without protecting the head."""
-    if gate.get("error") or gate.get("free") is None or gate.get("position", 0) < 2:
+    if gate.get("error") or gate.get("free") is None or not gate.get("ready_ahead"):
         return None
     available = gate["free"] - gate["reserves"] - gate["floor"]
     if available < gate["need"]:
         return None
-    head = disk_order(cfg, all_tickets, now)[0]
+    head = next(t for t in all_tickets if t["id"] == gate["ready_ahead"][0])
     head_need = int(head.get("need") or 0)
     return {"head_id": head.get("queue_id") or head["id"], "head_need": head_need,
             "head_protected": head_need > 0 and available - gate["need"] >= head_need}
@@ -1994,7 +2184,8 @@ def backfill_gate(cfg, ticket, all_tickets, gate, now):
     if disk_cfg(cfg).get("backfill") != "on" or gate.get("error") or gate.get("free") is None:
         return gate
     order = disk_order(cfg, all_tickets, now)
-    ahead = order[:gate["position"] - 1]
+    ready = set(gate["ready_ahead"])
+    ahead = [t for t in order[:gate["position"] - 1] if t["id"] in ready]
     protected = [t for i, t in enumerate(ahead) if i == 0 or not t.get("parked_until")]
     if len(protected) == len(ahead) or any(t["pool"] == ticket["pool"] for t in protected):
         return gate
@@ -2076,6 +2267,13 @@ def red_text(ticket, gate, wait_s, modes=None):
             f"затем повторите исходную команду.")
 
 
+def pool_refusal_text(ticket, reason, cfg):
+    minutes = int(float(disk_cfg(cfg)["park_ttl_s"]) // 60)
+    return (f"«{ticket['label']}» не запущена: {reason}. Место в очереди сохранено на {minutes} мин. "
+            f"Проверьте готовность через arm.py wait-space --ticket {ticket['queue_id']}, "
+            f"затем повторите исходную команду.")
+
+
 def wait_space(cwd, timeout=600, ticket_id=None, sleep=time.sleep):
     """Wait for disk admission. A fresh hook check is still required when retrying."""
     headroom = GB // 2
@@ -2091,8 +2289,12 @@ def wait_space(cwd, timeout=600, ticket_id=None, sleep=time.sleep):
             ticket = next((t for t in waiting if t.get("queue_id") == ticket_id), None) if ticket_id else None
             if ticket is None:
                 return {"ready": False, "reason": "disk queue ticket missing or expired; retry the original command"}
-            gate = disk_gate(cfg, ticket, waiting, observed(), now, free=free)
-            reason = None if gate["light"] == GREEN and not gate.get("error") else gate["reason"]
+            order = disk_order(cfg, waiting, now)
+            obs, waits = disk_queue_inputs(cfg, order, now)
+            reason = waits.get(ticket["id"])
+            if reason is None:
+                gate = disk_gate(cfg, ticket, waiting, obs, now, free=free, waits=waits)
+                reason = None if gate["light"] == GREEN else gate["reason"]
             if reason is None:
                 minimum = free - gate["left"] + gate["floor"] + headroom
                 if free < minimum:
@@ -2116,8 +2318,11 @@ def clear_demand(cfg, free, now=None):
     floor = float(dq["floor_gb"]) * GB
     order = disk_order(cfg, tickets(now), now)
     if order:
-        _, res = reserves(cfg, now, observed() or {})
-        first = order[0]
+        obs, waits = disk_queue_inputs(cfg, order, now)
+        first = next((t for t in order if t["id"] not in waits), None)
+        if first is None:
+            return None
+        _, res = reserves(cfg, now, obs)
         target = int(floor + res + int(first.get("need") or 0))
         if free < target:
             return {"target": target, "reason": f"в очереди {len(order)}: не хватает для первой заявки",
@@ -2325,6 +2530,11 @@ def read_queue_log(hours=None):
 
 
 def why(qid):
+    live = next((t for t in tickets() if qid in (t["id"], t.get("queue_id"))), None)
+    queued = None
+    if live:
+        q = queue_view()
+        queued = next((t for t in q["queue"] if t["id"] == (live.get("queue_id") or live["id"])), None)
     recs = [r for r in read_queue_log() if qid in (r.get("id"), r.get("ticket"), r.get("queue_id"))]
     latest_clear = _read_json(LAST_CLEAR) or {}
     if latest_clear.get("queue_id") != qid:
@@ -2332,10 +2542,18 @@ def why(qid):
     task_ids = {r.get("ticket") for r in recs} - {None}
     task_ids.add(qid)
     results = [r for r in read_tasks() if r.get("id") in task_ids or r.get("queue_id") == qid]
-    if not recs and not results and not latest_clear:
+    if not recs and not results and not latest_clear and queued is None:
         return {"found": False, "text": f"Записей о {qid} нет."}
     text = []
+    if queued:
+        text.append(f"{qid}: «{queued['command']}» в очереди, номер {queued['n']}.")
+        if queued.get("reason"):
+            text.append(f"Причина: {queued['reason']}.")
+        if queued["parked"]:
+            text.append("Ждёт повтора команды.")
     if recs:
+        if queued:
+            text.append("Предыдущие решения:")
         text.extend(render_queue_reason(qid, recs))
     for clear in [r for r in recs if r.get("queue_id") == qid and r.get("items")][-10:]:
         freed = clear.get("bytes")
@@ -2351,7 +2569,10 @@ def why(qid):
         before, after = result.get("git_head_start"), result.get("git_head_end")
         if before and after:
             text.append(f"Git HEAD: {before} → {after}" + (" (изменился)" if before != after else ""))
-    return {"found": True, "text": "\n".join(text), "records": recs[-10:], "results": results[-10:], "latest_clear": latest_clear}
+    out = {"found": True, "text": "\n".join(text), "records": recs[-10:], "results": results[-10:], "latest_clear": latest_clear}
+    if queued:
+        out["queued"] = queued
+    return out
 
 
 def render_queue_reason(qid, recs):
@@ -2376,12 +2597,22 @@ def queue_view(cfg=None):
     cfg = cfg or load_config()
     now = time.time()
     order = disk_order(cfg, tickets(now), now)
-    res_items, res = reserves(cfg, now, observed() or {})
-    return {"mode": queue_mode(), "free": _free_now(), "floor": int(float(disk_cfg(cfg)["floor_gb"]) * GB), "reserves": res,
-            "reserve_items": res_items,
-            "queue": [{"n": i + 1, "id": t.get("queue_id") or t.get("id"), "command": t.get("label"), "cwd": _short(t.get("cwd")),
-                       "need": t.get("need"), "waits_s": int(now - t.get("enqueued", now)), "parked": bool(t.get("parked_until"))}
-                      for i, t in enumerate(order)]}
+    obs, waits = disk_queue_inputs(cfg, order, now)
+    res_items, res = reserves(cfg, now, obs)
+    free = _free_now()
+    queue = []
+    for i, t in enumerate(order):
+        reason = waits.get(t["id"])
+        wait_on = "slot" if reason else None
+        if not reason:
+            gate = disk_gate(cfg, t, order, obs, now, free=free, waits=waits)
+            if gate["light"] == RED:
+                reason, wait_on = gate["reason"], "disk"
+        queue.append({"n": i + 1, "id": t.get("queue_id") or t.get("id"), "command": t.get("label"),
+                      "cwd": _short(t.get("cwd")), "need": t.get("need"), "waits_s": int(now - t.get("enqueued", now)),
+                      "parked": bool(t.get("parked_until")), "wait_on": wait_on, "pool": t["pool"], "reason": reason})
+    return {"mode": queue_mode(), "free": free, "floor": int(float(disk_cfg(cfg)["floor_gb"]) * GB),
+            "reserves": res, "reserve_items": res_items, "queue": queue}
 
 
 def queue_report(hours=24.0):
@@ -2414,7 +2645,40 @@ def queue_report(hours=24.0):
 # capacity, or refuses below guard_gb exactly like the old guard.
 
 def hook(stdin_text, sleep=time.sleep):
-    """Returns (exit_code, stdout_text, stderr_text)."""
+    """Returns (exit_code, stdout_text, stderr_text). Around admission: the auto-resume check
+    (one stat when nothing is paused) and this session's pending DiskPulse messages."""
+    pre = None
+    try:
+        data = json.loads(stdin_text or "{}")
+        if isinstance(data, dict) and (data.get("hook_event_name") or "PreToolUse") == "PreToolUse":
+            pre = data
+    except ValueError:
+        pass
+    if pre is not None:
+        control_tick()
+    code, out, err = _hook_admit(stdin_text, sleep)
+    sid = pre.get("session_id") if pre is not None else None
+    if not isinstance(sid, str) or not sid or not os.path.exists(os.path.join(INBOX, sid + ".jsonl")):
+        return code, out, err
+    try:
+        note = inbox_hook_text(sid)
+    except Exception as exc:
+        log_error("inbox", exc)
+        note = None
+    if not note:
+        return code, out, err
+    if code == 2:
+        return code, out, (err + "\n" if err else "") + note
+    try:
+        obj = json.loads(out) if out else {}
+    except ValueError:
+        obj = {}
+    obj = obj if isinstance(obj, dict) else {}
+    obj["systemMessage"] = note + ("\n" + obj["systemMessage"] if obj.get("systemMessage") else "")
+    return code, json.dumps(obj, ensure_ascii=False), err
+
+
+def _hook_admit(stdin_text, sleep=time.sleep):
     try:
         data = json.loads(stdin_text or "{}")
     except ValueError:
@@ -2460,15 +2724,17 @@ def hook(stdin_text, sleep=time.sleep):
                    "command": cmdclass.heavy_command(command) or cls, "cwd": _short(cwd), "light": RED,
                    "reason": d.get("reason"), "free": _free_now()})
         return 2, "", _refusal(d.get("reason"), command)
-    if outcome == "timeout" and d.get("disk_red"):
-        # Red, and said plainly: never a silent permission. Exit 2 with text on stderr is the
-        # hook's "deny"; the command does not start, and the retry finds its place.
+    if outcome == "timeout" and (d.get("disk_red") or (d.get("pool_wait") and disk_enforced(cfg, cls))):
+        # Exit 2 is the hook's deny; the retry finds the same place in the queue.
         ticket = info.get("ticket") or {}
         gate = d.get("gate") or {}
         park_ticket(ticket, gate, cfg)
-        _log_decision(ticket, gate, "timeout_red", {"wait_s": info.get("wait_s", 0)})
-        ticket["parked_for"] = float(disk_cfg(cfg)["park_ttl_s"])
-        message = red_text(ticket, gate, info.get("wait_s", 0))
+        if d.get("disk_red"):
+            _log_decision(ticket, gate, "timeout_red", {"wait_s": info.get("wait_s", 0)})
+            ticket["parked_for"] = float(disk_cfg(cfg)["park_ttl_s"])
+            message = red_text(ticket, gate, info.get("wait_s", 0))
+        else:
+            message = f"ARM: {pool_refusal_text(ticket, d['reason'], cfg)}"
         if swift:
             prefix = f"/usr/bin/python3 {_shellquote(os.path.abspath(__file__))} run --ticket {ticket['queue_id']} --"
             message += (f" Для одного автоматического запуска отправьте в фоновом shell-вызове: "
@@ -2555,8 +2821,7 @@ def _hook_post(data, event, command):
                      "admission": res.get("admission", "granted"), "sched_cpu_s": res.get("sched_cpu_s", 0),
                      "snap0": res.get("snap0"), "snap1": snap1, "need": res.get("need"), "growth": growth,
                      "enospc": "No space left" in json.dumps(resp, ensure_ascii=False)[:200000] if resp else False})
-        with SchedLock(wait=2):
-            adapt(cfg, res.get("pool") or "default")
+        adapt_unlocked(cfg, res.get("pool") or "default")
     except Exception as exc:
         log_error("hook post", exc)
     return 0, "", ""
@@ -2701,6 +2966,1000 @@ def render_status(st):
     return "\n".join(lines)
 
 
+# --- G. Task control: pause, resume, let one go first (docs/ACTIVE_TASKS.md) -------------
+#
+# A person or an agent pauses a running task, resumes it, or lets one task go first. Every
+# signal goes through diskcare.throttle_manual: the same pid, the same start time, the same
+# command, this user only, SIGSTOP/SIGCONT of the whole tree, never a kill. control.json says
+# what is paused, by whom and for whom. A paused task keeps its disk reserve, but its pool slot
+# is free (occupancy), so the task that goes first is admitted; on resume it counts again before
+# any new admission. ARM has no daemon, so what was paused for a priority task is resumed by
+# whoever comes by first (control_tick): the finish of that task's lease, the paused tasks' own
+# `arm run` wrappers, every hook call, CLI calls and the DiskPulse watch.
+
+CONTROL_FILE = os.path.join(ARM_DIR, "control.json")
+CONTROL_RATE_FILE = os.path.join(ARM_DIR, "control-rate.json")
+INBOX = os.path.join(ARM_DIR, "inbox")
+ACTIVE_CACHE = os.path.join(ARM_DIR, "active.json")
+THROTTLE_STATE = os.path.join(STATE_DIR, "throttle.json")
+CONTROL_DEFAULTS = {"agents": "on", "priority_max_s": 7200, "agent_actions": 6, "agent_window_s": 600}
+PRIORITY_BOOST = 10 ** 6          # a prioritised ticket is the head of its pool
+INBOX_SHOW = 3                    # messages per hook call
+INBOX_KEEP = 200                  # lines kept per session file
+CONTROL_TICK_S = 5.0              # the wrapper's auto-resume check while something is in effect
+SESSION_ENV = ("CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
+_TASK_ID_RX = re.compile(r"^(lease|proc|session):(\S{1,200})$")
+_SID_RX = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_RENDER_RX = re.compile(r"(^|/)(ffmpeg|blender)(\s|$)|(^|[\s/])remotion(-cli(\.js)?)?\s+render\b")
+_control_cache = {"key": None, "data": None}
+
+
+def control_cfg(cfg=None):
+    c = _merge(CONTROL_DEFAULTS, (cfg or {}).get("control") or {})
+    if c.get("agents") not in ("on", "own", "off"):
+        c["agents"] = "on"
+    return c
+
+
+def _control_empty():
+    return {"v": V, "paused": {}, "priority": [], "priority_meta": {}}
+
+
+def control_load():
+    """control.json as {paused: {id: entry}, priority: [ids], priority_meta: {id: meta}}."""
+    data = _read_json(CONTROL_FILE) or {}
+    out = _control_empty()
+    if isinstance(data.get("paused"), dict):
+        out["paused"] = {k: v for k, v in data["paused"].items() if isinstance(k, str) and isinstance(v, dict)}
+    if isinstance(data.get("priority"), list):
+        out["priority"] = [x for x in data["priority"] if isinstance(x, str)]
+    if isinstance(data.get("priority_meta"), dict):
+        out["priority_meta"] = {k: v for k, v in data["priority_meta"].items() if isinstance(v, dict)}
+    return out
+
+
+def _control_cached():
+    """control.json, re-read only when it changes: occupancy() asks for it per pool in every
+    decision. None when the file is absent (nothing paused, nothing prioritised)."""
+    try:
+        st = os.stat(CONTROL_FILE)
+    except OSError:
+        return None
+    key = (st.st_ino, st.st_mtime_ns, st.st_size)
+    if _control_cache["key"] != key:
+        _control_cache["key"], _control_cache["data"] = key, control_load()
+    return _control_cache["data"]
+
+
+def control_save(data):
+    """Caller holds SchedLock. With nothing in effect the file is removed, so hot paths
+    (hook, occupancy) see no file at all."""
+    _ensure_dirs()
+    data = dict(data, v=V, ts=round(time.time(), 3))
+    data["priority_meta"] = {k: v for k, v in data.get("priority_meta", {}).items() if k in data["priority"]}
+    if not data["paused"] and not data["priority"]:
+        _unlink(CONTROL_FILE)
+    else:
+        _write_json(CONTROL_FILE, data)
+    _control_cache["key"] = None
+
+
+def _released():
+    """(lease ids, pids) whose pool slot is free because a person or an agent paused them."""
+    data = _control_cached()
+    if not data or not data["paused"]:
+        return frozenset(), frozenset()
+    ids, pids = set(), set()
+    for tid, e in data["paused"].items():
+        kind, _, rest = tid.partition(":")
+        if kind == "lease":
+            ids.add(rest)
+        for alias in e.get("aliases") or []:
+            if isinstance(alias, str) and alias.startswith("lease:"):
+                ids.add(alias[6:])
+        for p in e.get("pids") or []:
+            if isinstance(p, dict) and isinstance(p.get("pid"), int):
+                pids.add(p["pid"])
+    return ids, pids
+
+
+def _prioritized(ticket):
+    data = _control_cached()
+    if not data or not data["priority"]:
+        return False
+    return any(x and "lease:" + str(x) in data["priority"] for x in (ticket.get("id"), ticket.get("queue_id")))
+
+
+def _wake_waiters():
+    try:
+        os.makedirs(SPACE_WAKE, mode=0o700, exist_ok=True)
+        os.utime(SPACE_WAKE, None)
+    except OSError:
+        pass
+
+
+def _proc_start(pid):
+    """Kernel start time "sec.usec" of this user's process, or None. The same value as
+    diskcare.proc_start, without importing diskcare (hook and wrapper paths)."""
+    if not isinstance(pid, int) or pid <= 1:
+        return None
+    try:
+        class BsdInfo(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint32) for n in
+                        ("flags", "status", "xstatus", "pid", "ppid", "uid", "gid",
+                         "ruid", "rgid", "svuid", "svgid", "reserved")] + [
+                        ("comm", ctypes.c_char * 16), ("name", ctypes.c_char * 32)] + [
+                        (n, ctypes.c_uint32) for n in ("nfiles", "pgid", "pjobc", "tdev", "tpgid")] + [
+                        ("nice", ctypes.c_int32), ("start_sec", ctypes.c_uint64), ("start_usec", ctypes.c_uint64)]
+        info = BsdInfo()
+        fn = ctypes.CDLL("/usr/lib/libSystem.dylib").proc_pidinfo
+        fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        fn.restype = ctypes.c_int
+        if fn(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info):
+            return None
+        if info.pid != pid or info.uid != os.getuid():
+            return None
+        return f"{info.start_sec}.{info.start_usec:06d}"
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _same_start(a, b):
+    """Starts as "sec.usec" or whole epoch seconds (proc:<pid>-<start epoch> ids)."""
+    try:
+        return a is not None and b is not None and int(float(a)) == int(float(b))
+    except (TypeError, ValueError):
+        return False
+
+
+def _env_session():
+    return next((os.environ[k] for k in SESSION_ENV if os.environ.get(k)), None)
+
+
+def _short_sid(sid):
+    return (sid or "?")[:8]
+
+
+def _active_cache():
+    """The Phase 1 snapshot cache (Engine/activity.py writes it), for titles; {} if absent."""
+    data = _read_json(ACTIVE_CACHE) or {}
+    if isinstance(data.get("result"), dict):   # activity.py keeps {ts, done, result, samples}
+        data = data["result"]
+    return data if isinstance(data.get("tasks"), list) else {}
+
+
+def _session_title(sid):
+    if not sid:
+        return None
+    for t in _active_cache().get("tasks", []):
+        if isinstance(t, dict) and t.get("session_id") == sid and t.get("session_title"):
+            return t["session_title"]
+    return None
+
+
+def _dur(seconds):
+    s = int(seconds or 0)
+    return f"{s // 3600} ч" if s >= 3600 and s % 3600 == 0 else f"{max(1, round(s / 60))} мин"
+
+
+def _who(by, sid):
+    if by == "human":
+        return "человеком"
+    if by in ("auto", "queue"):
+        return "DiskPulse"
+    title = _session_title(sid)
+    return f"агентом «{title}»" if title else f"агентом {_short_sid(sid)}"
+
+
+# --- inbox: what an agent is told about its tasks ------------------------------------------
+
+def _inbox_path(sid):
+    return os.path.join(INBOX, sid + ".jsonl") if sid and _SID_RX.match(sid) and ".." not in sid else None
+
+
+def inbox_post(sid, action, tid, text, by=None):
+    path = _inbox_path(sid)
+    if not path:
+        return False
+    try:
+        os.makedirs(INBOX, mode=0o700, exist_ok=True)
+        _append_capped(path, json.dumps({"ts": round(time.time(), 3), "action": action, "id": tid, "by": by,
+                                         "text": text, "read": False}, ensure_ascii=False), 256 * 1024)
+        return True
+    except OSError:
+        return False
+
+
+def _inbox_rows(path):
+    rows = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    rows.append(r)
+    except OSError:
+        pass
+    return rows
+
+
+def inbox_take(sid, limit=INBOX_SHOW):
+    """Up to `limit` unread messages, marked read; plus how many unread are left."""
+    path = _inbox_path(sid)
+    if not path or not os.path.exists(path):
+        return [], 0
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        return [], 0
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        rows = _inbox_rows(path)
+        unread = [r for r in rows if not r.get("read")]
+        if not unread:
+            return [], 0
+        taken = unread[:limit]
+        for r in taken:
+            r["read"] = True
+        rows = rows[-INBOX_KEEP:]
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+        os.replace(tmp, path)
+        return taken, len(unread) - len(taken)
+    except OSError:
+        return [], 0
+    finally:
+        os.close(fd)
+
+
+def inbox_list(sid=None, limit=50):
+    if sid:
+        path = _inbox_path(sid)
+        names = [os.path.basename(path)] if path else []
+    else:
+        try:
+            names = sorted(n for n in os.listdir(INBOX) if n.endswith(".jsonl"))
+        except OSError:
+            names = []
+    out = []
+    for n in names:
+        for r in _inbox_rows(os.path.join(INBOX, n)):
+            out.append(dict(r, session=n[:-6]))
+    out.sort(key=lambda r: r.get("ts") or 0)
+    return out[-limit:]
+
+
+def inbox_hook_text(sid):
+    taken, left = inbox_take(sid)
+    if not taken:
+        return None
+    lines = [str(r.get("text") or "") for r in taken]
+    if left:
+        lines.append(f"ещё {left} в arm.py inbox")
+    return "\n".join(lines)
+
+
+def control_event(rec):
+    """tasks.jsonl line: event "control". No "ended": metrics never count it as a task."""
+    record_task(dict(rec, event="control", ts=round(time.time(), 3)))
+
+
+# --- the tasks a person or an agent can act on ---------------------------------------------
+
+class _World:
+    """One consistent look at leases, the queue, control and the process table."""
+
+    def __init__(self, cfg=None):
+        import diskcare   # 440 KB: only on the task command path, never in the hook path
+        self.dc = diskcare
+        self.now = time.time()
+        self.cfg = cfg or load_config()
+        self.procs = diskcare.throttle_procs() or []
+        self.by_pid = {p["pid"]: p for p in self.procs}
+        self.live = leases(self.now, include_expired=True)
+        self.queue = [t for t in tickets(self.now) if not t.get("parked_until")]
+        self.control = control_load()
+        self.throttled = {e["pid"]: e for e in diskcare.load_throttle()}
+        self._tasks = None
+
+    def ancestors(self, pid):
+        seen = 0
+        while pid in self.by_pid and seen < 64:
+            pid = self.by_pid[pid]["ppid"]
+            seen += 1
+            if pid <= 1:
+                return
+            yield pid
+
+    def agent_of(self, pid):
+        """The claude/codex process this pid runs under (the pid itself excluded), or None."""
+        for a in self.ancestors(pid):
+            if _AGENT_RX.search(self.by_pid[a]["cmd"]):
+                return a
+        return None
+
+    def run_children(self):
+        return {l["child_pid"]: l for l in self.live
+                if l.get("alive") and l.get("source", "run") == "run" and isinstance(l.get("child_pid"), int)}
+
+    def tasks(self):
+        if self._tasks is None:
+            self._tasks = self._collect()
+        return self._tasks
+
+    def _collect(self):
+        dc, out = self.dc, []
+        children = self.run_children()
+        hooks = [l for l in self.live if l.get("source") == "hook" and isinstance(l.get("agent_pid"), int)]
+        for r in dc.control_roots(self.procs, list(children)):
+            pid = r["pid"]
+            start = dc.proc_start(pid)
+            if not start:
+                continue
+            l = children.get(pid)
+            if l is not None and l.get("child_start") != start:
+                l = None   # the pid was reused: not that lease's child any more
+            t = {"pid": pid, "start": start, "cmd": r["cmd"], "name": dc._build_name(r["cmd"]),
+                 "stopped": r["stopped"], "started": int(float(start)), "agent_pid": self.agent_of(pid),
+                 "aliases": [], "session": None, "cwd": None}
+            if l is not None:
+                t.update(id="lease:" + l["id"], pool=l.get("pool") or "default", label=l.get("label") or t["name"],
+                         cwd=l.get("cwd"), session=l.get("session"), agent=l.get("agent"))
+            else:
+                t.update(id=f"proc:{pid}-{int(float(start))}", pool=self._pool(r["cmd"]),
+                         label=cmdclass.heavy_command(r["cmd"]) or t["name"])
+                chain = set(self.ancestors(pid))
+                for h in hooks:
+                    if h["agent_pid"] in chain and t["started"] >= int(h.get("started") or 0) - 5:
+                        t["aliases"].append("lease:" + h["id"])
+                        t["session"] = t["session"] or h.get("session") or None
+                        t["cwd"] = t["cwd"] or h.get("cwd")
+                        t["agent"] = h.get("agent")
+            t["state"] = "paused" if (t["id"] in self.control["paused"] or r["stopped"]) else "running"
+            out.append(t)
+        for q in self.queue:
+            out.append({"id": "lease:" + q["id"], "pool": q.get("pool") or "default", "label": q.get("label") or "",
+                        "cwd": q.get("cwd"), "session": q.get("session"), "agent_pid": self.agent_of(q.get("pid")),
+                        "pid": None, "start": None, "state": "queued", "started": q.get("enqueued"),
+                        "aliases": ["lease:" + q["queue_id"]] if q.get("queue_id") else [], "stopped": False,
+                        "agent": q.get("agent")})
+        return out
+
+    def _pool(self, cmd):
+        for pool, rx in OBSERVED_RX.items():
+            if rx.search(cmd):
+                return pool
+        if self.dc.THROTTLE_ROOT_RX.match(cmd):
+            return "compile"
+        if _RENDER_RX.search(cmd):
+            return "render"
+        cls = cmdclass.command_class(cmd)
+        return pool_of(self.cfg, cls) if cls else "default"
+
+    def find(self, tid):
+        """(task, None) or (None, refusal text)."""
+        m = _TASK_ID_RX.match(tid or "")
+        if not m:
+            return None, "Непонятный id задачи: нужен lease:…, proc:<pid>-<старт> или session:… из arm.py active."
+        kind, rest = m.groups()
+        if kind == "session":
+            return None, ("Сессию агента DiskPulse не приостанавливает: только её тяжёлую работу "
+                          "(сборку, тесты, рендер, установку). Выберите саму задачу.")
+        for t in self.tasks():
+            if t["id"] == tid or tid in t["aliases"]:
+                return t, None
+        if kind == "proc":
+            pm = re.match(r"^(\d+)-(\d+(?:\.\d+)?)$", rest)
+            if not pm:
+                return None, "Непонятный id процесса: нужен proc:<pid>-<время старта>."
+            pid = int(pm.group(1))
+            start = self.dc.proc_start(pid)
+            if start is None:
+                return None, "Задача уже завершилась — ничего не сделано."
+            if not _same_start(start, pm.group(2)):
+                return None, "Этот pid уже занят другим процессом — ничего не сделано."
+            for t in self.tasks():
+                if t["pid"] == pid:
+                    return None, "Эта задача уже сменила id — обновите список (arm.py active)."
+            return None, ("Это не сборка, тест, рендер или установка этого пользователя — "
+                          "DiskPulse такое не приостанавливает.")
+        if any(l["id"] == rest for l in self.live):
+            return None, "Процесс задачи ещё не виден — попробуйте через несколько секунд."
+        return None, "Такой задачи нет: она уже завершилась или id устарел."
+
+    def title(self, t):
+        for a in _active_cache().get("tasks", []):
+            if isinstance(a, dict) and (a.get("id") == t["id"] or a.get("id") in t.get("aliases", [])) and a.get("title"):
+                return str(a["title"])[:60]
+        cwd = t.get("cwd")
+        if not cwd and t.get("pid"):
+            cwd = _proc_cwds([t["pid"]]).get(t["pid"])
+            t["cwd"] = cwd
+        where = os.path.basename(os.path.normpath(cwd)) if cwd else ""
+        label = t.get("label") or t.get("name") or "задача"
+        return f"{label} · {where}" if where else label
+
+    def throttle_entry(self, t):
+        e = self.throttled.get(t.get("pid"))
+        return e if e and _same_start(e.get("start"), t.get("start")) else None
+
+
+class _Actor:
+    def __init__(self, by, sid, agent_pid, cwd, mode):
+        self.human = by == "human"
+        self.sid = sid
+        self.by = "human" if self.human else f"agent:{sid}"
+        self.agent_pid, self.cwd, self.mode = agent_pid, cwd, mode
+
+    def owns(self, t):
+        if self.sid and t.get("session") and t["session"] == self.sid:
+            return True
+        return bool(self.agent_pid and t.get("agent_pid") == self.agent_pid)
+
+
+def _result(ok, tid, action, text, affected=()):
+    return {"ok": bool(ok), "id": tid, "action": action, "text": text, "affected": list(affected)}
+
+
+def _rate_check(cc, sid, now, record=False):
+    """Seconds to wait before this agent session may act again, 0 if it may. record=True
+    counts one action (call it under SchedLock)."""
+    data = _read_json(CONTROL_RATE_FILE) or {}
+    window = float(cc.get("agent_window_s") or 600)
+    stamps = [t for t in data.get(sid) or [] if isinstance(t, (int, float)) and now - t < window]
+    if record:
+        data = {k: [t for t in v if isinstance(t, (int, float)) and now - t < window]
+                for k, v in data.items() if isinstance(v, list)}
+        data[sid] = stamps + [now]
+        data = {k: v for k, v in data.items() if v}
+        _ensure_dirs()
+        _write_json(CONTROL_RATE_FILE, data)
+        return 0
+    if len(stamps) >= int(cc.get("agent_actions") or 6):
+        return max(1, int(window - (now - min(stamps))))
+    return 0
+
+
+def _pause_one(w, t, actor, reason, priority_for=None, resumes=None):
+    """Stop one task's tree. (control entry, None) or (None, refusal)."""
+    title = w.title(t)
+    if t["state"] == "queued":
+        return None, f"«{title}» ещё ждёт в очереди — ставить на паузу нечего (её можно пропустить вперёд или отменить)."
+    if t["id"] in w.control["paused"] or t.get("stopped"):
+        return None, f"«{title}» уже стоит на паузе."
+    try:
+        r = w.dc.throttle_manual("pause", t["pid"], t["start"], t["name"], procs=w.procs, by=actor.by,
+                                 why=reason, when=f"Продолжится {resumes}." if resumes else None, hold=True,
+                                 extra_roots=list(w.run_children()))
+    except w.dc.Refused as exc:
+        return None, f"«{title}»: {exc}"
+    entry = {"by": actor.by, "session": actor.sid, "reason": reason, "ts": round(time.time(), 3),
+             "resumes": resumes or "вручную", "priority_for": priority_for,
+             "pids": [{"pid": t["pid"], "start": t["start"]}] + list(r.get("children") or []),
+             "name": t["name"], "pool": t.get("pool"), "title": title, "owner_session": t.get("session"),
+             "aliases": t.get("aliases") or []}
+    return entry, None
+
+
+def _resume_entry(dc, entry, by, procs=None, extra_roots=()):
+    """SIGCONT a recorded control pause through throttle_manual. True when the tree runs
+    again or is gone; False when the signal could not be sent now (try again later)."""
+    root = (entry.get("pids") or [{}])[0]
+    pid, start = root.get("pid"), root.get("start")
+    if not isinstance(pid, int) or not start or dc.proc_start(pid) != start:
+        return True   # finished (or killed) while paused: nothing left to continue
+    try:
+        dc.throttle_manual("resume", pid, start, entry.get("name") or "", procs=procs, by=by,
+                           extra_roots=list(extra_roots) + [pid])
+        return True
+    except dc.Refused as exc:
+        text = str(exc)
+        if "уже идёт" in text or "уже завершилась" in text:
+            return True   # continued from elsewhere, or gone
+        if "остановил не DiskPulse" in text:
+            # Our throttle entry is gone, the tree is still stopped: continue it ourselves,
+            # with the same identity checks.
+            for p in entry.get("pids") or []:
+                if isinstance(p, dict) and p.get("start") and dc.proc_start(p.get("pid")) == p["start"]:
+                    dc._throttle_signal(p["pid"], signal.SIGCONT)
+            return True
+        log_error("control resume", exc)
+        return False
+
+
+def _notify_owner(entry_or_task, actor_sid, action, tid, text, by):
+    owner = entry_or_task.get("owner_session") if "owner_session" in entry_or_task else entry_or_task.get("session")
+    if owner and owner != actor_sid:
+        inbox_post(owner, action, tid, text, by)
+
+
+def _authorize(actor, cc, t, action):
+    if actor.human:
+        return None
+    if cc["agents"] == "off":
+        return "Агентам управлять задачами здесь запрещено (arm.json → control.agents = off). Попросите человека."
+    if cc["agents"] == "own" and t is not None and not actor.owns(t):
+        return "Здесь агент может управлять только своими задачами (arm.json → control.agents = own)."
+    return None
+
+
+def task_action(action, tid=None, mine=False, by=None, session=None, reason=None, cfg=None):
+    """arm.py task pause|resume|prioritize. Never raises: a refusal is ok: false with the
+    reason in text (one Russian sentence for the person)."""
+    try:
+        return _task_action(action, tid, mine, by, session, reason, cfg)
+    except Exception as exc:
+        log_error("task " + str(action), exc)
+        return _result(False, tid, action, f"Внутренняя ошибка DiskPulse, ничего не сделано: {exc}")
+
+
+def _task_action(action, tid, mine, by, session, reason, cfg):
+    if action not in ("pause", "resume", "prioritize"):
+        return _result(False, tid, action, "Неизвестное действие: нужно pause, resume или prioritize.")
+    if mine and action != "prioritize":
+        return _result(False, tid, action, "--mine бывает только у prioritize.")
+    if not mine and not tid:
+        return _result(False, tid, action, "Нужен id задачи (arm.py active) или --mine.")
+    env_sid = _env_session()
+    if by not in ("human", "agent"):
+        by = "agent" if (session or env_sid) else "human"
+    if by == "human" and env_sid and not session:
+        by = "agent"   # inside an agent session "human" is not taken on trust
+    try:
+        w = _World(cfg)
+    except Exception as exc:
+        log_error("task world", exc)
+        return _result(False, tid, action, f"DiskPulse не смог прочитать список процессов: {exc}")
+    cc = control_cfg(w.cfg)
+    me = w.agent_of(os.getpid())
+    sid = session or env_sid or (f"pid-{me}" if me else "unknown")
+    actor = _Actor(by, None if by == "human" else sid, me, os.path.realpath(os.getcwd()), cc["agents"])
+    reason = (str(reason).strip()[:200] if reason else "") or None
+    if not actor.human:
+        denied = _authorize(actor, cc, None, action)
+        if denied:
+            return _result(False, tid, action, denied)
+        wait = _rate_check(cc, actor.sid, w.now)
+        if wait:
+            return _result(False, tid, action, f"Слишком много действий подряд: не больше "
+                           f"{cc['agent_actions']} за {int(cc['agent_window_s']) // 60} мин; "
+                           f"следующее — через {max(1, wait // 60)} мин.")
+    if mine:
+        t = _mine(w, actor)
+        if t is None:
+            return _result(False, tid, action, "Своей задачи в очереди или в работе не нашёл — сначала запустите её через arm.py run.")
+        tid = t["id"]
+        err = None
+    else:
+        t, err = (None, None)
+        if tid in w.control["paused"] and action == "resume":
+            t = None
+        else:
+            t, err = w.find(tid)
+    if action == "resume":
+        res = _do_resume(w, actor, cc, tid, t, err)
+    elif err:
+        return _result(False, tid, action, err)
+    else:
+        denied = _authorize(actor, cc, t, action)
+        if denied:
+            return _result(False, tid, action, denied)
+        res = _do_pause(w, actor, t, reason) if action == "pause" else _do_prioritize(w, actor, cc, t, reason)
+    if res["ok"]:
+        if not actor.human:
+            try:
+                with SchedLock(wait=2):
+                    _rate_check(cc, actor.sid, time.time(), record=True)
+            except (TimeoutError, OSError) as exc:
+                log_error("control rate", exc)
+        control_event({"action": action, "id": res["id"], "by": actor.by, "session": actor.sid,
+                       "reason": reason, "affected": res["affected"], "text": res["text"]})
+        _wake_waiters()
+    return res
+
+
+def _mine(w, actor):
+    """The caller's newest queued or running task: by session (or its agent process), else by cwd."""
+    cands = [t for t in w.tasks() if t["state"] in ("queued", "running", "paused")]
+    # The session is the strongest evidence: subagents and other tasks of one claude/codex
+    # process share its pid, so the agent process only decides when no session matches.
+    own = [t for t in cands if actor.sid and t.get("session") == actor.sid] or \
+        [t for t in cands if actor.owns(t)]
+    if not own and actor.cwd:
+        here = actor.cwd
+        own = [t for t in cands if t.get("cwd") and (os.path.realpath(t["cwd"]) == here
+                                                    or os.path.realpath(t["cwd"]).startswith(here + "/"))]
+    if not own:
+        return None
+    return max(own, key=lambda t: (t["state"] != "paused", float(t.get("started") or 0)))
+
+
+def _save_control(update):
+    """Read-modify-write control.json under the scheduler lock."""
+    with SchedLock():
+        data = control_load()
+        update(data)
+        control_save(data)
+        return data
+
+
+def _do_pause(w, actor, t, reason, quiet=False):
+    reason = reason or ("по решению человека" if actor.human else "по просьбе агента")
+    entry, err = _pause_one(w, t, actor, reason)
+    if err:
+        return _result(False, t["id"], "pause", err)
+    _save_control(lambda d: d["paused"].__setitem__(t["id"], entry))
+    who = _who(actor.by, actor.sid)
+    _notify_owner(entry, actor.sid, "pause", t["id"],
+                  f"DiskPulse: «{entry['title']}» приостановлена {who}: {reason}. Процесс не завершён, "
+                  f"команда просто ждёт; продолжится по arm.py task resume {t['id']}.", actor.by)
+    tail = "нажмите «Продолжить»" if actor.human else f"arm.py task resume {t['id']}"
+    return _result(True, t["id"], "pause", f"«{entry['title']}» на паузе: ничего не удалено и не завершено, "
+                   f"место за ней сохранено, слот отдан другим; продолжить — {tail}.", [t["id"]])
+
+
+def _do_resume(w, actor, cc, tid, t, err):
+    entry = w.control["paused"].get(tid)
+    if entry is None and t is not None:
+        entry = w.control["paused"].get(t["id"])
+        tid = t["id"]
+    if entry is None:
+        if t is None:
+            return _result(False, tid, "resume", err or "Такой задачи нет.")
+        title = w.title(t)
+        th = w.throttle_entry(t)
+        if th and not th.get("hold"):
+            if not actor.human:
+                return _result(False, tid, "resume", f"«{title}» приостановил DiskPulse, потому что кончается место; "
+                               f"продолжит сам, когда место вернётся. Агенту эту паузу снимать нельзя.")
+            try:
+                w.dc.throttle_manual("resume", t["pid"], t["start"], t["name"], procs=w.procs,
+                                     extra_roots=list(w.run_children()))
+            except w.dc.Refused as exc:
+                return _result(False, tid, "resume", f"«{title}»: {exc}")
+            return _result(True, tid, "resume", f"«{title}» продолжена по вашему решению.", [tid])
+        if t.get("stopped"):
+            return _result(False, tid, "resume", f"«{title}» остановил не DiskPulse — не трогаю.")
+        return _result(False, tid, "resume", f"«{title}» и так идёт.")
+    pseudo = {"session": entry.get("owner_session"), "agent_pid": None}
+    if not actor.human and cc["agents"] == "own" and not (actor.sid and pseudo["session"] == actor.sid):
+        if not (t is not None and actor.owns(t)):
+            return _result(False, tid, "resume", "Здесь агент может управлять только своими задачами (arm.json → control.agents = own).")
+    if not _resume_entry(w.dc, entry, actor.by, procs=w.procs, extra_roots=list(w.run_children())):
+        return _result(False, tid, "resume", "Очередь сборок занята — не продолжил, попробуйте через минуту.")
+    _save_control(lambda d: d["paused"].pop(tid, None))
+    title = entry.get("title") or tid
+    _notify_owner(entry, actor.sid, "resume", tid, f"DiskPulse: «{title}» продолжена {_who(actor.by, actor.sid)}.", actor.by)
+    return _result(True, tid, "resume", f"«{title}» продолжена.", [tid])
+
+
+def _do_prioritize(w, actor, cc, t, reason):
+    title = w.title(t)
+    affected = []
+    if t["id"] in w.control["paused"]:
+        res = _do_resume(w, actor, cc, t["id"], t, None)
+        if not res["ok"]:
+            return _result(False, t["id"], "prioritize", res["text"])
+        affected.append(t["id"])
+        w.control = control_load()
+        t["state"], t["stopped"] = "running", False
+    elif t.get("stopped"):
+        return _result(False, t["id"], "prioritize", f"«{title}» стоит на паузе не по команде задач — сначала продолжите её.")
+    why = reason or f"пропускает вперёд «{title}»"
+    resumes = f"после «{title}»"
+    rivals = [c for c in w.tasks() if c["id"] != t["id"] and c["state"] == "running" and c.get("pool") == t.get("pool")
+              and c["id"] not in w.control["paused"] and not c.get("stopped")]
+    if not actor.human and cc["agents"] == "own":
+        rivals = [c for c in rivals if actor.owns(c)]
+    paused, refused = {}, []
+    for c in sorted(rivals, key=lambda c: float(c.get("started") or 0)):
+        entry, err = _pause_one(w, c, actor, why, priority_for=t["id"], resumes=resumes)
+        if entry:
+            paused[c["id"]] = entry
+        else:
+            refused.append(err)
+    now = round(time.time(), 3)
+    meta = {"ts": now, "by": actor.by, "session": actor.sid, "reason": reason, "pool": t.get("pool"),
+            "title": title, "pid": t.get("pid"), "start": t.get("start"), "owner_session": t.get("session"),
+            "aliases": t.get("aliases") or [], "max_s": float(cc.get("priority_max_s") or 7200)}
+
+    def update(d):
+        d["paused"].update(paused)
+        if t["id"] not in d["priority"]:
+            d["priority"].append(t["id"])
+        d["priority_meta"][t["id"]] = meta
+    _save_control(update)
+    who = _who(actor.by, actor.sid)
+    for cid, e in paused.items():
+        _notify_owner(e, actor.sid, "pause", cid,
+                      f"DiskPulse: «{e['title']}» приостановлена {who}, чтобы первой прошла «{title}»"
+                      + (f" ({reason})" if reason else "") + f"; продолжится сама после неё, не позже чем через "
+                      f"{_dur(meta['max_s'])}. Процесс не завершён, команда просто ждёт.", actor.by)
+    if t["state"] == "queued":
+        for q in w.tasks():
+            if q["state"] == "queued" and q["id"] != t["id"] and q.get("pool") == t.get("pool"):
+                _notify_owner(q, actor.sid, "overtaken", q["id"],
+                              f"DiskPulse: «{title}» пропущена вперёд {who}; «{w.title(q)}» ждёт после неё.", actor.by)
+    affected += list(paused)
+    names = ", ".join(f"«{e['title']}»" for e in paused.values())
+    max_text = _dur(meta["max_s"])
+    if paused:
+        text = (f"«{title}» идёт первой: приостановлено {len(paused)} ({names}); продолжат сами, "
+                f"когда она закончится, но не позже чем через {max_text}.")
+    elif t["state"] == "queued":
+        text = f"«{title}» первая в очереди своего пула; её пустят, как только освободится слот."
+    else:
+        text = f"«{title}» и так идёт без соперников в своём пуле; если они появятся, она останется первой в очереди."
+    if refused:
+        text += " Не тронул: " + "; ".join(refused[:2])
+    return _result(True, t["id"], "prioritize", text, affected)
+
+
+# --- auto-resume (no daemon: run by whoever comes by) --------------------------------------
+
+def _priority_over(tid, meta, now):
+    """True when the prioritised task ended or its time ran out."""
+    if now - float(meta.get("ts") or now) >= float(meta.get("max_s") or 7200):
+        return True
+    pid, start = meta.get("pid"), meta.get("start")
+    if isinstance(pid, int) and start:
+        return _proc_start(pid) != start
+    kind, _, rest = tid.partition(":")
+    if kind == "lease":
+        names = [rest] + [a[6:] for a in meta.get("aliases") or [] if isinstance(a, str) and a.startswith("lease:")]
+        for n in names:
+            if os.path.exists(os.path.join(QUEUE, n + ".json")):
+                t = _read_json(os.path.join(QUEUE, n + ".json"))
+                if t and (t.get("parked_until") or _pid_alive(t.get("pid"))):
+                    return False
+            lp = os.path.join(LEASES, n + ".json")
+            if os.path.exists(lp) and _lease_alive(lp, now):
+                return False
+        return True
+    return False
+
+
+def _entry_gone(tid, e, now):
+    """A paused entry whose process no longer exists, or whose ARM wrapper died."""
+    root = (e.get("pids") or [{}])[0]
+    if _proc_start(root.get("pid")) != root.get("start"):
+        return "gone"
+    kind, _, rest = tid.partition(":")
+    if kind == "lease" and not _lease_alive(os.path.join(LEASES, rest + ".json"), now):
+        return "orphan"   # wrapper is gone: continue the child so it is not left stopped for ever
+    return None
+
+
+def control_tick(ended=None, now=None):
+    """Resume what was paused for a priority task that ended or ran out of time, oldest first.
+    One stat when nothing is in effect. Never raises. Returns the resumed ids."""
+    try:
+        return _control_tick(ended, now)
+    except Exception as exc:
+        log_error("control tick", exc)
+        return []
+
+
+def _control_tick(ended, now):
+    data = _control_cached()
+    if not data or (not data["priority"] and not data["paused"]):
+        return []
+    now = now or time.time()
+
+    def due_ids(d):
+        return {p for p in d["priority"] if p == ended or _priority_over(p, d["priority_meta"].get(p) or {}, now)}
+
+    def todo(d, due):
+        out = []
+        for tid, e in d["paused"].items():
+            gone = _entry_gone(tid, e, now)
+            if gone == "gone":
+                out.append((tid, e, "gone"))
+            elif e.get("resume_due") or gone == "orphan" or (e.get("priority_for") and (
+                    e["priority_for"] in due or e["priority_for"] not in d["priority"])):
+                out.append((tid, e, "resume"))
+        return out
+    due = due_ids(data)
+    if not due and not todo(data, due):
+        return []
+    with SchedLock(wait=3):
+        data = control_load()
+        due = due_ids(data)
+        work = todo(data, due)
+        for tid, e, kind in work:
+            if kind == "gone":
+                data["paused"].pop(tid, None)
+            else:
+                e["resume_due"] = True
+        metas = {p: data["priority_meta"].get(p) or {} for p in due}
+        data["priority"] = [p for p in data["priority"] if p not in due]
+        control_save(data)
+    work = sorted((x for x in work if x[2] == "resume"),
+                  key=lambda x: (float(x[1].get("ts") or 0), float((x[1].get("pids") or [{}])[0].get("start") or 0)))
+    if not work:
+        return []
+    import diskcare
+    procs = diskcare.throttle_procs()
+    lease_children = [l["child_pid"] for l in leases(now) if isinstance(l.get("child_pid"), int)]
+    done = []
+    for tid, e, _ in work:
+        if _resume_entry(diskcare, e, "auto", procs=procs, extra_roots=lease_children):
+            done.append(tid)
+    if done:
+        with SchedLock(wait=3):
+            data = control_load()
+            mine = [tid for tid in done if tid in data["paused"]]   # another caller may have got there first
+            for tid in mine:
+                data["paused"].pop(tid, None)
+            control_save(data)
+        for tid, e, _ in work:
+            if tid not in mine:
+                continue
+            ref = e.get("priority_for")
+            meta = metas.get(ref) or {}
+            if ref and meta and now - float(meta.get("ts") or now) >= float(meta.get("max_s") or 7200):
+                why = f"время приоритета «{meta.get('title') or ref}» вышло ({_dur(meta.get('max_s'))})"
+            elif ref and meta:
+                why = f"«{meta.get('title') or ref}» закончилась"
+            elif ref:
+                why = "приоритетная задача закончилась"
+            else:
+                why = "её ARM-обёртка завершилась"
+            text = f"DiskPulse: «{e.get('title') or tid}» продолжена: {why}."
+            if e.get("owner_session"):
+                inbox_post(e["owner_session"], "resume", tid, text, "auto")
+            control_event({"action": "resume", "id": tid, "by": "auto", "session": None, "reason": why,
+                           "affected": [tid], "text": text, "priority_for": ref})
+        _wake_waiters()
+    return done
+
+
+# --- the snapshot an agent sees (arm_tasks) ------------------------------------------------
+
+def _kind_of(t):
+    cmd = t.get("cmd") or ""
+    if t.get("pool") == "render" or _RENDER_RX.search(cmd):
+        return "render"
+    cls = cmdclass.command_class(cmd) if cmd else None
+    if cls in ("build", "test", "install", "sim"):
+        return cls
+    if " test" in " " + (t.get("label") or ""):
+        return "test"
+    return {"compile": "build", "install": "install", "sim": "sim"}.get(t.get("pool"), "other")
+
+
+def _fallback_snapshot():
+    """The task shape of `arm.py active` from what ARM itself knows (leases, queue, process
+    roots, control), when Engine/activity.py is not available. No sizes."""
+    w = _World()
+    tasks = []
+    for t in w.tasks():
+        e = w.control["paused"].get(t["id"])
+        th = w.throttle_entry(t) if t.get("pid") else None
+        paused_by = (e.get("by") if e else ("queue" if th and not th.get("hold") else None))
+        state = t["state"]
+        actions = (["prioritize"] if state == "queued" else
+                   ["resume", "prioritize"] if state == "paused" and (e or th) else
+                   [] if state == "paused" else ["pause", "prioritize"])
+        tasks.append({"id": t["id"], "kind": _kind_of(t), "title": w.title(t)[:40], "subtitle": t.get("label") or "",
+                      "agent": t.get("agent"), "session_id": t.get("session"), "session_title": None,
+                      "pid": t.get("pid"), "start": int(float(t["start"])) if t.get("start") else None,
+                      "cwd": (t.get("cwd") or "").replace(HOME, "~", 1) or None, "started": t.get("started"),
+                      "state": state, "bytes": None, "bytes_known": False, "write_bps": None, "progress": None,
+                      "paused_by": paused_by, "pause_reason": (e or {}).get("reason") or (th or {}).get("why"),
+                      "resumes": (e or {}).get("resumes"), "priority_for": (e or {}).get("priority_for"),
+                      "actions": actions})
+    return {"v": 1, "ts": round(time.time(), 3), "free_bytes": _free_now(), "disk_write_bps": None,
+            "tasks": tasks, "hidden": 0, "errors": ["activity snapshot unavailable: ARM leases, queue and processes only"]}
+
+
+def tasks_snapshot(fresh=True):
+    """Phase 1 snapshot through Engine/activity.py (activity.active), else the fallback.
+    fresh: a new scan, not the 2 s cache, which predates a pause or resume made just now."""
+    try:
+        import activity
+        fn = getattr(activity, "active", None)
+        if callable(fn):
+            snap = fn(fresh=fresh)
+            if isinstance(snap, dict) and isinstance(snap.get("tasks"), list):
+                return snap
+    except Exception as exc:
+        if not isinstance(exc, ImportError):
+            log_error("activity snapshot", exc)
+    cached = _active_cache()
+    if cached and time.time() - float(cached.get("ts") or 0) < 10:
+        return cached
+    return _fallback_snapshot()
+
+
+TASK_FIELDS = ("id", "kind", "title", "subtitle", "agent", "session_id", "state", "bytes", "paused_by",
+               "pause_reason", "resumes", "priority_for", "actions")
+
+
+def tasks_trimmed(limit=20):
+    snap = tasks_snapshot()
+    tasks = [{k: t.get(k) for k in TASK_FIELDS} for t in snap.get("tasks", []) if isinstance(t, dict)]
+    return {"v": snap.get("v", 1), "ts": snap.get("ts"), "free_bytes": snap.get("free_bytes"),
+            "tasks": tasks[:limit], "hidden": int(snap.get("hidden") or 0) + max(0, len(tasks) - limit),
+            "errors": snap.get("errors") or [],
+            "how": "arm_pause / arm_resume / arm_prioritize with an id from here; arm_prioritize {mine: true} for your own task"}
+
+
+# --- the wrapper side: tell the agent, keep the hang watch away ------------------------------
+
+class ControlWatch:
+    """In the `arm run` wrapper: one stderr line when its child is paused and when it continues,
+    and the auto-resume check while anything is in effect. One stat per second otherwise."""
+
+    def __init__(self, lease_id, label, say=None, period=1.0):
+        self.tid = "lease:" + lease_id
+        self.label = label
+        self.say = say or _say
+        self.period = period
+        self.key = None
+        self.entry = None
+        self.active = False
+        self.last_tick = 0.0
+        self.stop_event = threading.Event()
+        self.thread = None
+
+    def paused(self):
+        return self.entry is not None
+
+    def poll(self):
+        try:
+            st = os.stat(CONTROL_FILE)
+            key = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            key = None
+        if key != self.key:
+            self.key = key
+            data = control_load() if key else _control_empty()
+            entry = data["paused"].get(self.tid)
+            if entry and not self.entry:
+                resumes = entry.get("resumes") or "вручную"
+                self.say(f"«{self.label}» приостановлена {_who(entry.get('by'), entry.get('session'))}: "
+                         f"{entry.get('reason') or 'без причины'}; продолжится {resumes}. Процесс не завершён — "
+                         f"просто ждите результата этой команды.")
+            elif self.entry and not entry:
+                self.say(f"«{self.label}» продолжена.")
+            self.entry = entry
+            self.active = bool(data["priority"] or data["paused"])
+        now = time.time()
+        if self.active and now - self.last_tick >= CONTROL_TICK_S:
+            self.last_tick = now
+            control_tick()
+
+    def continue_for_signal(self):
+        """The wrapper is asked to stop its child: a stopped tree cannot act on SIGTERM, so
+        continue its recorded processes first (same identity checks)."""
+        for p in (self.entry or {}).get("pids") or []:
+            if isinstance(p, dict) and p.get("start") and _proc_start(p.get("pid")) == p["start"]:
+                try:
+                    os.kill(p["pid"], signal.SIGCONT)
+                except OSError:
+                    pass
+
+    def start(self):
+        def loop():
+            while not self.stop_event.wait(self.period):
+                try:
+                    self.poll()
+                except Exception as exc:   # never break the build
+                    log_error("control watch", exc)
+        self.thread = threading.Thread(target=loop, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout=5)
+
+
 # --- integrate (prints or applies hook configuration) ---------------------------------
 
 def _hook_command():
@@ -2719,6 +3978,12 @@ def claude_hooks(cfg=None):
     }
 
 
+# The two lines an agent needs about task control (phase 3 of docs/ACTIVE_TASKS.md).
+AGENT_TASK_LINES = [
+    f"See what writes to disk now: /usr/bin/python3 {os.path.join(_HERE, 'arm.py')} active --json (MCP: arm_tasks).",
+    f"To let your own task go first: /usr/bin/python3 {os.path.join(_HERE, 'arm.py')} task prioritize --mine "
+    f"--reason \"<why>\" (MCP: arm_prioritize with mine: true); what was paused resumes by itself.",
+]
 CLAUDE_SETTINGS = os.path.join(HOME, ".claude", "settings.json")
 CODEX_HOOKS = os.path.join(HOME, ".codex", "hooks.json")
 INTEGRATIONS = os.path.join(ARM_DIR, "integrations.json")
@@ -2819,7 +4084,8 @@ def integrate(tool, action, path=None):
     if action == "print":
         note = ("Codex asks to review and trust new hooks once: open Codex and use /hooks."
                 if tool == "codex" else "Takes effect in new Claude Code sessions.")
-        return {"file": path, "hooks": {k: hooks[k] for k in new}, "content": {"hooks": new}, "note": note}
+        return {"file": path, "hooks": {k: hooks[k] for k in new}, "content": {"hooks": new}, "note": note,
+                "instructions": AGENT_TASK_LINES}
     backup = path + ".arm-backup"
     if os.path.exists(path) and not os.path.exists(backup):
         with open(path, encoding="utf-8") as src, open(backup, "w", encoding="utf-8") as dst:
@@ -2834,7 +4100,7 @@ def integrate(tool, action, path=None):
     records[tool] = rec
     _ensure_dirs()
     _write_json(INTEGRATIONS, records)
-    return {"ok": True, "file": path, "backup": backup}
+    return {"ok": True, "file": path, "backup": backup, "instructions": AGENT_TASK_LINES}
 
 
 def _seen(agent):
@@ -2921,6 +4187,28 @@ MCP_TOOLS = [
      "inputSchema": {"type": "object", "properties": {"hours": {"type": "number"}}}},
     {"name": "arm_cancel", "description": "Cancel one of ARM's queued (not yet started) tasks by id.",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+    {"name": "arm_tasks", "description": "DiskPulse: the heavy work running or waiting on this Mac right now "
+     "(builds, tests, renders, package installs, simulators, agent sessions): id, kind, title, whose it is, "
+     "state running/paused/queued, disk taken, who paused it and why, and which actions are valid "
+     "(pause/resume/prioritize). Read-only. Use these ids with arm_pause, arm_resume, arm_prioritize.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "arm_pause", "description": "DiskPulse: pause one running task (build, test, render, install) by its id "
+     "from arm_tasks. The process tree is stopped (SIGSTOP), never killed; nothing is deleted, its disk stays "
+     "reserved, its slot goes to others; the task's agent is told. Agent sessions themselves cannot be paused. "
+     "To stop other builds so that your own goes ahead, use arm_prioritize with mine: true instead.",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "reason": {"type": "string",
+                     "description": "short reason shown to the person and to the task's agent"}}, "required": ["id"]}},
+    {"name": "arm_resume", "description": "DiskPulse: continue a task paused with arm_pause or arm_prioritize "
+     "(id from arm_tasks). A pause DiskPulse made because the disk is running out is not lifted by agents.",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "reason": {"type": "string"}},
+                     "required": ["id"]}},
+    {"name": "arm_prioritize", "description": "DiskPulse: let one task go first. Competing running tasks of the "
+     "same kind (other builds/tests) are paused until it ends (at most 2 h), then resume by themselves, oldest "
+     "first; if it waits in the queue it moves to the head. For a request like «через DiskPulse останови такую-то "
+     "сборку и дай ход моей задаче» / \"pause the other builds and let mine through\", call it with mine: true "
+     "(your own newest queued or running task) and a reason; pass id to prioritise a specific task instead.",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "mine": {"type": "boolean"},
+                     "reason": {"type": "string"}}}},
 ]
 
 
@@ -2966,6 +4254,14 @@ def mcp_handle(msg):
                 out = metrics(float(args.get("hours") or 24))
             elif name == "arm_cancel":
                 out = cancel(str(args.get("id") or ""), allow_running=False)
+            elif name == "arm_tasks":
+                control_tick()
+                out = tasks_trimmed()
+            elif name in ("arm_pause", "arm_resume", "arm_prioritize"):
+                mine = bool(args.get("mine")) and name == "arm_prioritize"
+                out = task_action(name[4:], None if mine else str(args.get("id") or "") or None, mine=mine,
+                                  by="agent", session=str(args.get("session") or "") or None,
+                                  reason=args.get("reason"))
             else:
                 return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"unknown tool {name}"}}
             result = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]}
@@ -3096,11 +4392,15 @@ USAGE = """usage: arm.py <command> [options]
   run [--ticket ID] [--class C] [--priority N] [--nice N] [--max-wait S] [--path P]... [--quiet] -- CMD...
                          wait for capacity, run CMD, pass through its output and exit code
   status [--json]        resources, pools, leases, queue
+  active [--json] [--fresh]   heavy work alive now (builds, tests, renders, sessions), 2 s cache
   snapshot [--json]      raw system snapshot (read-only, no processes started)
   policy --class C [--cwd D] [--json]   would a task start now?
   wait-space [--cwd D] [--ticket ID] [--timeout SECONDS] [--notify]  wait for disk before retrying a blocked command
   metrics [--hours H] [--json]          completed tasks/hour, waits, failures
   cancel ID              cancel a queued task, or SIGTERM a running managed task
+  task pause|resume|prioritize ID | prioritize --mine [--json] [--by human|agent] [--session ID] [--reason TEXT]
+                         pause (SIGSTOP, never kill), resume, or let one task go first (docs/ACTIVE_TASKS.md)
+  inbox [--session ID] [--json]   DiskPulse messages to an agent session about its tasks
   session register --agent NAME [--cwd D] [--pid P] [--ttl S] [--path P]... | heartbeat ID | end ID
   artifact reserve PATH [--ttl SECONDS] | list | release ID
   hook                   Claude Code / Codex hook handler (JSON on stdin)
@@ -3144,6 +4444,9 @@ def main(argv=None):
         print(USAGE)
         return 0
     cmd, args = argv[0], argv[1:]
+    if cmd == "active":   # live snapshot for the panel: Engine/activity.py
+        import activity
+        return activity.main(args)
     if cmd == "run":
         if "--" in args:
             i = args.index("--")
@@ -3162,6 +4465,35 @@ def main(argv=None):
         return run(command, cls=cls, priority=prio, nice=nice, max_wait=max_wait, paths=paths, quiet=quiet,
                    retry_ticket=retry_ticket)
     as_json = _flag(args, "--json")
+    if cmd in ("status", "active", "queue", "task", "inbox"):
+        control_tick()   # no daemon: whoever looks also resumes what is due
+    if cmd == "task":
+        action = args[0] if args else ""
+        rest = args[1:]
+        by = _opt(rest, "--by")
+        session = _opt(rest, "--session")
+        reason = _opt(rest, "--reason")
+        mine = _flag(rest, "--mine")
+        if by not in (None, "human", "agent") or len(rest) > 1 or (not rest and not mine):
+            raise SystemExit("task pause|resume|prioritize ID | prioritize --mine [--json] [--by human|agent] "
+                             "[--session ID] [--reason TEXT]")
+        r = task_action(action, rest[0] if rest else None, mine=mine, by=by, session=session, reason=reason)
+        print(json.dumps(r, ensure_ascii=False) if as_json else r["text"])
+        return 0 if r["ok"] else 1
+    if cmd == "inbox":
+        sid = _opt(args, "--session") or _env_session()
+        if args:
+            raise SystemExit("inbox [--session ID] [--json]")
+        msgs = inbox_list(sid)
+        if as_json:
+            print(json.dumps({"session": sid, "messages": msgs}, ensure_ascii=False))
+        else:
+            for m in msgs:
+                print(f"{time.strftime('%H:%M', time.localtime(m.get('ts') or 0))} "
+                      f"{'' if m.get('read') else '* '}{m.get('text')}")
+            if not msgs:
+                print("сообщений нет")
+        return 0
     if cmd == "status":
         st = status()
         print(json.dumps(st, ensure_ascii=False, indent=1) if as_json else render_status(st))
@@ -3316,7 +4648,9 @@ def main(argv=None):
             print(f"режим {q['mode']}: свободно {_gb(q['free'])}, резервы {_gb(q['reserves'])}, пол {_gb(q['floor'])}")
             for t in q["queue"]:
                 print(f"  {t['n']}. {t['command']} {t['cwd']} нужно {_gb(t['need'])}, ждёт {t['waits_s']} с"
-                      + (" (ждёт повтора)" if t["parked"] else ""))
+                      + (" (ждёт повтора)" if t["parked"] else "")
+                      + (f" — {t['reason']}" if t.get("reason") else "")
+                      + ("; место за ним не держится" if t.get("wait_on") == "slot" else ""))
             if not q["queue"]:
                 print("  очередь пуста")
         return 0

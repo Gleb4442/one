@@ -10857,8 +10857,49 @@ def build_roots(procs):
     return roots
 
 
-def build_descendants(procs, root_pid):
-    """Потомки корня сборки (свои, не приложения), от ближних к дальним."""
+# Пауза по решению человека или агента (arm.py task, docs/ACTIVE_TASKS.md): кроме корней
+# сборок — рендер и установка пакетов, а дочерние процессы аренд ARM передаёт сам arm.py
+# (их pid и старт он сверил с арендой). Сами сессии агентов и приложения — никогда.
+CONTROL_ROOT_RX = re.compile(
+    r"^(?:\S*/)?(?:ffmpeg(?:\s|$)|blender\s(?:.*\s)?(?:-b|--background)(?:\s|$)"
+    r"|(?:npm|pnpm|yarn|bun)\s+(?:i|install|ci|add)(?:\s|$)|pod\s+install\b|brew\s+(?:install|upgrade)\b)"
+    r"|^(?:\S*/)?(?:node|npx|bunx|bun|pnpm|yarn|npm)\s.*?(?:^|[\s/])remotion(?:-cli(?:\.js)?)?\s+render\b")
+_AGENT_PROC_RX = re.compile(r"(^|/)(claude|codex)(\s|$)")
+_PY_APP_RX = re.compile(r"/Python\.app/Contents/MacOS/Python(\s|$)")
+
+
+def control_roots(procs, extra_pids=()):
+    """Корни задач, которые человек или агент может приостановить: корни сборок, рендер,
+    установка пакетов и extra_pids (дочерние процессы аренд ARM). Только этого пользователя,
+    не приложения (.app/Contents/MacOS), не сами сессии claude/codex; вложенные в другой
+    такой корень не считаются отдельно."""
+    me = os.getuid()
+    by_pid = {p["pid"]: p for p in procs}
+
+    def allowed(p, app_ok=False):
+        return (p["uid"] == me and p["pid"] > 1 and p["pid"] != os.getpid()
+                and (app_ok or not _APP_RX.search(p["cmd"])) and not _AGENT_PROC_RX.search(p["cmd"]))
+    hits = {p["pid"] for p in procs if allowed(p)
+            and (THROTTLE_ROOT_RX.match(p["cmd"]) or CONTROL_ROOT_RX.search(p["cmd"]))}
+    # A lease child is what ARM itself started (`arm run -- python3 render.py` is Xcode's Python.app here).
+    hits |= {pid for pid in extra_pids if pid in by_pid and allowed(by_pid[pid], app_ok=True)}
+    roots = []
+    for pid in hits:
+        cur, seen, nested = by_pid[pid]["ppid"], set(), False
+        while cur in by_pid and cur not in seen and cur > 1:
+            if cur in hits:
+                nested = True
+                break
+            seen.add(cur)
+            cur = by_pid[cur]["ppid"]
+        if not nested:
+            roots.append(by_pid[pid])
+    return roots
+
+
+def build_descendants(procs, root_pid, interpreters=False):
+    """Потомки корня сборки (свои, не приложения), от ближних к дальним. interpreters=True
+    (пауза из arm.py task) — заглушка Python.app интерпретатором считается, не приложением."""
     me = os.getuid()
     kids = {}
     for p in procs:
@@ -10870,7 +10911,8 @@ def build_descendants(procs, root_pid):
                 continue
             seen.add(p["pid"])
             queue.append(p["pid"])
-            if p["uid"] == me and not _APP_RX.search(p["cmd"]) and p["pid"] != os.getpid():
+            app = _APP_RX.search(p["cmd"]) and not (interpreters and _PY_APP_RX.search(p["cmd"]))
+            if p["uid"] == me and not app and p["pid"] != os.getpid():
                 out.append(p)
     return out
 
@@ -10967,7 +11009,8 @@ def throttle_summary(cfg=None):
 def throttle_entry_text(e, resume_gb, now=None):
     """Строка статуса: что стоит на паузе, кто поставил, почему, когда продолжится."""
     now = now if now is not None else time.time()
-    who = "по вашему решению" if e.get("by") == "human" else "DiskPulse"
+    by = str(e.get("by") or "")
+    who = "по вашему решению" if by == "human" else "по просьбе агента" if by.startswith("agent") else "DiskPulse"
     since = dt.datetime.fromtimestamp(e.get("ts") or now).strftime("%H:%M")
     when = e.get("when") or f"Продолжу сам от {float(e.get('resume_gb') or resume_gb):g} ГБ свободного."
     why = f" Почему: {e['why']}." if e.get("why") else ""
@@ -11111,8 +11154,10 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
             report["skip"] = "человек попросил не останавливать"
         # Пауза по решению человека (manual) продолжается только от порога продолжения:
         # «нет других сборок» её не снимает — человек остановил и последнюю.
-        resumable = [e for e in entries if not e.get("manual")
-                     or (free is not None and free >= float(e.get("resume_gb") or resume_gb) * GB)]
+        # Пауза из arm.py task (hold) — не дело очереди: её снимает только сам контроль
+        # (resume, конец приоритетной задачи, priority_max_s) или человек.
+        resumable = [e for e in entries if not e.get("hold") and (not e.get("manual")
+                     or (free is not None and free >= float(e.get("resume_gb") or resume_gb) * GB))]
         if resumable and may_resume:
             e = min(resumable, key=lambda x: float(x.get("start") or 0))
             pids = _resume_entry(e, act)
@@ -11181,7 +11226,16 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
 def throttle_safe():
     """Проход очереди из watch/scheduled: ошибки не роняют тик. Тесты движка
     (DISKCARE_NO_THROTTLE) живым сборкам сигналов не шлют."""
-    if os.environ.get("DISKCARE_NO_THROTTLE") or heuristic_mode("arm_disk_queue", config()) == "on":
+    if os.environ.get("DISKCARE_NO_THROTTLE"):
+        return None
+    try:
+        # Без демона: заодно продолжить то, что arm.py task приостановил ради задачи, которая
+        # уже закончилась или пробыла первой дольше priority_max_s.
+        import arm
+        arm.control_tick()
+    except Exception:
+        pass
+    if heuristic_mode("arm_disk_queue", config()) == "on":
         return None
     # Постоянный процесс жив и действует сам: у него есть прогноз, у этого тика нет —
     # иначе тик раз в 5 мин продолжал бы то, что процесс приостановил по прогнозу.
@@ -11552,10 +11606,14 @@ def answer_build_decision(x, approve, by=None, now=None):
     raise Refused("Неизвестный вопрос о сборке")
 
 
-def throttle_manual(action, pid, start, name, procs=None, now=None, free=None, cfg=None):
+def throttle_manual(action, pid, start, name, procs=None, now=None, free=None, cfg=None,
+                    by="human", why=None, when=None, hold=False, extra_roots=None):
     """Пауза или продолжение по решению человека — тем же кодом очереди. Перед сигналом:
     pid — корень сборки этого пользователя, тот же старт (не переиспользованный pid), та же
-    команда. Никогда не завершает. Refused — ничего не сделано."""
+    команда. Никогда не завершает. Refused — ничего не сделано.
+    extra_roots не None — пауза из arm.py task: кроме корней сборок годятся рендер, установка
+    и эти pid (дочерние процессы аренд ARM, см. control_roots); hold=True — очередь сборок
+    такую паузу сама не снимает; by/why/when — кто, почему и когда продолжится."""
     now = now if now is not None else time.time()
     cfg = cfg if cfg is not None else config()
     _, resume_gb = _throttle_limits(cfg)
@@ -11567,7 +11625,8 @@ def throttle_manual(action, pid, start, name, procs=None, now=None, free=None, c
         procs = procs if procs is not None else throttle_procs()
         if procs is None:
             raise Refused("ps не ответил")
-        root = next((r for r in build_roots(procs) if r["pid"] == pid), None)
+        roots = build_roots(procs) if extra_roots is None else control_roots(procs, extra_roots)
+        root = next((r for r in roots if r["pid"] == pid), None)
         if root is None or proc_start(pid) != start or _build_name(root["cmd"]) != name:
             raise Refused("Сборка уже завершилась или pid занят другим процессом — ничего не сделано")
         entries = load_throttle()
@@ -11577,33 +11636,40 @@ def throttle_manual(action, pid, start, name, procs=None, now=None, free=None, c
         if action == "pause":
             if mine or root["stopped"]:
                 raise Refused("Сборка уже стоит на паузе")
-            kids = [{"pid": k["pid"], "start": s} for k in build_descendants(procs, pid)
+            kids = [{"pid": k["pid"], "start": s}
+                    for k in build_descendants(procs, pid, interpreters=extra_roots is not None)
                     for s in [proc_start(k["pid"])] if s and not k["stopped"]]
             if not _throttle_signal(pid, signal.SIGSTOP):
                 raise Refused("Сигнал не прошёл — сборка не остановлена")
             for k in kids:
                 _throttle_signal(k["pid"], signal.SIGSTOP)
-            when = f"Продолжу сам, когда свободно станет {resume_gb:g} ГБ, или нажмите «Продолжить»."
-            entries.append({"pid": pid, "start": start, "name": name, "cmd": root["cmd"][:300], "ts": int(now),
-                            "free": free, "children": kids, "by": "human", "manual": True,
-                            "why": "по вашему решению", "when": when, "resume_gb": resume_gb})
+            when = when or f"Продолжу сам, когда свободно станет {resume_gb:g} ГБ, или нажмите «Продолжить»."
+            entry = {"pid": pid, "start": start, "name": name, "cmd": root["cmd"][:300], "ts": int(now),
+                     "free": free, "children": kids, "by": by, "manual": True,
+                     "why": why or "по вашему решению", "when": when, "resume_gb": resume_gb}
+            if hold:
+                entry["hold"] = True
+            entries.append(entry)
             extra["spared"] = [x for x in extra["spared"] if x["pid"] != pid]
             text = f"Сборка {name} на паузе. Ничего не удалено и не завершено. {when}"
             pids = [pid] + [k["pid"] for k in kids]
+            children = kids
         else:
             if mine is None:
                 raise Refused("Эту сборку остановил не DiskPulse — не трогаю" if root["stopped"]
                               else "Сборка уже идёт")
             pids = _resume_entry(mine, True)
+            children = mine.get("children") or []
             entries = [e for e in entries if e is not mine]
-            extra["spared"] = [x for x in extra["spared"] if x["pid"] != pid] + [
-                {"pid": pid, "start": start, "until": int(now + THROTTLE_SPARE_S)}]
+            extra["spared"] = [x for x in extra["spared"] if x["pid"] != pid]
+            if not mine.get("hold"):   # конец паузы из arm.py task не освобождает от очереди по месту
+                extra["spared"].append({"pid": pid, "start": start, "until": int(now + THROTTLE_SPARE_S)})
             text = (f"Сборка {name} продолжена. {THROTTLE_SPARE_S // 60} мин очередь её сама не остановит;"
                     f" свободно {fmt(free)}.")
-        extra["notices"].append({"ts": int(now), "action": action, "pids": [pid], "name": name, "by": "human",
+        extra["notices"].append({"ts": int(now), "action": action, "pids": [pid], "name": name, "by": by,
                                  "text": text})
         _save_throttle(entries, extra)
-    return {"ok": True, "freed": 0, "path": name, "reason": text, "pids": pids}
+    return {"ok": True, "freed": 0, "path": name, "reason": text, "pids": pids, "start": start, "children": children}
 
 
 def crisis_lines(sec):
