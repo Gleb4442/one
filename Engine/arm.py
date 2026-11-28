@@ -1530,6 +1530,32 @@ def tree_cpu_s(root):
     return total
 
 
+def tree_stopped(root):
+    """True when a process in the tree is stopped (ps state T): DiskPulse's disk throttle, `arm.py task
+    pause` or a person (Ctrl-Z) paused it. A stopped build spends no CPU but is not hung. None when
+    ps cannot be read."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,stat="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    kids, stat = {}, {}
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) < 3 or not f[0].isdigit() or not f[1].isdigit():
+            continue
+        stat[int(f[0])] = f[2]
+        kids.setdefault(int(f[1]), []).append(int(f[0]))
+    if root not in stat:
+        return None
+    stack = [root]
+    while stack:
+        pid = stack.pop()
+        if stat.get(pid, "").startswith("T"):
+            return True
+        stack.extend(kids.get(pid, []))
+    return False
+
+
 def tree_pids(root):
     try:
         out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10).stdout
@@ -1575,9 +1601,13 @@ class HangWatch:
     """Watches one managed command from the wrapper. Never touches anything but that command's tree."""
 
     def __init__(self, cfg, child, label, t_start, quiet=False, clock=time.time, cpu=tree_cpu_s,
-                 waiting=None, say=None, paused=None):
+                 waiting=None, say=None, paused=None, stopped=tree_stopped):
         self.wd = watchdog_cfg(cfg)
         self.paused = paused   # arm.py task pause: a stopped tree spends no CPU and is not hung
+        # Any SIGSTOP in the tree counts too (the disk throttle pauses builds without control.json);
+        # time spent stopped is not run time.
+        self.stopped_fn = stopped
+        self.paused_s, self.last_tick = 0.0, None
         self.child, self.label, self.t_start, self.quiet = child, label, t_start, quiet
         self.clock, self.cpu = clock, cpu
         self.waiting = waiting or (lambda: len(disk_order(cfg, tickets(self.clock()), self.clock())))
@@ -1590,7 +1620,11 @@ class HangWatch:
     def tick(self):
         """One check; returns the verdict acted on."""
         now = self.clock()
-        if self.paused is not None and self.paused():
+        last, self.last_tick = self.last_tick, now
+        if (self.paused is not None and self.paused()) or \
+                (self.stopped_fn is not None and self.stopped_fn(self.child.pid)):
+            if last is not None:
+                self.paused_s += max(0.0, now - last)
             self.samples, self.warned_at = [], None
             return None
         cpu = self.cpu(self.child.pid)
@@ -1601,7 +1635,7 @@ class HangWatch:
         older = [i for i, s in enumerate(self.samples) if now - s[0] >= self.wd["idle_s"]]
         if older:
             self.samples = self.samples[older[-1]:]
-        elapsed = now - self.t_start
+        elapsed = now - self.t_start - self.paused_s
         waiting = self.waiting()
         verdict = hang_verdict(self.wd, elapsed, self.typical, self.samples, waiting)
         if verdict is None:

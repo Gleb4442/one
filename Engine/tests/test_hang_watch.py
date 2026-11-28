@@ -117,6 +117,40 @@ finally:
     child.kill()
     child.wait()
 
+# --- Сборку остановил DiskPulse (SIGSTOP троттла) — это пауза, а не зависание (28.11) -------------
+import signal  # noqa: E402
+said.clear()
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+try:
+    check("идущий процесс не считается остановленным", arm.tree_stopped(child.pid) is False)
+    os.kill(child.pid, signal.SIGSTOP)
+    for _ in range(50):
+        if arm.tree_stopped(child.pid):
+            break
+        time.sleep(0.05)
+    check("SIGSTOP виден по ps (состояние T)", arm.tree_stopped(child.pid) is True)
+    cpu_iter = iter([10.0] * 20)
+    w = arm.HangWatch({}, child, "swift test", t_start=900.0, clock=lambda: clock[0],
+                      cpu=lambda pid: next(cpu_iter), waiting=lambda: 5, say=said.append)
+    w.typical = 60
+    for t in range(1000, 4000, 200):
+        clock[0] = t
+        w.tick()
+    check("остановленную троттлом сборку не предупреждает и не прерывает",
+          not said and not w.stopped and child.poll() is None)
+    check("время на паузе не идёт в длительность", w.paused_s >= 2800)
+    os.kill(child.pid, signal.SIGCONT)
+    w.stopped_fn = lambda pid: False
+    for t in (4000, 4200, 4400):
+        clock[0] = t
+        w.tick()
+    check("после продолжения: прошло мало своего времени — не трогает", not said and not w.stopped)
+finally:
+    os.kill(child.pid, signal.SIGCONT)
+    child.kill()
+    child.wait()
+check("ps не читается про чужой pid — None", arm.tree_stopped(2 ** 22 + 12345) is None)
+
 import shutil  # noqa: E402
 shutil.rmtree(STATE, ignore_errors=True)
 sys.exit(check.done())
