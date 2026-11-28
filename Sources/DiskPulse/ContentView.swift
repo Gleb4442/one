@@ -149,6 +149,7 @@ public struct ContentView: View {
     @State private var pickedTab: Int? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.pulseAnimationsPaused) private var parentAnimationsPaused
     @State private var pendingAction: DestructiveAction? = nil
     @State private var tabDirection: CGFloat = 1
     /// Какая кнопка запустила очистку: блик бежит по ней, а не по соседней.
@@ -171,11 +172,17 @@ public struct ContentView: View {
         !isEmbedded && (pendingAction != nil || care.spaceChecklistOpen)
     }
 
+    private var animationsPaused: Bool {
+        if ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] != nil { return false }
+        return parentAnimationsPaused || (!isEmbedded && !monitor.dashboardVisible)
+    }
+
     public var body: some View {
         ZStack {
             dashboard
                 .blur(radius: hasModalOverlay && !reduceTransparency ? 14 : 0)
                 .allowsHitTesting(!hasModalOverlay)
+                .environment(\.pulseAnimationsPaused, animationsPaused)
 
             if !isEmbedded, let action = pendingAction {
                 ConfirmBackdrop(onDismiss: dismissAction) {
@@ -325,6 +332,7 @@ public struct ContentView: View {
                         .offset(x: reduceMotion ? 0 : CGFloat(delta) * 16)
                         .allowsHitTesting(active)
                         .accessibilityHidden(!active)
+                        .environment(\.pulseAnimationsPaused, animationsPaused || !active)
                     }
                 }
                 .frame(height: Self.listHeight)

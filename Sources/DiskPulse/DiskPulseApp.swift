@@ -181,7 +181,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupUpdates() {
-        LegacyDefaultsMigration.run()
+        LegacyDefaultsMigration.run(
+            libraryURL: FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first
+        )
         NotificationCenter.default.addObserver(self, selector: #selector(openUpdateWindow),
             name: .diskPulseOpenUpdate, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(replayWelcome),
@@ -239,7 +241,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                   styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
             window.title = L("Обновление DiskPulse")
             let toolbar = NSToolbar(identifier: "DiskPulse.UpdateToolbar")
-            toolbar.showsBaselineSeparator = false
             window.toolbar = toolbar
             window.toolbarStyle = .unified
             window.titleVisibility = .hidden

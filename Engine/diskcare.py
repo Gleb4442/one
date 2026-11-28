@@ -902,6 +902,9 @@ def journal(ctx, item, paths, approved):
     append_json_record(REMOVED_LOG, rec)
 
 
+JSON_LOG_MAX = 1 * MB   # один активный файл + .1 = не больше ~2 МБ на журнал
+
+
 def append_json_record(path, rec):
     """Serialize append and rotation across watch, pressure and user actions."""
     try:
@@ -910,7 +913,7 @@ def append_json_record(path, rec):
         if lock is None:
             return
         with lock:
-            if os.path.exists(path) and os.path.getsize(path) > 4 * MB:
+            if os.path.exists(path) and os.path.getsize(path) > JSON_LOG_MAX:
                 os.replace(path, path + ".1")
             with open(path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")

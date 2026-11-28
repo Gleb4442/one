@@ -104,15 +104,29 @@ extension View {
     }
 }
 
+private struct PulseAnimationsPausedKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// Приостанавливает TimelineView-анимации в скрытых вкладках и закрытых окнах,
+    /// чтобы в простое утилита не тратила CPU.
+    var pulseAnimationsPaused: Bool {
+        get { self[PulseAnimationsPausedKey.self] }
+        set { self[PulseAnimationsPausedKey.self] = newValue }
+    }
+}
+
 struct PulseShimmer: ViewModifier {
     var active: Bool
     var tint: Color
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pulseAnimationsPaused) private var animationsPaused
 
     func body(content: Content) -> some View {
         content.overlay {
-            if active {
-                TimelineView(.animation(minimumInterval: 1.0 / 60)) { context in
+            if active && !animationsPaused {
+                TimelineView(.animation(minimumInterval: 1.0 / 60, paused: animationsPaused)) { context in
                     let t = context.date.timeIntervalSinceReferenceDate
                     if reduceMotion {
                         tint.opacity(0.06 + 0.12 * (1 + sin(t * 2 * .pi / 2.4)) / 2)
@@ -546,9 +560,10 @@ struct PulseActivityIndicator: View {
     var size: CGFloat = 22
     var tint: Color = .dpInk
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pulseAnimationsPaused) private var animationsPaused
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: animationsPaused)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
             let angle = reduceMotion ? 0.0 : (t.truncatingRemainder(dividingBy: 1.15) / 1.15) * 360.0
             let pulse = (1 + sin(t * 2 * .pi / 1.8)) / 2
@@ -584,43 +599,48 @@ struct PulseActivityIndicator: View {
 struct PulseSweepBar: View {
     var height: CGFloat = 2
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pulseAnimationsPaused) private var animationsPaused
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
-            GeometryReader { geo in
-                let w = geo.size.width
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.primary.opacity(0.06))
-                    if reduceMotion {
-                        let pulse = 0.25 + 0.35 * (1 + sin(t * 2 * .pi / 2.2)) / 2
-                        Capsule()
-                            .fill(Color.dpInk.opacity(pulse))
-                            .frame(width: w)
-                    } else {
-                        let period = 1.45
-                        let raw = t.truncatingRemainder(dividingBy: period) / period
-                        let ease = 0.5 - cos(raw * .pi) / 2
-                        let seg = max(48, w * 0.36)
-                        Capsule()
-                            .fill(
-                                LinearGradient(
-                                    colors: [.clear, Color.dpInk.opacity(0.28), Color.dpInk.opacity(0.88), Color.dpInk.opacity(0.18), .clear],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            )
-                            .frame(width: seg)
-                            .offset(x: -seg + (w + seg) * ease)
-                    }
-                }
-                .mask(
-                    LinearGradient(colors: [.clear, .black, .black, .clear], startPoint: .leading, endPoint: .trailing)
-                )
-            }
+        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: animationsPaused)) { context in
+            Self.render(t: context.date.timeIntervalSinceReferenceDate, height: height, reduceMotion: reduceMotion)
         }
         .frame(height: height)
         .accessibilityHidden(true)
+    }
+
+    static func render(t: TimeInterval, height: CGFloat, reduceMotion: Bool) -> some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.06))
+                if reduceMotion {
+                    let pulse = 0.25 + 0.35 * (1 + sin(t * 2 * .pi / 2.2)) / 2
+                    Capsule()
+                        .fill(Color.dpInk.opacity(pulse))
+                        .frame(width: w)
+                } else {
+                    let period = 1.45
+                    let raw = t.truncatingRemainder(dividingBy: period) / period
+                    let ease = 0.5 - cos(raw * .pi) / 2
+                    let seg = max(48, w * 0.36)
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [.clear, Color.dpInk.opacity(0.28), Color.dpInk.opacity(0.88), Color.dpInk.opacity(0.18), .clear],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: seg)
+                        .offset(x: -seg + (w + seg) * ease)
+                }
+            }
+            .mask(
+                LinearGradient(colors: [.clear, .black, .black, .clear], startPoint: .leading, endPoint: .trailing)
+            )
+        }
+        .frame(height: height)
     }
 }
 
@@ -629,6 +649,7 @@ struct PulseSweepBar: View {
 struct PulsePlanScanner: View {
     var rows: Int = 3
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pulseAnimationsPaused) private var animationsPaused
     @Environment(\.colorScheme) private var scheme
 
     private let specs: [(title: CGFloat, size: CGFloat, alpha: Double)] = [
@@ -639,7 +660,7 @@ struct PulsePlanScanner: View {
     ]
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: animationsPaused)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
             let period = 1.55
             let raw = t.truncatingRemainder(dividingBy: period) / period
@@ -667,7 +688,7 @@ struct PulsePlanScanner: View {
             }
 
             VStack(alignment: .leading, spacing: 11) {
-                PulseSweepBar(height: 1.5)
+                PulseSweepBar.render(t: t, height: 1.5, reduceMotion: reduceMotion)
 
                 skeleton
                     .overlay {
@@ -761,10 +782,11 @@ struct PulseProgressBar: View {
 struct PulseRefreshIcon: View {
     var spinning: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pulseAnimationsPaused) private var animationsPaused
 
     var body: some View {
-        if spinning && !reduceMotion {
-            TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+        if spinning && !reduceMotion && !animationsPaused {
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: animationsPaused)) { context in
                 let angle = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.9) / 0.9 * 360
                 Image(systemName: "arrow.clockwise")
                     .rotationEffect(.degrees(angle))

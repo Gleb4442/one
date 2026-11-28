@@ -14,6 +14,7 @@ struct ManagementView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var confirmShown = false
+    @State private var windowVisible = true
 
     var body: some View {
         LocalizedRoot {
@@ -62,6 +63,7 @@ struct ManagementView: View {
                         .offset(x: reduceMotion ? 0 : CGFloat(delta) * 22)
                         .allowsHitTesting(active)
                         .accessibilityHidden(!active)
+                        .environment(\.pulseAnimationsPaused, !active || !windowVisible)
                     }
                 }
                 .clipped()
@@ -73,7 +75,7 @@ struct ManagementView: View {
         .padding(.top, isSnapshot ? 20 : 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(PulseWindowGlass().ignoresSafeArea())
-        .background(ManagementWindowAppearance())
+        .background(ManagementWindowAppearance { windowVisible = $0 })
     }
 
     private static func pageOrder(_ pageID: Int) -> Int {
@@ -202,25 +204,65 @@ struct ManagementView: View {
 
 }
 
-/// Системные кнопки окна с единым тулбаром (Liquid Glass на macOS 26+) поверх стекла окна.
+/// Системные кнопки окна с единым тулбаром и отслеживанием видимости окна (пауза анимаций при скрытии).
 private struct ManagementWindowAppearance: NSViewRepresentable {
-    func makeNSView(context: Context) -> WindowSurface { WindowSurface() }
-    func updateNSView(_ nsView: WindowSurface, context: Context) {}
+    var onVisibilityChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> WindowSurface {
+        let view = WindowSurface()
+        view.onVisibilityChange = onVisibilityChange
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowSurface, context: Context) {
+        nsView.onVisibilityChange = onVisibilityChange
+    }
 
     final class WindowSurface: NSView {
+        var onVisibilityChange: ((Bool) -> Void)?
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if let oldWindow = window {
+                NotificationCenter.default.removeObserver(self, name: nil, object: oldWindow)
+            }
+        }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard let window else { return }
             window.styleMask.insert(.fullSizeContentView)
             if window.toolbar == nil {
                 let toolbar = NSToolbar(identifier: "DiskPulse.ManagementToolbar")
-                toolbar.showsBaselineSeparator = false
                 window.toolbar = toolbar
             }
             window.toolbarStyle = .unified
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
+
+            let center = NotificationCenter.default
+            let names: [Notification.Name] = [
+                NSWindow.didChangeOcclusionStateNotification,
+                NSWindow.didMiniaturizeNotification,
+                NSWindow.didDeminiaturizeNotification,
+                NSWindow.didBecomeKeyNotification,
+            ]
+            for name in names {
+                center.addObserver(self, selector: #selector(handleWindowStateChange), name: name, object: window)
+            }
+            center.addObserver(self, selector: #selector(handleWindowWillClose), name: NSWindow.willCloseNotification, object: window)
+            handleWindowStateChange()
+        }
+
+        @objc private func handleWindowStateChange() {
+            guard let window else { return }
+            let visible = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+            onVisibilityChange?(visible)
+        }
+
+        @objc private func handleWindowWillClose() {
+            onVisibilityChange?(false)
         }
     }
 }

@@ -45,7 +45,7 @@ public final class DiskMonitor: ObservableObject {
     
     public let care = DiskCareBridge()
     
-    public var dashboardVisible = false {
+    @Published public var dashboardVisible = false {
         didSet { if !dashboardVisible { cancelFullScan() } }
     }
     private var scanTask: Task<Void, Never>?

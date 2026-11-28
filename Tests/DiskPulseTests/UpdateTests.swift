@@ -464,3 +464,37 @@ private func controller(key: Curve25519.Signing.PrivateKey, offered: UpdateManif
     LegacyDefaultsMigration.run(defaults: defaults, legacy: legacy, bundleIdentifier: "com.sverkaus.diskpulse")
     #expect(defaults.object(forKey: "showInDock") == nil)   // ran once only
 }
+
+@Test func legacyBundleCachesAreReclaimedOnce() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? fm.removeItem(at: root) }
+
+    let legacyCache = root.appendingPathComponent("Caches/com.local.diskpulse", isDirectory: true)
+    let legacyHttp = root.appendingPathComponent("HTTPStorages/com.local.diskpulse", isDirectory: true)
+    let activeCache = root.appendingPathComponent("Caches/com.sverkaus.diskpulse", isDirectory: true)
+    for dir in [legacyCache, legacyHttp, activeCache] {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: dir.appendingPathComponent("payload"))
+    }
+
+    let defaults = freshDefaults()
+    // Must never delete when still running under the legacy bundle ID.
+    LegacyDefaultsMigration.cleanupLegacyCaches(defaults: defaults, libraryURL: root,
+                                                bundleIdentifier: LegacyDefaultsMigration.legacyDomain, fileManager: fm)
+    #expect(fm.fileExists(atPath: legacyCache.path))
+    #expect(fm.fileExists(atPath: legacyHttp.path))
+
+    // Migrated bundle cleans legacy Caches + HTTPStorages once without touching active caches.
+    LegacyDefaultsMigration.run(defaults: defaults, legacy: nil, bundleIdentifier: "com.sverkaus.diskpulse",
+                                libraryURL: root, fileManager: fm)
+    #expect(!fm.fileExists(atPath: legacyCache.path))
+    #expect(!fm.fileExists(atPath: legacyHttp.path))
+    #expect(fm.fileExists(atPath: activeCache.path))
+
+    // Marker prevents repeating filesystem work on subsequent launches.
+    try fm.createDirectory(at: legacyCache, withIntermediateDirectories: true)
+    LegacyDefaultsMigration.run(defaults: defaults, legacy: nil, bundleIdentifier: "com.sverkaus.diskpulse",
+                                libraryURL: root, fileManager: fm)
+    #expect(fm.fileExists(atPath: legacyCache.path))
+}

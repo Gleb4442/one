@@ -66,6 +66,7 @@ ENGINE_CONFIG = os.path.join(STATE_DIR, "config.json")
 DATA_VOLUME = os.environ.get("ARM_DATA_VOLUME") or "/System/Volumes/Data"
 
 TASK_LOG_MAX = 1024 * 1024        # then rotated to tasks.jsonl.1 (one old copy)
+QUEUE_LOG_MAX = 1024 * 1024       # then rotated to diskcare-queue.jsonl.1 (one old copy)
 ERROR_LOG_MAX = 256 * 1024
 RESERVATION_TTL = 45              # s: hook grant until the process shows up in ps
 RESERVATION_KEEP = 6 * 3600       # s: an unanswered reservation file is dropped after this
@@ -2013,7 +2014,7 @@ def queue_log(rec):
         if clear and time.time() - clear.get("epoch", 0) < 900:
             rec.setdefault("clear", {k: clear.get(k) for k in ("id", "acted", "freed", "would", "target", "stage")})
         os.makedirs(os.path.dirname(QUEUE_LOG), exist_ok=True)
-        _append_capped(QUEUE_LOG, json.dumps(rec, ensure_ascii=False), 4 * 1024 * 1024)
+        _append_capped(QUEUE_LOG, json.dumps(rec, ensure_ascii=False), QUEUE_LOG_MAX)
     except Exception as exc:
         log_error("queue log", exc)
 

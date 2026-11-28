@@ -37,8 +37,8 @@ if [ "${DISKPULSE_UNIVERSAL:-0}" = "1" ]; then ARCH_FLAGS=(--arch arm64 --arch x
 
 echo "🔨 Building DiskPulse $VERSION ($BUILD)${ARCH_FLAGS:+ universal}..."
 BUILD_DIR="${DISKPULSE_BUILD_DIR:-$DIR/.build}"
-swift build -c release ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} --scratch-path "$BUILD_DIR"
-BIN_DIR="$(swift build -c release ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} --scratch-path "$BUILD_DIR" --show-bin-path)"
+swift build -c release ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} -Xlinker -dead_strip --scratch-path "$BUILD_DIR"
+BIN_DIR="$(swift build -c release ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} -Xlinker -dead_strip --scratch-path "$BUILD_DIR" --show-bin-path)"
 
 APP_NAME="DiskPulse.app"
 APP_DIR="${DISKPULSE_PACKAGE_DIR:-$DIR/build}/$APP_NAME"
@@ -51,6 +51,7 @@ rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/engine"
 
 cp "$BIN_DIR/DiskPulse" "$MACOS_DIR/DiskPulse"
+strip -x "$MACOS_DIR/DiskPulse"
 if [ -f "$DIR/AppIcon.icns" ]; then cp "$DIR/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"; fi
 
 # Cleanup engine (Python 3, standard library only) travels inside the app.
