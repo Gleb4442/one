@@ -74,6 +74,7 @@ public struct DiskCareStatus: Decodable, Sendable {
     public let level: String
     public let headline: String
     public let free_bytes: Int64?
+    public var total_bytes: Int64? = nil
     public let rate_bytes_per_hour: Int64?
     public let eta_hours_to_critical: Double?
     public let activity: Activity
@@ -92,6 +93,53 @@ public struct DiskCareStatus: Decodable, Sendable {
     public var crisis_explain: CrisisExplain? = nil
     /// Очередь сборок: что стоит на паузе, почему и когда продолжится.
     public var throttle: ThrottleStatus? = nil
+    /// «Куда ушло место»: пять слоёв диска (движок пересчитывает в фоне раз в несколько часов).
+    /// Обёртка не роняет весь статус, если формат этого ключа неожиданный.
+    public var layers: Lenient<DiskLayers>? = nil
+    /// Сколько ещё сборок Xcode поместится над запасом ARM (считается каждый тик, без du).
+    public var build_capacity: Lenient<BuildCapacity>? = nil
+}
+
+/// Ключ, который не должен ронять разбор всего status.json: неразборчивое значение — просто nil.
+public struct Lenient<T: Decodable & Sendable>: Decodable, Sendable {
+    public let value: T?
+    public init(from decoder: Decoder) throws { value = try? T(from: decoder) }
+    public init(_ value: T?) { self.value = value }
+}
+
+/// `layers` в status.json: место по слоям, упорядоченным по цене удаления.
+public struct DiskLayers: Decodable, Sendable, Equatable {
+    public struct Place: Decodable, Sendable, Identifiable, Equatable {
+        public var id: String { path ?? label }
+        public let label: String
+        public var path: String? = nil
+        public let bytes: Int64
+        /// building / queued / idle / live
+        public var state: String? = nil
+        public var idle_s: Double? = nil
+        public var unpushed: Int? = nil
+    }
+    public struct Layer: Decodable, Sendable, Identifiable, Equatable {
+        public let id: String
+        public let bytes: Int64
+        public var places: [Place]? = nil
+        public var count: Int? = nil
+    }
+    public var updated_epoch: Double? = nil
+    public var complete: Bool? = nil
+    public var total_bytes: Int64? = nil
+    public var used_bytes: Int64? = nil
+    public var free_bytes: Int64? = nil
+    public let layers: [Layer]
+}
+
+/// `build_capacity` в status.json: запас ARM, сколько нужно одной сборке и сколько их поместится.
+public struct BuildCapacity: Decodable, Sendable, Equatable {
+    public let free_bytes: Int64
+    public let floor_bytes: Int64
+    public let need_bytes: Int64
+    public let fits: Int
+    public var queued: Int? = nil
 }
 
 /// Секция `crisis_explain` в status.json: текст движка по-русски, по строке на факт.
@@ -179,6 +227,8 @@ public struct MemoryStatus: Decodable, Sendable {
     public var pressure: Int? = nil
     public var free_percent: Int? = nil
     public var swap_used_bytes: Int64? = nil
+    public var swap_total_bytes: Int64? = nil
+    public var total_bytes: Int64? = nil
     public var disk_free_bytes: Int64? = nil
     public var eta_minutes: Double? = nil
     public var eta_reason: String? = nil

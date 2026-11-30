@@ -1,15 +1,22 @@
 import SwiftUI
 import AppKit
 
-/// Окно настроек (⌘,) и вкладка «Настройки» в управлении диском: сайдбар со стилизованными бейджами и плавными переходами.
+/// Окно настроек (⌘,) и вкладка «Настройки» в управлении диском: сайдбар с одной скользящей подсветкой
+/// и плавной сменой раздела (при «Уменьшить движение» — короткое проявление вместо подъёма).
 struct SettingsView: View {
     @ObservedObject var care: DiskCareBridge
     @AppStorage("showInDock") private var showInDock = false
     @AppStorage("interfaceLanguage") private var interfaceLanguage = "system"
     @State private var openAtLogin = false
-    @State private var selectedSection: Section = .cleanup
-    @State private var transitionDirection: CGFloat = 1
-    @Namespace private var sidebarNamespace
+    @State private var selectedSection: Section = SettingsView.snapshotSection
+
+    /// Снимки вида (DISKPULSE_SNAPSHOT): DISKPULSE_SETTINGS_SECTION=0…4 открывает нужный раздел.
+    private static var snapshotSection: Section {
+        let env = ProcessInfo.processInfo.environment
+        guard env["DISKPULSE_SNAPSHOT"] != nil, let raw = env["DISKPULSE_SETTINGS_SECTION"],
+              let n = Int(raw), let section = Section(rawValue: n) else { return .cleanup }
+        return section
+    }
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -31,23 +38,16 @@ struct SettingsView: View {
         }
     }
 
-    private var switchAnimation: Animation {
-        reduceMotion
-            ? .easeOut(duration: 0.14)
-            : .spring(response: 0.30, dampingFraction: 0.86)
-    }
-
     private var sectionTransition: AnyTransition {
         if reduceMotion { return .opacity }
         return .asymmetric(
-            insertion: .opacity
-                .combined(with: .offset(y: transitionDirection * 10))
-                .combined(with: .scale(scale: 0.985, anchor: .top)),
+            insertion: .opacity.combined(with: .offset(y: 10)),
             removal: .opacity
-                .combined(with: .offset(y: -transitionDirection * 8))
-                .combined(with: .scale(scale: 0.99, anchor: .top))
         )
     }
+
+    private static let rowHeight: CGFloat = 34
+    private static let rowGap: CGFloat = 2
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -64,12 +64,12 @@ struct SettingsView: View {
                 }
             }
 
-            HStack(alignment: .top, spacing: 16) {
+            HStack(alignment: .top, spacing: 22) {
                 sidebar
-                    .frame(width: 208)
+                    .frame(width: 196)
 
                 ZStack(alignment: .topLeading) {
-                    sectionContent
+                    sectionPage
                         .id(selectedSection)
                         .transition(sectionTransition)
                 }
@@ -77,7 +77,6 @@ struct SettingsView: View {
                 .clipped()
             }
             .frame(minHeight: standalone ? 376 : 465, alignment: .topLeading)
-            .animation(switchAnimation, value: selectedSection)
         }
         .padding(standalone ? 20 : 0)
         .frame(width: standalone ? 664 : nil)
@@ -91,38 +90,56 @@ struct SettingsView: View {
 
     // MARK: - Сайдбар
 
+    /// Одна подсветка на весь список: она едет к выбранному разделу, а не появляется заново у каждого.
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ForEach(Section.allCases) { section in
-                SidebarCategoryRow(
-                    section: section,
-                    active: selectedSection == section,
-                    namespace: sidebarNamespace
-                ) {
-                    guard selectedSection != section else { return }
-                    transitionDirection = section.rawValue >= selectedSection.rawValue ? 1 : -1
-                    withAnimation(switchAnimation) {
-                        selectedSection = section
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack(alignment: .topLeading) {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.primary.opacity(scheme == .dark ? 0.11 : 0.075))
+                    .frame(height: Self.rowHeight)
+                    .offset(y: CGFloat(selectedSection.rawValue) * (Self.rowHeight + Self.rowGap))
+                    .animation(PulseMotion.slide(reduceMotion: reduceMotion), value: selectedSection)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: Self.rowGap) {
+                    ForEach(Section.allCases) { section in
+                        SidebarCategoryRow(section: section, active: selectedSection == section,
+                                           height: Self.rowHeight) {
+                            guard selectedSection != section else { return }
+                            withAnimation(PulseMotion.reveal(reduceMotion: reduceMotion)) {
+                                selectedSection = section
+                            }
+                        }
                     }
                 }
             }
 
             Spacer(minLength: 16)
 
-            divider
-                .padding(.vertical, 6)
-                .padding(.horizontal, 6)
-
-            SidebarActionButton(title: L("Открыть отчёт уборки"), icon: "doc.text.fill") {
-                NSWorkspace.shared.open(URL(fileURLWithPath: care.reportPath))
-            }
-            SidebarActionButton(title: L("Показать знакомство"), icon: "hand.wave.fill") {
-                NotificationCenter.default.post(name: Notification.Name("DiskPulse.showWelcome"), object: nil)
+            VStack(alignment: .leading, spacing: 2) {
+                SidebarActionButton(title: L("Открыть отчёт уборки"), icon: "doc.text") {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: care.reportPath))
+                }
+                SidebarActionButton(title: L("Показать знакомство"), icon: "hand.wave") {
+                    NotificationCenter.default.post(name: Notification.Name("DiskPulse.showWelcome"), object: nil)
+                }
             }
         }
     }
 
     // MARK: - Разделы
+
+    /// Раздел целиком: крупный заголовок (и состояние справа), под ним одна карточка.
+    private var sectionPage: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text(selectedSection.title)
+                    .font(.system(size: 20, weight: .bold))
+                Spacer(minLength: 8)
+            }
+            sectionContent
+        }
+    }
 
     @ViewBuilder
     private var sectionContent: some View {
@@ -131,7 +148,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 10) {
                 cleanupGroup
                 Text(L("Только мусор по белому списку — пересоздаётся сам"))
-                    .font(.system(size: 11))
+                    .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 4)
             }
@@ -214,16 +231,16 @@ struct SettingsView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(L("Язык"))
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.system(size: 13, weight: .semibold))
                     Text(L("Применяется сразу ко всем окнам"))
-                        .font(.system(size: 11))
+                        .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 languagePicker
             }
-            .padding(.vertical, 9)
+            .padding(.vertical, 12)
             divider
             row(L("Открывать при входе"), L("DiskPulse появится в строке меню после перезагрузки"),
                 Binding(get: { openAtLogin }, set: { LoginItem.set($0); openAtLogin = LoginItem.isEnabled }))
@@ -252,7 +269,7 @@ struct SettingsView: View {
     }
 
     private var divider: some View {
-        Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
+        Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5)
     }
 
     @ViewBuilder private var languagePicker: some View {
@@ -277,34 +294,32 @@ struct SettingsView: View {
         }
     }
 
+    /// Карточка раздела. Подпись не рисуем: название раздела уже стоит крупно над карточкой.
     private func group<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(.secondary)
-                .textCase(.uppercase)
-                .padding(.leading, 2)
-            VStack(spacing: 0) { content() }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.dpRaised.opacity(scheme == .dark ? 0.45 : 0.5))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        }
+        VStack(spacing: 0) { content() }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color.primary.opacity(scheme == .dark ? 0.055 : 0.04))
+            )
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(title)
     }
 
     private func row(_ title: String, _ hint: String, _ isOn: Binding<Bool>) -> some View {
         Toggle(isOn: isOn) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.system(size: 12.5, weight: .medium))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13, weight: .semibold))
                 if !hint.isEmpty {
-                    Text(hint).font(.system(size: 10.5)).foregroundColor(.secondary)
+                    Text(hint).font(.system(size: 11.5)).foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
         .toggleStyle(PulseSwitchStyle())
-        .padding(.vertical, 9)
+        .padding(.vertical, 12)
     }
 
     private var currentLanguageName: String {
@@ -329,115 +344,56 @@ struct SettingsView: View {
     }
 }
 
-/// Строка категории в сайдбаре настроек: стилизованный мини-бейдж и скользящая подложка.
+/// Строка раздела в сайдбаре: тонкий значок и название. Подсветку выбранного рисует сам сайдбар.
 private struct SidebarCategoryRow: View {
     let section: SettingsView.Section
     let active: Bool
-    let namespace: Namespace.ID
+    let height: CGFloat
     let action: () -> Void
 
     @State private var hover = false
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                SidebarSectionGlyph(section: section, active: active, hovered: hover)
+                icon
+                    .frame(width: 18)
+                    .foregroundColor(active ? .primary : .secondary)
+                    .accessibilityHidden(true)
                 Text(section.title)
-                    .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                    .font(.system(size: 13, weight: active ? .semibold : .medium))
                     .foregroundColor(active ? .primary : .secondary)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background {
-                ZStack {
-                    if active {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.dpRaised.opacity(scheme == .dark ? 0.78 : 0.96))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.11 : 0.06), lineWidth: 1)
-                            )
-                            .shadow(color: Color.black.opacity(scheme == .dark ? 0.22 : 0.045), radius: 4, y: 1)
-                            .matchedGeometryEffect(id: "settingsSidebarPill", in: namespace)
-                    } else if hover {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.primary.opacity(0.04))
-                    }
-                }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 10)
+            .frame(height: height)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.primary.opacity(hover && !active ? 0.04 : 0))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .animation(PulseMotion.hover(reduceMotion: reduceMotion), value: hover)
-    }
-}
-
-/// Стилизованный монохромный бейдж для разделов настроек.
-private struct SidebarSectionGlyph: View {
-    let section: SettingsView.Section
-    let active: Bool
-    let hovered: Bool
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(badgeBackground)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(
-                            Color.primary.opacity(active ? 0.08 : (scheme == .dark ? 0.08 : 0.05)),
-                            lineWidth: 1
-                        )
-                )
-
-            glyph
-                .foregroundColor(active ? .dpOnInk : .primary.opacity(hovered ? 0.88 : 0.68))
-                .scaleEffect(!reduceMotion && active ? 1.0 : 0.94)
-        }
-        .frame(width: 24, height: 24)
-        .animation(PulseMotion.snappy(reduceMotion: reduceMotion), value: active)
-    }
-
-    private var badgeBackground: some ShapeStyle {
-        if active {
-            return AnyShapeStyle(
-                LinearGradient(
-                    colors: [Color.dpInk, Color.dpInk.opacity(0.84)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-        }
-        return AnyShapeStyle(Color.primary.opacity(hovered ? 0.09 : 0.055))
+        .animation(PulseMotion.slide(reduceMotion: reduceMotion), value: active)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     @ViewBuilder
-    private var glyph: some View {
+    private var icon: some View {
         switch section {
         case .cleanup:
-            PulseSparkles(size: 12, variant: .astroid)
+            Image(systemName: "sparkles").font(.system(size: 13, weight: .regular))
         case .notifications:
-            Image(systemName: "bell.badge.fill")
-                .font(.system(size: 11.5, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
+            Image(systemName: "bell").font(.system(size: 13, weight: .regular))
         case .agents:
-            Image(systemName: "cpu.fill")
-                .font(.system(size: 11.5, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
+            Image(systemName: "cpu").font(.system(size: 13, weight: .regular))
         case .panel:
-            Image(systemName: "macwindow.on.rectangle")
-                .font(.system(size: 11, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
+            Image(systemName: "menubar.rectangle").font(.system(size: 13, weight: .regular))
         case .updates:
-            Image(systemName: "arrow.down.circle.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
+            Image(systemName: "arrow.down.circle").font(.system(size: 13, weight: .regular))
         }
     }
 }
@@ -451,32 +407,24 @@ private struct SidebarActionButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.primary.opacity(hover ? 0.09 : 0.05))
-                    Image(systemName: icon)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundColor(.primary.opacity(hover ? 0.9 : 0.68))
-                }
-                .frame(width: 20, height: 20)
-
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .regular))
+                    .frame(width: 18)
+                    .accessibilityHidden(true)
                 Text(title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(.primary.opacity(hover ? 0.95 : 0.84))
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 8.5, weight: .bold))
-                    .foregroundColor(.secondary.opacity(hover ? 0.95 : 0.65))
-                    .offset(x: !reduceMotion && hover ? 2 : 0)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 8)
+            .foregroundColor(.secondary.opacity(hover ? 1 : 0.85))
+            .padding(.horizontal, 10)
             .padding(.vertical, 6)
+            .frame(minHeight: 30)
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(hover ? Color.primary.opacity(0.045) : Color.clear)
+                    .fill(Color.primary.opacity(hover ? 0.045 : 0))
             )
             .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }

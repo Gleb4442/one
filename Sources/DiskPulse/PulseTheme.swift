@@ -43,7 +43,7 @@ enum PulseMotion {
     }
 
     static func page(reduceMotion: Bool) -> Animation? {
-        reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.34, dampingFraction: 0.90)
+        reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.34, dampingFraction: 0.90)
     }
 
     static func smooth(reduceMotion: Bool) -> Animation? {
@@ -52,6 +52,17 @@ enum PulseMotion {
 
     static func hover(reduceMotion: Bool) -> Animation? {
         reduceMotion ? nil : .easeOut(duration: 0.12)
+    }
+
+    /// Плашка выбора скользит к нажатому: пружина с лёгким отскоком; при «Уменьшить движение» —
+    /// короткий плавный сдвиг без отскока (маленький элемент внутри контрола, не весь экран).
+    static func slide(reduceMotion: Bool) -> Animation {
+        reduceMotion ? .easeInOut(duration: 0.22) : .spring(response: 0.38, dampingFraction: 0.78)
+    }
+
+    /// Смена содержимого раздела: подъём с проявлением; при «Уменьшить движение» — только проявление.
+    static func reveal(reduceMotion: Bool) -> Animation {
+        reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.36, dampingFraction: 0.9)
     }
 }
 
@@ -163,7 +174,8 @@ struct PulseGlassPill: View {
     }
 }
 
-/// Переключатель разделов: дорожка-капсула и стеклянная плашка под выбранным.
+/// Переключатель разделов: дорожка-капсула и одна плашка, которая скользит к выбранному.
+/// Пункты равной ширины, поэтому плашка — один вид со сдвигом, а не перескок между пунктами.
 struct PulseSegmented: View {
     struct Item: Identifiable {
         let id: Int
@@ -176,20 +188,21 @@ struct PulseSegmented: View {
     @Binding var selection: Int
     var height: CGFloat = 28
     var fontSize: CGFloat = 12
-    @Namespace private var ns
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
 
+    private var selectedIndex: Int { items.firstIndex { $0.id == selection } ?? 0 }
+
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 0) {
             ForEach(items) { item in
                 let on = item.id == selection
                 Button {
-                    selection = item.id
+                    withAnimation(PulseMotion.slide(reduceMotion: reduceMotion)) { selection = item.id }
                 } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(item.title)
-                            .font(.system(size: fontSize, weight: on ? .semibold : .medium))
+                            .font(.system(size: fontSize, weight: .semibold))
                             .foregroundColor(on ? .primary : .secondary)
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
@@ -205,9 +218,6 @@ struct PulseSegmented: View {
                     .padding(.horizontal, 8)
                     .frame(maxWidth: .infinity)
                     .frame(height: height)
-                    .background {
-                        if on { PulseGlassPill().matchedGeometryEffect(id: "pill", in: ns) }
-                    }
                     .contentShape(Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -216,9 +226,19 @@ struct PulseSegmented: View {
                 .accessibilityAddTraits(on ? .isSelected : [])
             }
         }
+        .background(alignment: .leading) {
+            GeometryReader { geo in
+                let width = geo.size.width / CGFloat(max(items.count, 1))
+                PulseGlassPill()
+                    .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.08), radius: 5, y: 2)
+                    .frame(width: width, height: height)
+                    .offset(x: CGFloat(selectedIndex) * width)
+            }
+            .accessibilityHidden(true)
+        }
         .padding(3)
-        .background(Capsule(style: .continuous).fill(Color.primary.opacity(scheme == .dark ? 0.06 : 0.045)))
-        .animation(PulseMotion.spring(reduceMotion: reduceMotion), value: selection)
+        .background(Capsule(style: .continuous).fill(Color.primary.opacity(scheme == .dark ? 0.07 : 0.05)))
+        .animation(PulseMotion.slide(reduceMotion: reduceMotion), value: selection)
     }
 }
 
@@ -398,19 +418,34 @@ struct PulseSwitchStyle: ToggleStyle {
         return HStack(spacing: compact ? 6 : 10) {
             configuration.label
             if !compact { Spacer(minLength: 8) }
-            Capsule()
-                .fill(configuration.isOn ? Color.dpInk : Color.dpRaised)
-                .frame(width: w, height: h)
-                .overlay(alignment: configuration.isOn ? .trailing : .leading) {
-                    Circle()
-                        .fill(configuration.isOn ? Color.dpOnInk : Color.white)
-                        .shadow(color: .black.opacity(0.18), radius: 1.5, y: 1)
-                        .padding(compact ? 1.5 : 2)
-                }
-                .animation(.easeOut(duration: 0.15), value: configuration.isOn)
+            PulseSwitchTrack(isOn: configuration.isOn, width: w, height: h, inset: compact ? 1.5 : 2)
         }
         .contentShape(Rectangle())
         .onTapGesture { configuration.isOn.toggle() }
+    }
+}
+
+/// Дорожка тумблера: кружок едет сдвигом (а не сменой выравнивания), цвет дорожки перетекает.
+private struct PulseSwitchTrack: View {
+    let isOn: Bool
+    let width: CGFloat
+    let height: CGFloat
+    let inset: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let knob = height - inset * 2
+        Capsule()
+            .fill(isOn ? Color.dpInk : Color.dpRaised)
+            .frame(width: width, height: height)
+            .overlay(alignment: .leading) {
+                Circle()
+                    .fill(isOn ? Color.dpOnInk : Color.white)
+                    .shadow(color: .black.opacity(0.22), radius: 1.5, y: 1)
+                    .frame(width: knob, height: knob)
+                    .offset(x: inset + (isOn ? width - knob - inset * 2 : 0))
+            }
+            .animation(PulseMotion.slide(reduceMotion: reduceMotion), value: isOn)
     }
 }
 
