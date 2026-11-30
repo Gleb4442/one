@@ -5,7 +5,7 @@ DiskPulse has three layers. The split exists so that the look of the app can cha
 ```
 ┌───────────────────────────── Frontend (look & feel) ─────────────────────────────┐
 │ PulseTheme.swift · ContentView.swift · DiskCareCard.swift · ConfirmSheet.swift    │
-│ SettingsView.swift · AppIcon.icns                                                 │
+│ SettingsView.swift · ManagementView.swift · OverviewView.swift · AppIcon.icns     │
 └──────────────────────────────────────┬────────────────────────────────────────────┘
                                        │ reads @Published state, calls actions
 ┌──────────────────────────────── Core (behavior) ──────────────────────────────────┐
@@ -37,6 +37,12 @@ You can restyle, rearrange and reword anything in the frontend files. Keep these
 4. **Keep confirmation for destructive actions** (`ConfirmSheet`) wherever something is deleted or a process ends.
 
 `swift build && swift test` must pass. The tests check the engine contract and the cache guard, not the visuals.
+
+### Disk management window
+
+`ManagementView.swift` holds three pages behind one `PulseSegmented`: «Обзор диска» (`OverviewView.swift`), «Очистка» and «Настройки» (`SettingsView.swift`). The overview reads only `status.layers`, `status.build_capacity` and `status.memory` (all optional, decoded through `Lenient<T>` so a malformed block hides one card, not the status): a donut of the five layers with free space in the centre, the «Сборки агентов» list (top places, state chip, idle ones highlighted with «Освободить X», which opens the existing confirmation checklist — the overview never deletes), «Что потянет Mac» (`fits`) and «Память» (RAM, swap used / total, the biggest consumer). Settings is a sidebar of five sections with one sliding highlight and a page that crossfades with a 10 pt rise.
+
+Motion: `PulseMotion.slide` / `reveal` return a spring normally and a short ease (0.2–0.22 s) under Reduce Motion — never `nil`, so switches, segments and the sidebar still visibly move for people who keep Reduce Motion on. `DISKPULSE_SETTINGS_SECTION=0…4` opens that section in snapshot mode.
 
 ### Live sections that poll the engine
 
@@ -175,6 +181,6 @@ The ARM red-light text says what really happens to space: the engine frees it on
 
 ## Snapshot mode
 
-`DISKPULSE_SNAPSHOT=/tmp/card.png .build/release/DiskPulse` renders the cards and sheets to PNG (light and dark) and quits. Add `DISKPULSE_ACTIVE_FIXTURE=Tests/DiskPulseTests/Fixtures/active-v1.json` for the «Сейчас пишут на диск» section (`-active`, `-active-hover`, `-active-expanded`, and inside `-panel`). Use it to check visuals without the menu bar. Don't commit those PNGs: they contain your real data.
+`DISKPULSE_SNAPSHOT=/tmp/card.png .build/release/DiskPulse` renders the cards and sheets to PNG (light and dark) and quits. Add `DISKPULSE_ACTIVE_FIXTURE=Tests/DiskPulseTests/Fixtures/active-v1.json` for the «Сейчас пишут на диск» section (`-active`, `-active-hover`, `-active-expanded`, and inside `-panel`). `-overview` is the whole overview page at its natural height. Use it to check visuals without the menu bar. Don't commit those PNGs: they contain your real data.
 
 The app never calls file-removal APIs for cache cleanup. Manual previews are stored locally, valid for two minutes and consumed once. `configure --auto-deep on|off` changes the explicit deep preference under the same lock. `terminate --pid PID --identity TOKEN` is separate from cleanup. `DISKCARE_STATE_DIR` isolates test/snapshot state for both Swift and Python.

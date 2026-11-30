@@ -357,6 +357,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 save(ManagementView(monitor: monitor).frame(width: 700, height: 600)
                         .environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-management" + suffix))
+                // Обзор целиком: в окне он прокручивается, на снимке — во всю высоту.
+                save(ManagementView(monitor: monitor).frame(width: 700)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .background(Color.dpWindow)
+                        .environment(\.colorScheme, scheme),
+                     path.replacingOccurrences(of: ".png", with: "-overview" + suffix))
                 save(ManagementView(monitor: monitor, initialPage: 1).frame(width: 700, height: 600)
                         .environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-management-settings" + suffix))
