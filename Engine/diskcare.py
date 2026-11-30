@@ -28,6 +28,7 @@
                                                удалить кэш / сессию целиком (с бэкапом) по согласию
     diskcare.py restore --session ID [--dry-run]
                                                вернуть то, что есть в бэкапе сессии
+    diskcare.py layers [--refresh] [--json]    «Куда ушло место»: пять слоёв занятого и сколько сборок влезет
 
 Флаги clean: --json (итог — статус JSON), --trigger app|manual|… (кто позвал, пишется в историю).
 
@@ -6760,6 +6761,8 @@ def write_status(state, free, rate, level, eta_h, act, note=None, running=None, 
         "crisis_explain": crisis_explain_section(now),
         "pressure": pressure_section(now),
         "attribution": current_attribution(state, now),
+        "layers": layers_section(),
+        "build_capacity": build_capacity_safe(free, now),
         "pins": {"paths": [short(p) for p in PIN_PATHS], "jobs": sorted(PIN_JOBS)},
         "files": {"status": short(STATUS), "report": short(REPORT), "log": short(LOG),
                   "removed": short(REMOVED_LOG)},
@@ -10594,6 +10597,679 @@ def maybe_warm_plan(state, level, now):
     return True
 
 
+# --- Слои диска: «Куда ушло место» ------------------------------------------
+#
+# Главный экран DiskPulse делит занятое место тома Data на пять слоёв по цене
+# удаления: пересобираемые выходы агентов, общие кэши, репозитории и воркtree,
+# данные, окружение (macOS, рантаймы, приложения — остаток). Замер — du по
+# десяткам папок, поэтому он идёт не в тике, а отдельным процессом раз в 3 ч
+# (и при первом запуске) с бюджетом времени и на фоновом приоритете; тик
+# только кладёт последний результат в status.json → "layers". Вложенные папки
+# вычитаются из объемлющих: каждый байт попадает ровно в один слой.
+#
+# Только чтение (du, scandir, git rev-list, diskutil, simctl, ps, lsof); пишет
+# layers.json и ключ "layers" в status.json. Ничего не удаляет.
+
+LAYERS_FILE = os.path.join(STATE_DIR, "layers.json")
+LAYERS_LOCK = os.path.join(STATE_DIR, "layers.lock")
+LAYERS_EVERY = 3 * HOUR          # пересчёт не чаще; первый — сразу
+LAYERS_BUDGET = 300              # с на один пересчёт
+LAYERS_KEEP_GOOD = DAY           # неполный пересчёт не заменяет полный моложе суток
+LAYERS_SIZE_TTL = 7 * DAY        # старый замер папки годится вместо недомеренного/охраняемого
+LAYERS_PLACES = 6
+LAYERS_THREADS = 6
+LAYER_IDS = ("agent_builds", "shared_caches", "worktrees", "data", "environment")
+LAYER_HOT = {"agent": "agent_builds", "cache": "shared_caches", "keep": "shared_caches",
+             "context": "data", "data": "data"}   # work — это DEV_ROOTS, system — остаток
+# Всегда выход сборки; «build» — только если git его игнорирует, DD* — если по содержимому DerivedData/SwiftPM.
+LAYER_BUILD_NAMES = {".build", "DerivedData", "spm-build", "xcode-build"}
+LAYER_SCAN_DEPTH = 4
+LAYER_APPS = "/Applications"
+LAYER_ASSETS = DATA_VOLUME + "/System/Library/AssetsV2"   # ассеты macOS: обновления, модели, рантаймы симулятора
+LAYER_TMP_LABEL = "Временные папки сессий"
+LAYER_SIMS_LABEL = "Симуляторы iPhone"
+LAYER_XCODE_LABEL = "Xcode: общие кэши сборки"
+
+
+LAYER_LIBRARY_DATA = ("Application Support", "Containers", "Group Containers", "Mobile Documents", "Mail", "Messages")
+
+
+def layer_protected(path):
+    """Читается только по действию человека: TCC-папки, данные чужих программ, Корзина.
+    Из фона (launchd, DiskPulse) du по ним вызвал бы запрос доступа macOS (как
+    discover и уборки с флагом containers)."""
+    p = os.path.normpath(path)
+    guarded = TCC_FOLDERS + [H(".Trash")] + [H("Library", n) for n in LAYER_LIBRARY_DATA]
+    return any(p == g or p.startswith(g + "/") for g in guarded)
+
+
+def _du_tree(root, targets, deadline):
+    """{путь: байты} для root и вложенных targets одним проходом du. None — не успели
+    (бюджет); {} — не прочитать (нет доступа, исчезло)."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 1:
+        return None
+    depth = max((t[len(root):].count("/") for t in targets), default=0)
+    args = ["du", "-kx"] + (["-d", str(depth)] if depth else ["-s"]) + [root]
+    try:
+        out = subprocess.run(args, capture_output=True, text=True, timeout=remaining, check=False).stdout
+    except subprocess.TimeoutExpired:
+        return None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    sizes = {}
+    for line in out.splitlines():
+        kb, sep, path = line.partition("\t")
+        if sep:
+            try:
+                sizes[path] = int(kb) * 1024
+            except ValueError:
+                pass
+    if root not in sizes:
+        return {}
+    return {p: sizes.get(p, 0) for p in [root] + list(targets)}
+
+
+def _is_checkout(path):
+    return os.path.lexists(os.path.join(path, ".git"))
+
+
+def layer_checkouts():
+    """Git-чекауты и воркtree: дети DEV_ROOTS (и их дети, если сами не чекауты),
+    их .claude/worktrees/*, воркtree Codex. [(путь, подпись)]."""
+    found = []
+
+    def dirs(parent):
+        try:
+            return sorted(e.path for e in os.scandir(parent) if e.is_dir(follow_symlinks=False))
+        except OSError:
+            return []
+
+    for root in DEV_ROOTS:
+        for d in dirs(root):
+            if _is_checkout(d):
+                found.append(d)
+            else:
+                found += [c for c in dirs(d) if _is_checkout(c)]
+    for d in list(found):
+        found += [w for w in worktrees(d) if _is_checkout(w)]
+    for d in dirs(CODEX_WT):
+        found += [c for c in dirs(d) if _is_checkout(c)]
+    seen, out = set(), []
+    for d in found:
+        real = os.path.realpath(d)
+        if real not in seen:
+            seen.add(real)
+            out.append((real, checkout_label(real)))
+    return out
+
+
+def checkout_label(path):
+    """«<репо> · <воркtree>» или имя репозитория."""
+    if path.startswith(os.path.realpath(CODEX_WT) + "/"):
+        wid, _, repo = path[len(os.path.realpath(CODEX_WT)) + 1:].partition("/")
+        return f"{repo.split('/')[0] or wid} · {wid}"
+    m = _WORKTREE_RX.match(path)
+    if m:
+        return f"{os.path.basename(m.group(1))} · {m.group(2)}"
+    dotgit = os.path.join(path, ".git")
+    if os.path.isfile(dotgit):
+        g = git_dir(path) or ""
+        if "/.git/worktrees/" in g:
+            return f"{os.path.basename(g.split('/.git/worktrees/')[0])} · {os.path.basename(path)}"
+    return os.path.basename(path)
+
+
+def checkout_build_dirs(root, deadline, depth=LAYER_SCAN_DEPTH):
+    """Выходы сборки внутри чекаута ([пути], успели ли). Без node_modules и .git,
+    без вложенных чекаутов и .claude (его воркtree обходятся отдельно)."""
+    found, stack = [], [(root, 0)]
+    while stack:
+        if time.monotonic() > deadline:
+            return found, False
+        cur, level = stack.pop()
+        try:
+            entries = list(os.scandir(cur))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if not e.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            n = e.name
+            if n in LAYER_BUILD_NAMES or (ARTIFACT_DD_RE.match(n) and job_tmp_cache(e.path)) or \
+                    (n == "build" and (job_tmp_cache(e.path) or
+                                       run(["git", "-C", cur, "check-ignore", "-q", n], timeout=10) is not None)):
+                found.append(e.path)
+                continue
+            if n.startswith(".") or n == "node_modules" or _is_checkout(e.path):
+                continue
+            if level + 1 < depth:
+                stack.append((e.path, level + 1))
+    return sorted(found), True
+
+
+def _ancestor_in(path, entries):
+    p = os.path.dirname(path)
+    while p and p != "/":
+        if p in entries:
+            return p
+        p = os.path.dirname(p)
+    return None
+
+
+def apfs_other_volumes():
+    """Байты томов контейнера тома Data, кроме него самого (System, Preboot, VM, Recovery, Update)."""
+    out = run(["diskutil", "apfs", "list", "-plist"], timeout=30)
+    try:
+        data = plistlib.loads(out.encode()) if out else None
+    except (ValueError, plistlib.InvalidFileException):
+        data = None
+    for c in (data or {}).get("Containers") or []:
+        vols = c.get("Volumes") or []
+        if any("Data" in (v.get("Roles") or []) for v in vols):
+            return sum(int(v.get("CapacityInUse") or 0) for v in vols if "Data" not in (v.get("Roles") or []))
+    return None
+
+
+def sim_runtime_bytes():
+    """Рантаймы симулятора (simctl runtime list): образы в AssetsV2 / CoreSimulator."""
+    out = run(["xcrun", "simctl", "runtime", "list", "-j"], timeout=30)
+    try:
+        data = json.loads(out) if out else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        return None
+    return sum(int(r.get("sizeBytes") or 0) for r in data.values() if isinstance(r, dict))
+
+
+def layer_disk_totals():
+    """(всего, свободно) тома Data — как free_bytes()."""
+    try:
+        u = shutil.disk_usage(DATA_VOLUME if os.path.isdir(DATA_VOLUME) else HOME)
+        return u.total, u.free
+    except OSError:
+        return None, None
+
+
+def _arm_waiting_paths(now):
+    """Папки заявок, ждущих в очереди ARM (чтение без уборки устаревших файлов)."""
+    try:
+        import arm
+        names = os.listdir(arm.QUEUE)
+    except Exception:
+        return []
+    out = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        t = arm._read_json(os.path.join(arm.QUEUE, name))
+        if not isinstance(t, dict) or not _ticket_waiting(t, os.path.join(arm.QUEUE, name), now):
+            continue
+        out.append([os.path.realpath(p) for p in [t.get("cwd"), *(t.get("paths") or [])]
+                    if isinstance(p, str) and os.path.isabs(p)])
+    return out
+
+
+def _ticket_waiting(t, path, now):
+    """Как arm.tickets(): отложенная — до parked_until; иначе жив ждущий и файл свежий."""
+    import arm
+    if t.get("parked_until"):
+        return now < t["parked_until"]
+    if not arm._pid_alive(t.get("pid")):
+        return False
+    try:
+        return now - os.stat(path).st_mtime <= arm.TICKET_STALE
+    except OSError:
+        return False
+
+
+def _running_build_paths(now):
+    """[[пути]] каждой идущей сборки: её cwd и абсолютные пути в команде, плюс аренды ARM build/test."""
+    out = []
+    roots = build_roots(throttle_procs() or [])
+    cwds = process_cwds([r["pid"] for r in roots]) if roots else {}
+    for r in roots:
+        ps = [cwds.get(r["pid"])] + re.findall(r"(?:^|\s)[\"']?(/[^\s\"']+)", r["cmd"])
+        out.append([os.path.realpath(p) for p in ps if p])
+    try:
+        import arm
+        for lease in arm.leases(now):
+            if lease.get("class") in ("build", "test"):
+                out.append([os.path.realpath(p) for p in [lease.get("cwd"), *(lease.get("paths") or [])]
+                            if isinstance(p, str) and os.path.isabs(p)])
+    except Exception:
+        pass
+    return out
+
+
+def _owner(path, checkouts):
+    """Самый глубокий чекаут, внутри которого лежит path (checkouts — от длинных к коротким)."""
+    return next((c for c in checkouts if _inside(path, c)), None)
+
+
+def layer_place_state(place, live, building, waiting, checkouts=()):
+    """building — идёт сборка в этом месте; queued — ждёт очереди ARM; live — место держит
+    процесс (lsof, cwd, аренда или сессия ARM); иначе idle. Для чекаута вложенные воркtree
+    не в счёт: сборка в .claude/worktrees/x — это место x, а не основного чекаута."""
+    root, members = place.get("root"), list(place["paths"])
+    git = bool(place.get("git") and root)
+
+    def mine(p):
+        if any(_inside(p, m) for m in members):
+            return True
+        if git:
+            return _owner(p, checkouts) == root
+        return bool(root) and _inside(p, root)
+
+    if any(mine(bp) for g in building for bp in g):
+        return "building"
+    if any(mine(q) for g in waiting for q in g):
+        return "queued"
+    if live is None:
+        return "idle"
+    if any(mine(r) or (root and _inside(root, r)) for r in getattr(live, "arm_roots", ())):
+        return "live"
+    if not live.lsof_ok:
+        return "live" if any(live.cmd_mentions(p) for p in members + ([root] if root else [])) else "idle"
+    if any(live.busy(m) for m in members):
+        return "live"
+    if root:
+        if not git:
+            return "live" if live.busy(root) else "idle"
+        if root in live.open_set:
+            return "live"
+        prefix = root + "/"
+        i = bisect.bisect_left(live.open_sorted, prefix)
+        while i < len(live.open_sorted) and live.open_sorted[i].startswith(prefix):
+            o = live.open_sorted[i]
+            if "/.git/worktrees/" not in o[len(root):] and _owner(o, checkouts) == root:
+                return "live"
+            i += 1
+    return "idle"
+
+
+def _unpushed(root):
+    out = run(["git", "-C", root, "rev-list", "--count", "HEAD", "--not", "--remotes"], timeout=10)
+    try:
+        return int(out.strip()) if out else None
+    except ValueError:
+        return None
+
+
+def _layers_sources(deadline):
+    """Что мерить: {путь: {"layer", "place"}}, описание мест, список чекаутов, успели ли обойти."""
+    entries, places, complete = {}, {}, True
+
+    def add(path, layer, place=None):
+        if not path:
+            return
+        real = os.path.realpath(path)
+        if real in entries or not os.path.lexists(real):
+            return
+        entries[real] = {"layer": layer, "place": place}
+        if place:
+            places[place]["paths"].append(real)
+
+    def place(key, label, root=None, git=False, show=None):
+        places.setdefault(key, {"label": label, "root": root, "git": git, "paths": [], "show": show or root or key})
+        return key
+
+    # 1. Выходы сборок агентов
+    checkouts = layer_checkouts()
+    by_root = sorted(checkouts, key=lambda c: -len(c[0]))
+    add(DERIVED, "agent_builds", place("xcode", LAYER_XCODE_LABEL, show=DERIVED))
+    for d in derived_projects() or []:
+        ws = os.path.realpath(d["ws"]) if d["ws"] else None
+        owner = next((c for c in by_root if ws and _inside(ws, c[0])), None)
+        if owner:
+            key = place(owner[0], owner[1], root=owner[0], git=True)
+        else:
+            key = place(d["path"], derived_label(ws) if ws else d["name"].rsplit("-", 1)[0])
+        add(d["path"], "agent_builds", key)
+    add(SIM_DEVICES, "agent_builds", place("sims", LAYER_SIMS_LABEL, root=SIM_DEVICES))
+    tmp = place("tmp", LAYER_TMP_LABEL, show=SHARED_TMP)
+    for jdir in sorted(glob.glob(os.path.join(glob.escape(JOBS), "*", "tmp"))):
+        add(jdir, "agent_builds", tmp)
+    add(os.path.join(SHARED_TMP, f"claude-{os.getuid()}"), "agent_builds", tmp)
+    try:
+        shared = sorted(e.path for e in os.scandir(SHARED_TMP) if e.is_dir(follow_symlinks=False))
+    except OSError:
+        shared = []
+    for p in shared:
+        if job_tmp_cache(p):
+            add(p, "agent_builds", tmp)
+    for root, label in checkouts:
+        builds, done = checkout_build_dirs(root, deadline)
+        complete &= done
+        for b in builds:
+            add(b, "agent_builds", place(root, label, root=root, git=True))
+    # 2. Общие кэши
+    for _label, path, cat in HOTSPOTS:
+        if LAYER_HOT.get(cat) == "shared_caches":
+            add(path, "shared_caches")
+    # 3. Репозитории и воркtree: всё в DEV_ROOTS и воркtree Codex
+    def own_volume(parent):
+        """Дети parent на томе дома, без ссылок: ссылка или точка монтирования увели бы du
+        на другой том или в уже измеренное."""
+        try:
+            dev = os.lstat(HOME).st_dev
+            return sorted(e.path for e in os.scandir(parent)
+                          if not e.is_symlink() and e.stat(follow_symlinks=False).st_dev == dev)
+        except OSError:
+            return []
+
+    for root in DEV_ROOTS:
+        for p in own_volume(root):
+            add(p, "worktrees")
+    add(CODEX_WT, "worktrees")
+    # 4. Данные: контекст сессий и данные человека и программ — HOTSPOTS, всё
+    # остальное в доме (кроме Library и DEV_ROOTS) и данные программ в Library
+    for _label, path, cat in HOTSPOTS:
+        if LAYER_HOT.get(cat) == "data":
+            add(path, "data")
+    for p in own_volume(HOME):
+        real = os.path.realpath(p)
+        if os.path.basename(p) != "Library" and not any(_inside(r, real) for r in DEV_ROOTS):
+            add(p, "data")
+    for n in LAYER_LIBRARY_DATA:
+        add(H("Library", n), "data")
+    # 5. Окружение — остаток; приложения и ассеты меряются только для подсказки (parts)
+    add(LAYER_APPS, "apps")
+    add(LAYER_ASSETS, "assets")
+    return entries, places, checkouts, complete
+
+
+def compute_layers(budget_s=LAYERS_BUDGET, interactive=True, prev=None, now=None):
+    """(слои, замеры папок {путь: [байты, когда]}). Только читает."""
+    t0 = time.monotonic()
+    deadline = t0 + budget_s
+    now = now or time.time()
+    prev_sizes = (prev or {}).get("sizes") or {}
+    pool = ThreadPoolExecutor(max_workers=LAYERS_THREADS)
+    live_f = pool.submit(lambda: Live())   # lsof — пока идёт du
+    try:
+        entries, places, checkouts, complete = _layers_sources(deadline)
+        parent = {p: _ancestor_in(p, entries) for p in entries}
+
+        def top(p):
+            while parent[p]:
+                p = parent[p]
+            return p
+
+        groups = {}
+        for p in entries:
+            groups.setdefault(top(p), []).append(p)
+        sizes, measured = {}, {}
+
+        def fallback(paths):
+            for p in paths:
+                old = prev_sizes.get(p)
+                if isinstance(old, list) and len(old) == 2 and now - old[1] <= LAYERS_SIZE_TTL:
+                    sizes[p] = old[0]
+                    measured[p] = old
+        roots = sorted(groups, key=lambda r: -((prev_sizes.get(r) or [0])[0] or 0))
+        todo = [r for r in roots if interactive or not layer_protected(r)]
+        skipped = []
+        for r in roots:
+            if r not in todo:
+                fallback(groups[r])   # охраняемое из фона не читаем: последний замер человека
+                if r not in sizes:
+                    skipped.append(short(r))
+
+        def measure(r):
+            if not os.path.isdir(r):
+                try:
+                    return r, {r: os.lstat(r).st_blocks * 512}
+                except OSError:
+                    return r, {r: 0}
+            return r, _du_tree(r, [p for p in groups[r] if p != r], deadline)
+
+        unreadable = []
+        for r, got in pool.map(measure, todo):
+            if not got:
+                complete &= got is not None   # не успели — неполный; нет доступа — нет
+                fallback(groups[r])
+                if r not in sizes:
+                    unreadable.append(short(r))
+                continue
+            for p, b in got.items():
+                sizes[p] = b
+                measured[p] = [b, int(now)]
+        kids = {}
+        for c, par in parent.items():
+            if par:
+                kids.setdefault(par, []).append(c)
+        excl = {p: max(0, (sizes.get(p) or 0) - sum(sizes.get(c) or 0 for c in kids.get(p, ())))
+                for p in entries}
+        total, free = layer_disk_totals()
+        used = max(0, total - free) if total is not None and free is not None else None
+        sums = {lid: 0 for lid in LAYER_IDS}
+        for p, e in entries.items():
+            if e["layer"] in sums:
+                sums[e["layer"]] += excl[p]
+        by_place = {}
+        for p, e in entries.items():
+            if e["layer"] == "agent_builds" and e["place"]:
+                by_place[e["place"]] = by_place.get(e["place"], 0) + excl[p]
+        top_places = sorted((k for k, b in by_place.items() if b > 0), key=lambda k: -by_place[k])[:LAYERS_PLACES]
+        try:
+            live = live_f.result(timeout=max(1, deadline - time.monotonic()))
+        except Exception:
+            live = None
+        building, waiting = _running_build_paths(now), _arm_waiting_paths(now)
+        deep_first = sorted((c for c, _ in checkouts), key=len, reverse=True)
+        place_rows = []
+        for k in top_places:
+            pl = places[k]
+            st = layer_place_state(pl, live, building, waiting, deep_first)
+            idle = None
+            if st == "idle":
+                stamps = [newest_mtime(p) for p in pl["paths"]]
+                if pl.get("git"):
+                    stamps.append(worktree_last_activity(pl["root"]) or 0)
+                idle = int(max(0, now - max(stamps))) if any(stamps) else None
+            place_rows.append({"label": pl["label"], "path": short(pl["show"]),
+                               "bytes": by_place[k], "state": st, "idle_s": idle,
+                               "unpushed": _unpushed(pl["root"]) if pl.get("git") else None})
+        apps = sizes.get(os.path.realpath(LAYER_APPS))
+        assets = sizes.get(os.path.realpath(LAYER_ASSETS))
+        volumes, sim = apfs_other_volumes(), sim_runtime_bytes()
+        # macOS: свои тома (System, Preboot, VM, Recovery, Update) и ассеты в Data без рантайма симулятора
+        macos = volumes + max(0, (assets or 0) - (sim or 0)) if volumes is not None else None
+        env = max(0, used - sum(sums[lid] for lid in LAYER_IDS[:4])) if used is not None else None
+        payload = {
+            "v": 1, "updated_epoch": int(now), "complete": bool(complete),
+            "total_bytes": total, "used_bytes": used, "free_bytes": free,
+            "took_s": round(time.monotonic() - t0, 1),
+            # Не измерено и прежнего замера нет: их байты — в остатке (environment)
+            "unreadable": sorted(unreadable + skipped),
+            "layers": [
+                {"id": "agent_builds", "bytes": sums["agent_builds"], "places": place_rows},
+                {"id": "shared_caches", "bytes": sums["shared_caches"]},
+                {"id": "worktrees", "bytes": sums["worktrees"], "count": len(checkouts)},
+                {"id": "data", "bytes": sums["data"]},
+                {"id": "environment", "bytes": env,
+                 "parts": {"macos": macos, "sim_runtime": sim, "apps": apps}},
+            ],
+        }
+        return payload, measured
+    finally:
+        pool.shutdown(wait=False)
+
+
+def load_layers():
+    return _read_json(LAYERS_FILE, {})
+
+
+def layers_section(cache=None):
+    """Последний результат для status.json (None — ещё не считали)."""
+    res = (cache if cache is not None else load_layers()).get("result")
+    return res if isinstance(res, dict) and res.get("v") == 1 else None
+
+
+def save_layers(payload, measured, now=None):
+    """Сохранить замер. Неполный не заменяет полный моложе LAYERS_KEEP_GOOD.
+    Возвращает то, что теперь лежит в "result"."""
+    now = now or time.time()
+    cache = load_layers()
+    old = layers_section(cache)
+    keep = (not payload.get("complete") and old and old.get("complete")
+            and now - old.get("updated_epoch", 0) < LAYERS_KEEP_GOOD)
+    sizes = dict(cache.get("sizes") or {})
+    sizes.update(measured)
+    sizes = {p: v for p, v in sizes.items()
+             if isinstance(v, list) and len(v) == 2 and now - v[1] <= LAYERS_SIZE_TTL}
+    cache.update({"sizes": sizes, "result": old if keep else payload,
+                  "last_run": {"epoch": int(now), "complete": bool(payload.get("complete")),
+                               "took_s": payload.get("took_s")},
+                  "attempt_epoch": max(int(cache.get("attempt_epoch") or 0), int(payload["updated_epoch"]))})
+    _write_atomic(LAYERS_FILE, json.dumps(cache, ensure_ascii=False))
+    return cache["result"]
+
+
+def disk_layers(budget_s=LAYERS_BUDGET, interactive=True, low_priority=True):
+    """Пересчитать слои сейчас, сохранить и положить в status.json. None — уже считает другой процесс."""
+    fh = _flock(LAYERS_LOCK, blocking=False)
+    if fh is None:
+        return None
+    try:
+        if low_priority:
+            background_priority()
+        cache = load_layers()
+        cache["attempt_epoch"] = int(time.time())
+        _write_atomic(LAYERS_FILE, json.dumps(cache, ensure_ascii=False))
+        payload, measured = compute_layers(budget_s, interactive=interactive, prev=cache)
+        result = save_layers(payload, measured)
+        _patch_status(result, key="layers")
+        return payload
+    finally:
+        fh.close()
+
+
+def layers_due(cache, now):
+    return now - (cache.get("attempt_epoch") or 0) >= LAYERS_EVERY
+
+
+def _spawn_layers():
+    """Пересчёт — отдельным процессом в своей сессии: тик не ждёт du, launchd его не убьёт."""
+    subprocess.Popen([sys.executable, os.path.realpath(__file__), "layers", "--refresh", "--background", "--quiet"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     cwd="/", close_fds=True, start_new_session=True)
+
+
+def maybe_refresh_layers(now=None, spawn=None):
+    """Из тика watch: пора (раз в LAYERS_EVERY, первый раз — сразу) и никто не считает —
+    запустить пересчёт в фоне. True — запущен."""
+    now = now or time.time()
+    cache = load_layers()
+    if not layers_due(cache, now):
+        return False
+    fh = _flock(LAYERS_LOCK, blocking=False)
+    if fh is None:
+        return False   # уже считает
+    try:
+        cache["attempt_epoch"] = int(now)
+        _write_atomic(LAYERS_FILE, json.dumps(cache, ensure_ascii=False))
+    finally:
+        fh.close()
+    (spawn or _spawn_layers)()
+    return True
+
+
+def typical_build_need(cfg, arm_mod):
+    """(байты, почему) — сколько ARM обычно держит под xcodebuild: p90 истории всех
+    репозиториев с запасом, но не меньше значения по умолчанию (агенты чаще собирают
+    в свежих воркtree, где ARM и берёт значение по умолчанию)."""
+    dq = arm_mod.disk_cfg(cfg)
+    defaults = dq["default_need_gb"]
+    base = float(defaults.get("xcodebuild") or defaults.get("build") or defaults.get("default", 1)) * GB
+    hist = arm_mod._read_json(arm_mod.NEED_HISTORY) or {}
+    vals = sorted(v for k, xs in hist.items() if isinstance(k, str) and k.endswith("|xcodebuild")
+                  and isinstance(xs, list) for v in xs if isinstance(v, (int, float)) and not isinstance(v, bool))
+    if len(vals) >= 3:
+        p90 = vals[min(len(vals) - 1, int(len(vals) * 0.9))]
+        need = max(p90 * float(dq["margin"]), float(dq["min_need_gb"]) * GB)
+        if need > base:
+            return int(need), f"история xcodebuild: {len(vals)} замеров, p90 с запасом"
+    return int(base), "значение ARM по умолчанию для xcodebuild"
+
+
+def build_capacity(free=None, now=None, arm_mod=None):
+    """Сколько ещё сборок Xcode помещается: (свободно − пол ARM − резервы идущих) // need.
+    Дёшево: файлы ARM и один ps (общий кэш ARM), без du."""
+    if arm_mod is None:
+        import arm as arm_mod
+    now = now or time.time()
+    free = free_bytes() if free is None else free
+    cfg = arm_mod.load_config()
+    dq = arm_mod.disk_cfg(cfg)
+    live = arm_mod.leases(now)
+    managed = sorted(lease.get("child_pid") for lease in live if lease.get("child_pid"))
+    _items, reserved = arm_mod.reserves(cfg, now, arm_mod.observed(managed))
+    queued = 0
+    try:
+        names = os.listdir(arm_mod.QUEUE)
+    except OSError:
+        names = []
+    for name in names:
+        path = os.path.join(arm_mod.QUEUE, name)
+        t = arm_mod._read_json(path) if name.endswith(".json") else None
+        if isinstance(t, dict) and t.get("pool") == "compile" and _ticket_waiting(t, path, now):
+            queued += 1
+    need, why = typical_build_need(cfg, arm_mod)
+    floor = float(dq["floor_gb"]) * GB
+    if not reserved and not queued:   # как disk_gate: одной сборке на пустой машине — пол простоя
+        floor = min(floor, float(dq.get("floor_idle_gb", dq["floor_gb"])) * GB)
+    fits = max(0, int((free - floor - reserved) // need)) if free is not None and need > 0 else 0
+    return {"free_bytes": free, "floor_bytes": int(floor), "need_bytes": need, "fits": fits,
+            "queued": queued, "reserved_bytes": int(reserved), "need_why": why}
+
+
+def build_capacity_safe(free=None, now=None):
+    try:
+        return build_capacity(free, now)
+    except Exception:
+        return None   # ARM недоступен — статус без этой строки
+
+
+LAYER_TITLES = {"agent_builds": "Сборки агентов", "shared_caches": "Общие кэши", "worktrees": "Репозитории и воркtree",
+                "data": "Данные", "environment": "Окружение"}
+PLACE_STATES = {"building": "идёт сборка", "queued": "ждёт очереди", "live": "занято", "idle": "простаивает"}
+
+
+def layers_lines(res):
+    if not res:
+        return ["Слои ещё не посчитаны — `diskcare.py layers --refresh`"]
+    when = dt.datetime.fromtimestamp(res["updated_epoch"]).strftime("%d.%m %H:%M")
+    out = [f"Занято {fmt(res.get('used_bytes'))} из {fmt(res.get('total_bytes'))}, свободно {fmt(res.get('free_bytes'))}"
+           f" (замер {when}{'' if res.get('complete') else ', неполный'})"]
+    for layer in res["layers"]:
+        extra = f", {layer['count']} чекаутов" if "count" in layer else ""
+        out.append(f"  {fmt(layer['bytes']):>9}  {LAYER_TITLES.get(layer['id'], layer['id'])}{extra}")
+        for p in layer.get("places") or []:
+            idle = f", тишина {age(p['idle_s'])}" if p.get("idle_s") is not None else ""
+            ahead = f", невыгружено {p['unpushed']}" if p.get("unpushed") else ""
+            out.append(f"             {fmt(p['bytes']):>9}  {p['label']} — {PLACE_STATES.get(p['state'], p['state'])}"
+                       f"{idle}{ahead}  ({p['path']})")
+        if layer.get("parts"):
+            parts = layer["parts"]
+            out.append("             " + ", ".join(f"{k} {fmt(v)}" for k, v in
+                                                  (("macOS", parts.get("macos")), ("рантайм симулятора", parts.get("sim_runtime")),
+                                                   ("приложения", parts.get("apps"))) if v is not None))
+    return out
+
+
+def capacity_lines(cap):
+    if not cap:
+        return ["Очередь ARM недоступна"]
+    return [f"Сборок Xcode помещается: {cap['fits']} (свободно {fmt(cap['free_bytes'])}, пол {fmt(cap['floor_bytes'])},"
+            f" идущие держат {fmt(cap['reserved_bytes'])}, на сборку ~{fmt(cap['need_bytes'])}; ждут {cap['queued']})"]
+
+
 def watch():
     """Один тик launchd. Дёшево, когда чистить не нужно."""
     # Память — первой и мимо блокировки уборки: давление растёт за секунды, а
@@ -10629,6 +11305,11 @@ def watch():
         if alt_mode != mode:
             shadow_log("memory_link", now, would=alt_mode, actual=mode, why=alt_why,
                        free_bytes=free, memory=(mem or {}).get("level"))
+    if not os.environ.get("DISKCARE_NO_LAYERS"):
+        try:
+            maybe_refresh_layers(now)   # «Куда ушло место»: du — отдельным процессом, раз в 3 ч
+        except Exception:
+            pass   # слои не должны ронять тик
     if mode is None:
         maybe_discover(state, level, now)   # статус ниже подхватит находку
         try:
@@ -12227,7 +12908,7 @@ def main():
     ap.add_argument("cmd", choices=["pressure", "audit", "plan", "clean", "hook", "scheduled", "watch", "status",
                                     "configure", "terminate", "guard", "discover", "history",
                                     "decisions", "decide", "memory", "throttle", "sessions", "session",
-                                    "restore", "crisis", "space-options", "space-apply"])
+                                    "restore", "crisis", "space-options", "space-apply", "layers"])
     ap.add_argument("--deep", action="store_true", help="включить deep независимо от свободного места")
     ap.add_argument("--ask", action="store_true",
                     help="plan/clean: включить пункты «с согласия» (человек уже подтвердил их)")
@@ -12249,6 +12930,9 @@ def main():
                     help="memory: завершить строгих сирот и задать вопросы; throttle: подать сигналы (без него — только отчёт)")
     ap.add_argument("--trigger", default=None, help="clean: кто позвал (app — кнопка DiskPulse)")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--refresh", action="store_true", help="layers: пересчитать сейчас (du, минуты), а не взять последний")
+    ap.add_argument("--background", action="store_true",
+                    help="layers --refresh из тика watch: охраняемые macOS папки не читать, взять их последний замер")
     ap.add_argument("--cache-path", action="append", default=None)
     ap.add_argument("--auto-deep", choices=["on", "off"])
     ap.add_argument("--auto-idle-build-cache", choices=["on", "off"])
@@ -12350,6 +13034,22 @@ def main():
     if args.cmd == "crisis":
         sec = crisis_explain_section()
         print(json.dumps(sec, ensure_ascii=False, indent=1) if args.json else "\n".join(crisis_lines(sec)))
+        return
+    if args.cmd == "layers":
+        res = None
+        if args.refresh:
+            # Из фона и из DiskPulse охраняемое macOS не читаем (как уборки с флагом containers)
+            res = disk_layers(budget_s=args.budget or LAYERS_BUDGET,
+                              interactive=not (args.background or args.trigger == "app"))
+            if res is None and not args.quiet:
+                print("слои уже считает другой процесс — показан последний замер", file=sys.stderr)
+        if args.quiet:
+            return
+        res = res or layers_section()
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=1))
+        else:
+            print("\n".join(layers_lines(res) + capacity_lines(build_capacity_safe())))
         return
     if args.cmd == "space-options":
         rep = space_public(space_options())
