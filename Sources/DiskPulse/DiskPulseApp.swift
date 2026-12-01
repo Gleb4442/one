@@ -654,7 +654,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private static let managementAutosave = "DiskPulse.ManagementWindow.v3"
+    private static let managementAutosave = "DiskPulse.ManagementWindow.v4"
+    private static let managementMinSize = NSSize(width: 720, height: 560)
 
     private static func managementDefaultSize() -> NSSize {
         let visible = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1440, height: 900)
@@ -673,13 +674,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                   backing: .buffered, defer: false)
             window.title = "DiskPulse"
             window.isReleasedWhenClosed = false
-            let hosting = NSHostingController(rootView: ManagementView(monitor: monitor))
-            // SwiftUI не задаёт размер окна вовсе: иначе оно подстраивается под содержимое и сжимается
-            // (так было 30.11: 688×633 вместо задуманного).
+            // Размер окна задаём мы, а не SwiftUI. С NSHostingController окно подстраивается под
+            // preferredContentSize: с обычными настройками сжималось до 688×633, без них — до ширины 1.
+            // NSHostingView без sizingOptions просто заполняет окно любого размера.
+            let hosting = NSHostingView(rootView: ManagementView(monitor: monitor))
             hosting.sizingOptions = []
-            window.contentViewController = hosting
-            window.contentMinSize = NSSize(width: 720, height: 560)
-            if !window.setFrameUsingName(Self.managementAutosave) {
+            window.contentView = hosting
+            window.contentMinSize = Self.managementMinSize
+            let restored = window.setFrameUsingName(Self.managementAutosave)
+            let content = window.contentRect(forFrameRect: window.frame).size
+            if !restored || content.width < Self.managementMinSize.width || content.height < Self.managementMinSize.height {
                 window.setContentSize(Self.managementDefaultSize())
                 window.center()
             }

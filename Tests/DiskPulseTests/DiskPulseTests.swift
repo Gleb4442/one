@@ -278,6 +278,9 @@ import Testing
     #expect(window.isVisible)
     #expect(!window.isReleasedWhenClosed)
     #expect(window.styleMask.contains(.resizable))
+    // SwiftUI must not size the window: it once shrank to 688×633, then to 1 pt wide.
+    let content = window.contentRect(forFrameRect: window.frame).size
+    #expect(content.width >= 720 && content.height >= 560)
     window.close()
     #expect(!window.isVisible)
     #expect(!delegate.applicationShouldHandleReopen(application, hasVisibleWindows: false))
