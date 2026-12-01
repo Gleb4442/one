@@ -35,16 +35,20 @@ struct ManagementView: View {
 
     private var content: some View {
         let isSnapshot = ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] != nil
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 16) {
                 Text(L("Управление диском"))
                     .font(.system(size: 17, weight: .semibold))
                 Spacer(minLength: 12)
-                PulseSegmented(items: [
-                    .init(id: 0, title: L("Обзор диска")),
-                    .init(id: 2, title: L("Очистка")),
-                    .init(id: 1, title: L("Настройки")),
-                ], selection: $selectedPage, height: 30, fontSize: 12.5)
+                // Системный сегментный переключатель macOS: выглядит и ведёт себя как в системных приложениях.
+                Picker(L("Раздел"), selection: $selectedPage) {
+                    Text(L("Обзор диска")).tag(0)
+                    Text(L("Очистка")).tag(2)
+                    Text(L("Настройки")).tag(1)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.large)
                 .frame(width: 360)
             }
 
@@ -68,7 +72,8 @@ struct ManagementView: View {
             }
         }
         .padding(.horizontal, 20)
-        .padding(.bottom, 20)
+        // Прокручиваемые страницы растворяются у самого низа окна; настройкам нужен отступ под кнопками.
+        .padding(.bottom, isSnapshot || selectedPage == 1 ? 20 : 0)
         .padding(.top, isSnapshot ? 20 : 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(PulseWindowGlass().ignoresSafeArea())
@@ -83,6 +88,20 @@ struct ManagementView: View {
         }
     }
 
+    /// Высота мягкого края: содержимое не обрезается о шапку и низ окна, а растворяется.
+    static let edgeFade: CGFloat = 18
+
+    /// Маска прокрутки: сверху и снизу содержимое плавно гаснет, а не срезается ровной линией.
+    static var softEdges: some View {
+        VStack(spacing: 0) {
+            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                .frame(height: edgeFade)
+            Rectangle().fill(.black)
+            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                .frame(height: edgeFade * 2)
+        }
+    }
+
     /// Обзор и очистка прокручиваются целиком. Настройки занимают окно по высоте: сайдбар
     /// с нижними кнопками растягивается вместе с окном, прокручивается только сам раздел.
     @ViewBuilder
@@ -93,8 +112,11 @@ struct ManagementView: View {
         } else {
             ScrollView {
                 pageContent(pageID)
+                    .padding(.top, Self.edgeFade)
+                    .padding(.bottom, Self.edgeFade * 2)
             }
             .scrollIndicators(.never)
+            .mask(Self.softEdges)
         }
     }
 

@@ -36,6 +36,16 @@ struct SettingsView: View {
             case .updates: return L("Обновления")
             }
         }
+
+        var symbol: String {
+            switch self {
+            case .cleanup: return "sparkles"
+            case .notifications: return "bell.badge"
+            case .agents: return "terminal"
+            case .panel: return "menubar.rectangle"
+            case .updates: return "arrow.triangle.2.circlepath"
+            }
+        }
     }
 
     private var sectionTransition: AnyTransition {
@@ -45,9 +55,6 @@ struct SettingsView: View {
             removal: .opacity
         )
     }
-
-    private static let rowHeight: CGFloat = 34
-    private static let rowGap: CGFloat = 2
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -95,41 +102,48 @@ struct SettingsView: View {
 
     // MARK: - Сайдбар
 
-    /// Одна подсветка на весь список: она едет к выбранному разделу, а не появляется заново у каждого.
+    /// Системный сайдбар macOS: выделение, наведение, клавиатура и значки — как в «Системных настройках».
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.primary.opacity(scheme == .dark ? 0.11 : 0.075))
-                    .frame(height: Self.rowHeight)
-                    .offset(y: CGFloat(selectedSection.rawValue) * (Self.rowHeight + Self.rowGap))
-                    .animation(PulseMotion.slide(reduceMotion: reduceMotion), value: selectedSection)
-                    .accessibilityHidden(true)
-
-                VStack(alignment: .leading, spacing: Self.rowGap) {
-                    ForEach(Section.allCases) { section in
-                        SidebarCategoryRow(section: section, active: selectedSection == section,
-                                           height: Self.rowHeight) {
-                            guard selectedSection != section else { return }
-                            withAnimation(PulseMotion.reveal(reduceMotion: reduceMotion)) {
-                                selectedSection = section
-                            }
-                        }
-                    }
+            List(selection: sidebarSelection) {
+                ForEach(Section.allCases) { section in
+                    Label(section.title, systemImage: section.symbol)
+                        .tag(section)
                 }
             }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+            .scrollDisabled(true)
 
-            Spacer(minLength: 16)
-
-            VStack(alignment: .leading, spacing: 2) {
-                SidebarActionButton(title: L("Открыть отчёт уборки"), icon: "doc.text") {
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
                     NSWorkspace.shared.open(URL(fileURLWithPath: care.reportPath))
+                } label: {
+                    Label(L("Открыть отчёт уборки"), systemImage: "doc.text.magnifyingglass")
                 }
-                SidebarActionButton(title: L("Показать знакомство"), icon: "hand.wave") {
+                Button {
                     NotificationCenter.default.post(name: Notification.Name("DiskPulse.showWelcome"), object: nil)
+                } label: {
+                    Label(L("Показать знакомство"), systemImage: "questionmark.circle")
                 }
             }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+            .font(.system(size: 12))
+            .padding(.horizontal, 10)
+            .padding(.bottom, 4)
         }
+    }
+
+    /// Сайдбар выбирает раздел с той же мягкой сменой страницы; снять выбор нельзя.
+    private var sidebarSelection: Binding<Section?> {
+        Binding(
+            get: { selectedSection },
+            set: { newValue in
+                guard let newValue, newValue != selectedSection else { return }
+                withAnimation(PulseMotion.reveal(reduceMotion: reduceMotion)) { selectedSection = newValue }
+            }
+        )
     }
 
     // MARK: - Разделы
@@ -360,92 +374,5 @@ struct SettingsView: View {
         .padding(.horizontal, 11)
         .padding(.vertical, 5)
         .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.07)))
-    }
-}
-
-/// Строка раздела в сайдбаре: тонкий значок и название. Подсветку выбранного рисует сам сайдбар.
-private struct SidebarCategoryRow: View {
-    let section: SettingsView.Section
-    let active: Bool
-    let height: CGFloat
-    let action: () -> Void
-
-    @State private var hover = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                icon
-                    .frame(width: 20)
-                    .accessibilityHidden(true)
-                Text(section.title)
-                    .font(.system(size: 13, weight: active ? .semibold : .medium))
-                    .foregroundColor(active ? .primary : .secondary)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: height)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.primary.opacity(hover && !active ? 0.04 : 0))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { hover = $0 }
-        .animation(PulseMotion.hover(reduceMotion: reduceMotion), value: hover)
-        .animation(PulseMotion.slide(reduceMotion: reduceMotion), value: active)
-        .accessibilityAddTraits(active ? .isSelected : [])
-    }
-
-    private var icon: some View {
-        SettingsGlyph(kind: glyphKind, active: active, size: 18)
-    }
-
-    private var glyphKind: SettingsGlyph.Kind {
-        switch section {
-        case .cleanup: return .cleanup
-        case .notifications: return .notifications
-        case .agents: return .agents
-        case .panel: return .panel
-        case .updates: return .updates
-        }
-    }
-}
-
-private struct SidebarActionButton: View {
-    let title: String
-    let icon: String
-    let action: () -> Void
-    @State private var hover = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .regular))
-                    .frame(width: 18)
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(.system(size: 12, weight: .medium))
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-            }
-            .foregroundColor(.secondary.opacity(hover ? 1 : 0.85))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .frame(minHeight: 30)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.primary.opacity(hover ? 0.045 : 0))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { hover = $0 }
-        .animation(PulseMotion.hover(reduceMotion: reduceMotion), value: hover)
     }
 }

@@ -654,28 +654,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private static let managementAutosave = "DiskPulse.ManagementWindow.v3"
+
+    private static func managementDefaultSize() -> NSSize {
+        let visible = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1440, height: 900)
+        return NSSize(width: min(980, (visible.width * 0.9).rounded()),
+                      height: min(840, (visible.height * 0.9).rounded()))
+    }
+
     public func showManagement() {
         closePanel()
         if managementWindow == nil {
             // По умолчанию окно крупное: обзор, сборки и память видны без прокрутки.
             // На маленьком экране — не больше 90 % видимой области. Размер, который человек
             // выставил сам, macOS запоминает (frame autosave) и восстанавливает при следующем открытии.
-            let visible = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1440, height: 900)
-            let size = NSSize(width: min(960, (visible.width * 0.9).rounded()),
-                              height: min(820, (visible.height * 0.9).rounded()))
-            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: Self.managementDefaultSize()),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
             window.title = "DiskPulse"
             window.isReleasedWhenClosed = false
-            window.minSize = NSSize(width: 720, height: 560)
             let hosting = NSHostingController(rootView: ManagementView(monitor: monitor))
-            // Только нижняя граница от SwiftUI: иначе окно подстраивается под содержимое и сжимается.
-            hosting.sizingOptions = [.minSize]
+            // SwiftUI не задаёт размер окна вовсе: иначе оно подстраивается под содержимое и сжимается
+            // (так было 30.11: 688×633 вместо задуманного).
+            hosting.sizingOptions = []
             window.contentViewController = hosting
-            window.setContentSize(size)
-            window.center()
-            window.setFrameAutosaveName("DiskPulse.ManagementWindow.v2")
+            window.contentMinSize = NSSize(width: 720, height: 560)
+            if !window.setFrameUsingName(Self.managementAutosave) {
+                window.setContentSize(Self.managementDefaultSize())
+                window.center()
+            }
+            window.setFrameAutosaveName(Self.managementAutosave)
             managementWindow = window
         }
         monitor.care.refresh()
