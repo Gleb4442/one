@@ -307,6 +307,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     try? png.write(to: URL(fileURLWithPath: target))
                 }
             }
+            /// Снимок через настоящее окно: так видны AppKit-элементы (системный сайдбар, сегменты),
+            /// которые ImageRenderer не рисует.
+            @MainActor func saveWindow<V: View>(_ view: V, size: NSSize, dark: Bool, _ target: String) async {
+                let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -10000, y: -10000), size: size),
+                                      styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+                window.titlebarAppearsTransparent = true
+                window.titleVisibility = .hidden
+                window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                let hosting = NSHostingView(rootView: view
+                    .environment(\.locale, Locale(identifier: InterfaceLanguage.current.rawValue)))
+                hosting.sizingOptions = []
+                window.contentView = hosting
+                window.orderFrontRegardless()
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                hosting.layoutSubtreeIfNeeded()
+                if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                    hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                    if let png = rep.representation(using: .png, properties: [:]) {
+                        try? png.write(to: URL(fileURLWithPath: target))
+                    }
+                }
+                window.orderOut(nil)
+            }
             let demo = await UpdateSnapshotDemo.controller()
             let demoDownloading = await UpdateSnapshotDemo.downloadingController()
             care.refreshAgentsNow()
@@ -367,8 +390,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         .environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-management-settings" + suffix))
                 // Окно по умолчанию (960×820): нижние кнопки настроек у нижнего края, «Очистка» со свободным местом.
-                save(ManagementView(monitor: monitor, initialPage: 1).frame(width: 960, height: 820)
+                await saveWindow(ManagementView(monitor: monitor, initialPage: 1)
                         .environment(\.colorScheme, scheme),
+                     size: NSSize(width: 980, height: 840), dark: scheme == .dark,
                      path.replacingOccurrences(of: ".png", with: "-management-settings-large" + suffix))
                 save(ManagementView(monitor: monitor, initialPage: 2).frame(width: 960, height: 820)
                         .environment(\.colorScheme, scheme),
