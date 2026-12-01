@@ -366,6 +366,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 save(ManagementView(monitor: monitor, initialPage: 1).frame(width: 700, height: 600)
                         .environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-management-settings" + suffix))
+                // Окно по умолчанию (960×820): нижние кнопки настроек у нижнего края, «Очистка» со свободным местом.
+                save(ManagementView(monitor: monitor, initialPage: 1).frame(width: 960, height: 820)
+                        .environment(\.colorScheme, scheme),
+                     path.replacingOccurrences(of: ".png", with: "-management-settings-large" + suffix))
+                save(ManagementView(monitor: monitor, initialPage: 2).frame(width: 960, height: 820)
+                        .environment(\.colorScheme, scheme),
+                     path.replacingOccurrences(of: ".png", with: "-management-cleanup-large" + suffix))
                 save(ContentView(monitor: monitor).environment(\.colorScheme, scheme),
                      path.replacingOccurrences(of: ".png", with: "-panel" + suffix))
                 // Каждый раздел выбранным: счётчики не должны слипаться с соседями.
@@ -650,14 +657,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     public func showManagement() {
         closePanel()
         if managementWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 580),
+            // По умолчанию окно крупное: обзор, сборки и память видны без прокрутки.
+            // На маленьком экране — не больше 90 % видимой области. Размер, который человек
+            // выставил сам, macOS запоминает (frame autosave) и восстанавливает при следующем открытии.
+            let visible = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1440, height: 900)
+            let size = NSSize(width: min(960, (visible.width * 0.9).rounded()),
+                              height: min(820, (visible.height * 0.9).rounded()))
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
             window.title = "DiskPulse"
             window.isReleasedWhenClosed = false
-            window.minSize = NSSize(width: 660, height: 540)
-            window.contentViewController = NSHostingController(rootView: ManagementView(monitor: monitor))
+            window.minSize = NSSize(width: 720, height: 560)
+            let hosting = NSHostingController(rootView: ManagementView(monitor: monitor))
+            // Только нижняя граница от SwiftUI: иначе окно подстраивается под содержимое и сжимается.
+            hosting.sizingOptions = [.minSize]
+            window.contentViewController = hosting
+            window.setContentSize(size)
             window.center()
+            window.setFrameAutosaveName("DiskPulse.ManagementWindow.v2")
             managementWindow = window
         }
         monitor.care.refresh()

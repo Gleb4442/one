@@ -143,6 +143,9 @@ public struct ContentView: View {
     var onClose: () -> Void = {}
     var isEmbedded = false
     var showHeaderAndHero = true
+    /// Крупная цифра свободного места. В окне «Управление диском» на странице «Очистка» она нужна
+    /// без шапки панели и без второго баннера обновления.
+    var showStorageHero = true
     
     /// 0: Вкладки, 1: Приложения, 2: Кэши сборок, 3: Сессии агентов. nil — человек ещё не выбирал:
     /// открываем первый раздел, где есть что освободить на диске.
@@ -159,12 +162,13 @@ public struct ContentView: View {
     @AppStorage("agents.dismissed") private var dismissedAgentsRaw = ""
     
     public init(monitor: DiskMonitor, onClose: @escaping () -> Void = {}, initialTab: Int? = nil,
-                isEmbedded: Bool = false, showHeaderAndHero: Bool = true) {
+                isEmbedded: Bool = false, showHeaderAndHero: Bool = true, showStorageHero: Bool? = nil) {
         self.monitor = monitor
         self.care = monitor.care
         self.onClose = onClose
         self.isEmbedded = isEmbedded
         self.showHeaderAndHero = showHeaderAndHero
+        self.showStorageHero = showStorageHero ?? showHeaderAndHero
         self._pickedTab = State(initialValue: initialTab)
     }
     
@@ -266,7 +270,7 @@ public struct ContentView: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
-            if showHeaderAndHero {
+            if showStorageHero {
                 storageHero
                     .padding(.horizontal, 18)
                     .padding(.top, isEmbedded ? 4 : 6)
@@ -287,7 +291,7 @@ public struct ContentView: View {
                              }
                          })
                 .padding(.horizontal, 18)
-                .padding(.top, showHeaderAndHero ? 10 : 6)
+                .padding(.top, showStorageHero ? 10 : 6)
 
             Rectangle()
                 .fill(Color.primary.opacity(0.07))

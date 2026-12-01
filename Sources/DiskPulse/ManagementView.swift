@@ -55,10 +55,7 @@ struct ManagementView: View {
                     ForEach([0, 2, 1], id: \.self) { pageID in
                         let active = selectedPage == pageID
                         let delta = Self.pageOrder(pageID) - Self.pageOrder(selectedPage)
-                        ScrollView {
-                            pageContent(pageID)
-                        }
-                        .scrollIndicators(.never)
+                        pageContainer(pageID)
                         .opacity(active ? 1 : 0)
                         .offset(x: reduceMotion ? 0 : CGFloat(delta) * 22)
                         .allowsHitTesting(active)
@@ -86,6 +83,21 @@ struct ManagementView: View {
         }
     }
 
+    /// Обзор и очистка прокручиваются целиком. Настройки занимают окно по высоте: сайдбар
+    /// с нижними кнопками растягивается вместе с окном, прокручивается только сам раздел.
+    @ViewBuilder
+    private func pageContainer(_ pageID: Int) -> some View {
+        if pageID == 1 {
+            pageContent(pageID)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        } else {
+            ScrollView {
+                pageContent(pageID)
+            }
+            .scrollIndicators(.never)
+        }
+    }
+
     @ViewBuilder
     private func pageContent(_ pageID: Int) -> some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -94,12 +106,13 @@ struct ManagementView: View {
             }
             switch pageID {
             case 2:
-                ContentView(monitor: monitor, onClose: { selectedPage = 0 }, isEmbedded: true, showHeaderAndHero: false)
+                ContentView(monitor: monitor, onClose: { selectedPage = 0 }, isEmbedded: true, showHeaderAndHero: false,
+                            showStorageHero: true)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 4)
             case 1:
                 SettingsView(care: monitor.care, standalone: false)
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             default:
                 overview
             }

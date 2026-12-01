@@ -67,20 +67,25 @@ struct SettingsView: View {
             HStack(alignment: .top, spacing: 22) {
                 sidebar
                     .frame(width: 196)
+                    .frame(maxHeight: .infinity, alignment: .top)
 
                 ZStack(alignment: .topLeading) {
-                    sectionPage
+                    sectionScroller
                         .id(selectedSection)
                         .transition(sectionTransition)
                 }
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .frame(maxWidth: .infinity, maxHeight: standalone ? nil : .infinity, alignment: .topLeading)
                 .clipped()
             }
-            .frame(minHeight: standalone ? 376 : 465, alignment: .topLeading)
+            // Внутри окна «Управление диском» сайдбар тянется до низа окна, и нижние кнопки
+            // едут вместе с его нижней гранью при изменении размера.
+            .frame(minHeight: standalone ? 376 : 420, maxHeight: standalone ? nil : .infinity,
+                   alignment: .topLeading)
         }
         .padding(standalone ? 20 : 0)
         .frame(width: standalone ? 664 : nil)
-        .frame(maxWidth: standalone ? nil : .infinity, alignment: .topLeading)
+        .frame(maxWidth: standalone ? nil : .infinity, maxHeight: standalone ? nil : .infinity,
+               alignment: .topLeading)
         .background(standalone ? AnyView(PulseWindowGlass()) : AnyView(Color.clear))
         .onAppear {
             care.refresh()
@@ -128,6 +133,20 @@ struct SettingsView: View {
     }
 
     // MARK: - Разделы
+
+    /// Встроенные настройки прокручивают только раздел; в снимках (ImageRenderer) прокрутки нет.
+    @ViewBuilder
+    private var sectionScroller: some View {
+        if standalone || ProcessInfo.processInfo.environment["DISKPULSE_SNAPSHOT"] != nil {
+            sectionPage
+        } else {
+            ScrollView {
+                sectionPage
+                    .padding(.bottom, 12)
+            }
+            .scrollIndicators(.never)
+        }
+    }
 
     /// Раздел целиком: крупный заголовок (и состояние справа), под ним одна карточка.
     private var sectionPage: some View {
@@ -358,8 +377,7 @@ private struct SidebarCategoryRow: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 icon
-                    .frame(width: 18)
-                    .foregroundColor(active ? .primary : .secondary)
+                    .frame(width: 20)
                     .accessibilityHidden(true)
                 Text(section.title)
                     .font(.system(size: 13, weight: active ? .semibold : .medium))
@@ -381,19 +399,17 @@ private struct SidebarCategoryRow: View {
         .accessibilityAddTraits(active ? .isSelected : [])
     }
 
-    @ViewBuilder
     private var icon: some View {
+        SettingsGlyph(kind: glyphKind, active: active, size: 18)
+    }
+
+    private var glyphKind: SettingsGlyph.Kind {
         switch section {
-        case .cleanup:
-            Image(systemName: "sparkles").font(.system(size: 13, weight: .regular))
-        case .notifications:
-            Image(systemName: "bell").font(.system(size: 13, weight: .regular))
-        case .agents:
-            Image(systemName: "cpu").font(.system(size: 13, weight: .regular))
-        case .panel:
-            Image(systemName: "menubar.rectangle").font(.system(size: 13, weight: .regular))
-        case .updates:
-            Image(systemName: "arrow.down.circle").font(.system(size: 13, weight: .regular))
+        case .cleanup: return .cleanup
+        case .notifications: return .notifications
+        case .agents: return .agents
+        case .panel: return .panel
+        case .updates: return .updates
         }
     }
 }
