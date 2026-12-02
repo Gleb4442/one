@@ -40,15 +40,11 @@ struct ManagementView: View {
                 Text(L("Управление диском"))
                     .font(.system(size: 17, weight: .semibold))
                 Spacer(minLength: 12)
-                // Системный сегментный переключатель macOS: выглядит и ведёт себя как в системных приложениях.
-                Picker(L("Раздел"), selection: $selectedPage) {
-                    Text(L("Обзор диска")).tag(0)
-                    Text(L("Очистка")).tag(2)
-                    Text(L("Настройки")).tag(1)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.large)
+                PulseSegmented(items: [
+                    .init(id: 0, title: L("Обзор диска")),
+                    .init(id: 2, title: L("Очистка")),
+                    .init(id: 1, title: L("Настройки")),
+                ], selection: $selectedPage, height: 30, fontSize: 12.5)
                 .frame(width: 360)
             }
 
@@ -174,15 +170,7 @@ private struct ManagementWindowAppearance: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard let window else { return }
-            window.styleMask.insert(.fullSizeContentView)
-            if window.toolbar == nil {
-                let toolbar = NSToolbar(identifier: "DiskPulse.ManagementToolbar")
-                window.toolbar = toolbar
-            }
-            window.toolbarStyle = .unified
-            window.titleVisibility = .hidden
-            window.titlebarAppearsTransparent = true
-            window.titlebarSeparatorStyle = .none
+            ManagementChrome.apply(to: window)
 
             let center = NotificationCenter.default
             let names: [Notification.Name] = [
@@ -207,5 +195,23 @@ private struct ManagementWindowAppearance: NSViewRepresentable {
         @objc private func handleWindowWillClose() {
             onVisibilityChange?(false)
         }
+    }
+}
+
+/// Безрамочное окно управления: содержимое заходит под прозрачный заголовок, отдельной серой
+/// полосы сверху нет. Применяется сразу при создании окна, до показа, а не только позже из SwiftUI.
+enum ManagementChrome {
+    static func apply(to window: NSWindow) {
+        window.styleMask.insert(.fullSizeContentView)
+        if window.toolbar == nil {
+            window.toolbar = NSToolbar(identifier: "DiskPulse.ManagementToolbar")
+        }
+        window.toolbarStyle = .unified
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        // Под прозрачным заголовком виден фон самого окна. Системный серый давал полосу сверху,
+        // поэтому окно красится в тот же цвет, что и содержимое.
+        window.backgroundColor = NSColor(Color.dpWindow)
     }
 }

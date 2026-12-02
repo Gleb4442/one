@@ -311,9 +311,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             /// которые ImageRenderer не рисует.
             @MainActor func saveWindow<V: View>(_ view: V, size: NSSize, dark: Bool, _ target: String) async {
                 let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -10000, y: -10000), size: size),
-                                      styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
-                window.titlebarAppearsTransparent = true
-                window.titleVisibility = .hidden
+                                      styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                      backing: .buffered, defer: false)
+                ManagementChrome.apply(to: window)
                 window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
                 let hosting = NSHostingView(rootView: view
                     .environment(\.locale, Locale(identifier: InterfaceLanguage.current.rawValue)))
@@ -697,6 +697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
             window.title = "DiskPulse"
+            ManagementChrome.apply(to: window)
             window.isReleasedWhenClosed = false
             // Размер окна задаём мы, а не SwiftUI. С NSHostingController окно подстраивается под
             // preferredContentSize: с обычными настройками сжималось до 688×633, без них — до ширины 1.
