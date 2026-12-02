@@ -39,11 +39,11 @@ struct SettingsView: View {
 
         var symbol: String {
             switch self {
-            case .cleanup: return "sparkles"
-            case .notifications: return "bell.badge"
+            case .cleanup: return "wand.and.stars"
+            case .notifications: return "bell"
             case .agents: return "terminal"
             case .panel: return "menubar.rectangle"
-            case .updates: return "arrow.triangle.2.circlepath"
+            case .updates: return "arrow.clockwise"
             }
         }
     }
@@ -102,48 +102,43 @@ struct SettingsView: View {
 
     // MARK: - Сайдбар
 
-    /// Системный сайдбар macOS: выделение, наведение, клавиатура и значки — как в «Системных настройках».
+    /// Высота строки бокового меню и зазор между строками: по ним же едет подсветка.
+    private static let rowHeight: CGFloat = 32
+    private static let rowGap: CGFloat = 2
+
+    /// Боковое меню в стиле вкладок сверху: тонкие значки одной толщины, выбранный раздел —
+    /// та же стеклянная капсула, что у «Обзор диска / Очистка / Настройки», она плавно едет к строке.
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            List(selection: sidebarSelection) {
+            VStack(alignment: .leading, spacing: Self.rowGap) {
                 ForEach(Section.allCases) { section in
-                    Label(section.title, systemImage: section.symbol)
-                        .tag(section)
+                    SidebarRow(title: section.title, symbol: section.symbol,
+                               selected: section == selectedSection, height: Self.rowHeight) {
+                        guard section != selectedSection else { return }
+                        withAnimation(PulseMotion.slide(reduceMotion: reduceMotion)) { selectedSection = section }
+                    }
                 }
             }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
-            .scrollDisabled(true)
+            .background(alignment: .topLeading) {
+                PulseGlassPill()
+                    .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.08), radius: 5, y: 2)
+                    .frame(height: Self.rowHeight)
+                    .offset(y: CGFloat(selectedSection.rawValue) * (Self.rowHeight + Self.rowGap))
+                    .accessibilityHidden(true)
+            }
 
-            VStack(alignment: .leading, spacing: 8) {
-                Button {
+            Spacer(minLength: 16)
+
+            VStack(alignment: .leading, spacing: 2) {
+                SidebarFooterLink(title: L("Открыть отчёт уборки"), symbol: "doc.text") {
                     NSWorkspace.shared.open(URL(fileURLWithPath: care.reportPath))
-                } label: {
-                    Label(L("Открыть отчёт уборки"), systemImage: "doc.text.magnifyingglass")
                 }
-                Button {
+                SidebarFooterLink(title: L("Показать знакомство"), symbol: "info.circle") {
                     NotificationCenter.default.post(name: Notification.Name("DiskPulse.showWelcome"), object: nil)
-                } label: {
-                    Label(L("Показать знакомство"), systemImage: "questionmark.circle")
                 }
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .font(.system(size: 12))
-            .padding(.horizontal, 10)
-            .padding(.bottom, 4)
+            .padding(.bottom, 2)
         }
-    }
-
-    /// Сайдбар выбирает раздел с той же мягкой сменой страницы; снять выбор нельзя.
-    private var sidebarSelection: Binding<Section?> {
-        Binding(
-            get: { selectedSection },
-            set: { newValue in
-                guard let newValue, newValue != selectedSection else { return }
-                withAnimation(PulseMotion.reveal(reduceMotion: reduceMotion)) { selectedSection = newValue }
-            }
-        )
     }
 
     // MARK: - Разделы
@@ -374,5 +369,65 @@ struct SettingsView: View {
         .padding(.horizontal, 11)
         .padding(.vertical, 5)
         .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.07)))
+    }
+}
+
+/// Строка бокового меню настроек: тонкий значок и название; при наведении — лёгкая подложка.
+private struct SidebarRow: View {
+    let title: String
+    let symbol: String
+    let selected: Bool
+    let height: CGFloat
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol)
+                    .font(.system(size: 14, weight: .light))
+                    .frame(width: 18)
+                Text(title)
+                    .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .foregroundColor(selected ? .primary : .secondary)
+            .padding(.horizontal, 12)
+            .frame(height: height)
+            .background(Capsule(style: .continuous)
+                .fill(Color.primary.opacity(hovered && !selected ? 0.05 : 0)))
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// Тихая ссылка внизу бокового меню: тонкий значок и подпись, ярче при наведении.
+private struct SidebarFooterLink: View {
+    let title: String
+    let symbol: String
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 12, weight: .light))
+                    .frame(width: 18)
+                Text(title)
+                    .font(.system(size: 12))
+                    .lineLimit(1)
+            }
+            .foregroundColor(hovered ? .primary : .secondary)
+            .padding(.horizontal, 12)
+            .frame(height: 26)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
     }
 }
