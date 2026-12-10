@@ -150,6 +150,9 @@ public struct ContentView: View {
     /// 0: Вкладки, 1: Приложения, 2: Кэши сборок, 3: Сессии агентов. nil — человек ещё не выбирал:
     /// открываем первый раздел, где есть что освободить на диске.
     @State private var pickedTab: Int? = nil
+    /// Разделы (сессии, сборки, приложения, вкладки) в панели свёрнуты: панель не громоздкая.
+    /// Разворачивает кнопка в подвале; при закрытии панели снова сворачиваются.
+    @State private var sectionsExpanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.pulseAnimationsPaused) private var parentAnimationsPaused
@@ -218,7 +221,7 @@ public struct ContentView: View {
         // Меню приложения «Неактивные сессии» открывает панель сразу на этом разделе.
         .onChange(of: care.sessionsOpen) { _, open in
             guard open else { return }
-            withAnimation(PulseMotion.spring(reduceMotion: reduceMotion)) { pickedTab = 3 }
+            withAnimation(PulseMotion.spring(reduceMotion: reduceMotion)) { pickedTab = 3; sectionsExpanded = true }
             care.sessionsOpen = false
         }
         .onChange(of: selectedTab) { oldTab, newTab in
@@ -229,7 +232,10 @@ public struct ContentView: View {
                 monitor.refreshFullScan()
                 care.loadSessions()
             }
-            if care.sessionsOpen { pickedTab = 3; care.sessionsOpen = false }
+            if care.sessionsOpen { pickedTab = 3; sectionsExpanded = true; care.sessionsOpen = false }
+        }
+        .onChange(of: monitor.dashboardVisible) { _, visible in
+            if !visible && !isEmbedded { sectionsExpanded = false }
         }
         .onReceive(Timer.publish(every: 10, on: .main, in: .common).autoconnect()) { _ in
             if pendingAction?.requiresPlan == true && (isEmbedded || monitor.dashboardVisible) { care.refreshPlanIfStale() }
@@ -250,6 +256,9 @@ public struct ContentView: View {
         let hasUpdates = showHeaderAndHero && updates.banner != nil
         return hasUpdates || AgentsAdvice.next(care.agents, dismissed: dismissed) != nil
     }
+
+    /// Во встроенном виде (окно «Управление диском») разделы видны всегда.
+    private var showsSections: Bool { isEmbedded || sectionsExpanded }
 
     private var dashboard: some View {
         VStack(spacing: 0) {
@@ -288,6 +297,7 @@ public struct ContentView: View {
                          onShowDiskSections: {
                              withAnimation(PulseMotion.smooth(reduceMotion: reduceMotion)) {
                                  pickedTab = autoTab == 1 ? 2 : autoTab
+                                 sectionsExpanded = true
                              }
                          })
                 .padding(.horizontal, 18)
@@ -298,6 +308,7 @@ public struct ContentView: View {
                 .frame(height: 1)
                 .padding(.top, 10)
 
+            if showsSections {
             sectionTabs
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
@@ -351,6 +362,7 @@ public struct ContentView: View {
                 .clipped()
                 .animation(PulseMotion.spring(reduceMotion: reduceMotion), value: selectedTab)
             }
+            }
 
             if let msg = monitor.statusMessage ?? care.lastMessage {
                 HStack(spacing: 7) {
@@ -376,6 +388,7 @@ public struct ContentView: View {
         .frame(width: isEmbedded ? nil : 440)
         .frame(maxWidth: isEmbedded ? .infinity : nil)
         .animation(PulseMotion.snappy(reduceMotion: reduceMotion), value: hasTopBanner)
+        .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: sectionsExpanded)
         .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: monitor.statusMessage ?? care.lastMessage)
     }
 
@@ -969,6 +982,27 @@ public struct ContentView: View {
             Spacer()
 
             if !isEmbedded {
+                Button {
+                    withAnimation(PulseMotion.smooth(reduceMotion: reduceMotion)) { sectionsExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(sectionsExpanded ? L("Свернуть") : L("Сессии и приложения"))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .rotationEffect(.degrees(sectionsExpanded ? 180 : 0))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.secondary)
+                .help(sectionsExpanded ? L("Скрыть разделы") : L("Показать сессии, сборки, приложения и вкладки"))
+
+                Spacer()
+
                 Button(L("Выход")) { NSApplication.shared.terminate(nil) }
                     .buttonStyle(.plain)
                     .font(.system(size: 11))
