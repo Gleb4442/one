@@ -982,6 +982,16 @@ public struct ContentView: View {
             Spacer()
 
             if !isEmbedded {
+                Button(L("Выход")) { NSApplication.shared.terminate(nil) }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+        }
+        .frame(minHeight: 18)
+        // Кнопка разделов — ровно по центру панели, независимо от ширины «Обновить» и «Выход».
+        .overlay(alignment: .center) {
+            if !isEmbedded {
                 Button {
                     withAnimation(PulseMotion.smooth(reduceMotion: reduceMotion)) { sectionsExpanded.toggle() }
                 } label: {
@@ -1000,16 +1010,8 @@ public struct ContentView: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(.secondary)
                 .help(sectionsExpanded ? L("Скрыть разделы") : L("Показать сессии, сборки, приложения и вкладки"))
-
-                Spacer()
-
-                Button(L("Выход")) { NSApplication.shared.terminate(nil) }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
             }
         }
-        .frame(minHeight: 18)
         .animation(PulseMotion.smooth(reduceMotion: reduceMotion), value: isRefreshing)
     }
 }
