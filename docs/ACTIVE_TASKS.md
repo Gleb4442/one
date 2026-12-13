@@ -5,7 +5,7 @@ Status: specification, 2026-11-16. Owner of the decision: the founder.
 
 ## Goal
 
-The panel shows, in real time and without growing, which running tasks are taking the most disk right now: builds, tests, renders, installs, simulators and agent sessions. Each row says in a few words what the task is and whose it is, and shows that it is alive. A person can pause a task, resume it, or let one task go first while others wait; an agent can ask DiskPulse for the same, and the agent whose task was paused is told why and when it continues.
+The panel shows, in real time and without growing, which running tasks are taking the most disk right now: builds, tests, renders, installs, simulators and agent sessions. Each row says in a few words what the task is and whose it is, and shows that it is alive. A person can pause a task, resume it, or let one task go first while others wait; an agent can ask One for the same, and the agent whose task was paused is told why and when it continues.
 
 ## Principles
 
@@ -41,7 +41,7 @@ The panel shows, in real time and without growing, which running tasks are takin
 6. As implemented (2026-11-16), where the text above left room or had to bend:
    - Processes are read through libproc (pid list, ppid, stopped state, exact start time), and the full command line only for processes whose name can be a heavy tool or an agent; reading every command line costs more than the 300 ms budget. `ps` is the fallback. Classification is still by the process tree.
    - `start` is the process start in whole epoch seconds, the same number as in `proc:<pid>-<start>`. For a `lease:` task, `pid` and `start` are those of the lease's child (the process a pause stops), or of the `arm run` wrapper before the child exists. A parked queue ticket whose waiter is gone has `pid` and `start` null.
-   - A process tree stopped by something other than DiskPulse is `state: paused`, `paused_by: null`, `pause_reason: "остановлена не DiskPulse"`, `actions: []`. A manual throttle pause (`diskcare.py throttle_manual`, `by: "human"`) is `paused_by: "human"`, `resumes: "вручную"`; the automatic one is `queue`, `resumes: "когда свободно N ГБ"`.
+   - A process tree stopped by something other than One is `state: paused`, `paused_by: null`, `pause_reason: "остановлена не One"`, `actions: []`. A manual throttle pause (`diskcare.py throttle_manual`, `by: "human"`) is `paused_by: "human"`, `resumes: "вручную"`; the automatic one is `queue`, `resumes: "когда свободно N ГБ"`.
    - In `control.json`, an entry's `by` may be `human`, `queue`, `agent` (with `session`) or already `agent:<session id>`; an entry counts only while the task's root process is actually stopped.
    - A simulator booted more than 15 minutes ago that writes under 1 MB/s and belongs to no session is left out, like an idle session.
    - `bytes_known` is true with `bytes: 0` for a queued task (it holds nothing yet), false for a running task with no output folder found.
@@ -64,7 +64,7 @@ The panel shows, in real time and without growing, which running tasks are takin
 
 1. The agent whose task was paused, resumed or overtaken gets a message in `<state>/arm/inbox/<session id>.jsonl`.
 2. The ARM hook delivers pending inbox messages on that session's next tool call as `systemMessage` (one line each, at most 3, then "ещё N в arm.py inbox"), and marks them read. A paused build's `arm run` wrapper also prints one stderr line when its child is stopped and when it continues, so the agent sees it in the tool result.
-3. MCP tools on the existing `diskpulse-arm` server: `arm_tasks` (the Phase 1 snapshot, trimmed), `arm_pause`, `arm_resume`, `arm_prioritize` (arguments `id` or `mine: true`, and `reason`). Descriptions are written so that an agent asked "через DiskPulse останови такую-то сборку и дай ход моей" maps it to `arm_prioritize` with `mine: true`.
+3. MCP tools on the existing `one-arm` server: `arm_tasks` (the Phase 1 snapshot, trimmed), `arm_pause`, `arm_resume`, `arm_prioritize` (arguments `id` or `mine: true`, and `reason`). Descriptions are written so that an agent asked "через One останови такую-то сборку и дай ход моей" maps it to `arm_prioritize` with `mine: true`.
 4. `arm.py integrate claude|codex` adds two lines to the agent instructions it already writes: how to list tasks and how to ask for priority; nothing else changes there.
 
 ## Phase 4. The panel
@@ -81,7 +81,7 @@ The panel shows, in real time and without growing, which running tasks are takin
 1. `activity`: `Engine/activity.py`, the `active` dispatch in `arm.py`, `Engine/tests/test_activity.py`.
 2. `control`: `arm.py task`, `control.json`, inbox and hook delivery, MCP tools, `integrate` lines, `Engine/tests/test_task_control.py`. Reuses `diskcare.py throttle_manual` for signals.
 3. `lock`: scheduler-lock contention in `arm.py` (`SchedLock`, `acquire`, the `run` fallback), `Engine/tests/test_sched_lock.py`.
-4. `panel`: Swift models, bridge calls, the section view, `Tests/` decoding tests against `Tests/DiskPulseTests/Fixtures/active-v1.json`.
+4. `panel`: Swift models, bridge calls, the section view, `Tests/` decoding tests against `Tests/OneTests/Fixtures/active-v1.json`.
 5. Integration (one person): merge in the order lock → control → activity → panel, run all engine tests and `swift test`, install through the install queue. The panel lands only after the founder approves its look.
 
 ## Implementation notes: control (phases 2–3)
@@ -92,6 +92,6 @@ Where the code differs from or adds to the text above:
 2. Auto-resumes are logged with `by: "auto"`. Agents' rate budget lives in `<state>/arm/control-rate.json`.
 3. `--by` defaults to `agent` when `CLAUDE_SESSION_ID`, `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` is set, else `human`; inside an agent session `--by human` is counted as the agent. Without any session id an agent is `pid-<its claude/codex pid>`.
 4. A task belongs to an agent when its lease or ticket carries that session, or when it runs under the same claude/codex process; `--mine` falls back to the caller's cwd. With `control.agents = own` an agent may prioritise only its own task, and only its own competitors are paused.
-5. `pause` of a queued task is refused (it holds nothing to stop); `prioritize` moves it to the head. A pause DiskPulse made because the disk is running out (`paused_by: queue`) may be lifted by a person, never by an agent; the disk queue never lifts a `pause`/`prioritize` pause (`hold` in `throttle.json`).
+5. `pause` of a queued task is refused (it holds nothing to stop); `prioritize` moves it to the head. A pause One made because the disk is running out (`paused_by: queue`) may be lifted by a person, never by an agent; the disk queue never lifts a `pause`/`prioritize` pause (`hold` in `throttle.json`).
 6. `arm_tasks` calls `activity.active(fresh=True)`: the 2 s cache can predate a pause or resume made a moment ago. Without `activity.py` it builds the same task shape from ARM's own leases, queue and process roots (no sizes, `errors` says so).
 7. `arm.py integrate` wrote no instruction text before; the two lines are returned as `instructions` in its `--print` and `--apply` output, for whatever writes the agent's instructions.

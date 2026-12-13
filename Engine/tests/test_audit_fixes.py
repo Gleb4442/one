@@ -58,7 +58,7 @@ except Exception:
 check("guard survives unbalanced quotes and trailing backslash", ok)
 
 # --- E2: scan budgets -------------------------------------------------------
-with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-audit-") as root:
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="one-audit-") as root:
     big = os.path.join(root, "big")
     os.mkdir(big)
     for d in range(110):
@@ -113,7 +113,7 @@ check("past deadline: at least one second, never negative", dc._scan_seconds(12)
 dc.MEASURE_DEADLINE = None
 
 # --- E3: a path is only 'missing' when the system says so -------------------
-with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-audit-") as root:
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="one-audit-") as root:
     present = os.path.join(root, "proj")
     os.mkdir(present)
     check("existing path is present", dc.path_state(present) == "present")
@@ -123,7 +123,7 @@ with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-audit-") as ro
     with patch.object(dc.os, "stat", side_effect=OSError(5, "I/O error")):
         check("I/O error is unknown", dc.path_state(present) == "unknown")
 check("unmounted external volume is unknown",
-      dc.path_state("/Volumes/NoSuchDiskPulseVolume/app/App.xcworkspace") == "unknown")
+      dc.path_state("/Volumes/NoSuchOneVolume/app/App.xcworkspace") == "unknown")
 
 
 class SweepLive:
@@ -184,7 +184,7 @@ check("plans without keys fall back to description",
       [i.desc for i in dc.filter_approved(Ctx2(), drifted, legacy)] == ["DD Y"])
 
 # --- E5: groups keep going and report honestly ------------------------------
-with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-audit-") as root:
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="one-audit-") as root:
     paths = []
     for name in ("a", "b", "c"):
         p = os.path.join(root, name)
@@ -292,11 +292,11 @@ with tempfile.TemporaryDirectory(prefix="diskcare-status-") as state:
 # --- E8: notifications: heartbeat, locking, unique ids -----------------------
 hb = os.path.join(dc.STATE_DIR, "app-heartbeat")
 if os.path.exists(hb): os.unlink(hb)
-check("no heartbeat: app is not running", dc.is_diskpulse_running() is False)
+check("no heartbeat: app is not running", dc.is_one_running() is False)
 open(hb, "w").close()
-check("fresh heartbeat: app is draining the queue", dc.is_diskpulse_running() is True)
+check("fresh heartbeat: app is draining the queue", dc.is_one_running() is True)
 os.utime(hb, (old, old))
-check("stale heartbeat: app is not draining", dc.is_diskpulse_running() is False)
+check("stale heartbeat: app is not draining", dc.is_one_running() is False)
 open(hb, "w").close()
 queue = dc.NOTIFY_QUEUE
 if os.path.exists(queue): os.unlink(queue)
@@ -355,7 +355,7 @@ with patch.object(cfgd, "load_config", counting):
         json.dump({"notify": False, "extra-key-to-change-size": True}, fh)
     check("assert_config still notices a changed config", raises(cfgd.Refused, cfgd.assert_config))
 
-with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-audit-") as root:
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="one-audit-") as root:
     probe = os.path.join(root, "x")
     open(probe, "w").close()
     dc.second_key(probe)

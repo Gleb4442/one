@@ -600,7 +600,7 @@ arm.integrate("codex", "disconnect", codex_file)
 check("codex disconnect keeps the user's own hooks", json.load(open(codex_file)) ==
       {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine.sh"}]}]}})
 arm._write_json(claude_file, {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
-    {"type": "command", "command": "/usr/bin/python3 /gone/DiskPulse.app/engine/arm.py hook"}]}]}})
+    {"type": "command", "command": "/usr/bin/python3 /gone/One.app/engine/arm.py hook"}]}]}})
 check("agents: hook pointing at a moved/deleted engine → path_ok false",
       arm.agents_status(paths)["claude"]["path_ok"] is False)
 r = arm_cli("agents", "--json")

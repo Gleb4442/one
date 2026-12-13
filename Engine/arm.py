@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ARM, the Agent Resource Manager in DiskPulse.
+"""ARM, the Agent Resource Manager in One.
 
 It decides when heavy development work (builds, tests, dependency installs,
 simulators) may start, so that parallel agents finish more tasks per hour
@@ -1531,7 +1531,7 @@ def tree_cpu_s(root):
 
 
 def tree_stopped(root):
-    """True when a process in the tree is stopped (ps state T): DiskPulse's disk throttle, `arm.py task
+    """True when a process in the tree is stopped (ps state T): One's disk throttle, `arm.py task
     pause` or a person (Ctrl-Z) paused it. A stopped build spends no CPU but is not hung. None when
     ps cannot be read."""
     try:
@@ -2680,7 +2680,7 @@ def queue_report(hours=24.0):
 
 def hook(stdin_text, sleep=time.sleep):
     """Returns (exit_code, stdout_text, stderr_text). Around admission: the auto-resume check
-    (one stat when nothing is paused) and this session's pending DiskPulse messages."""
+    (one stat when nothing is paused) and this session's pending One messages."""
     pre = None
     try:
         data = json.loads(stdin_text or "{}")
@@ -2813,7 +2813,7 @@ def _hook_id(use_id):
 def _refusal(why, command):
     what = cmdclass.heavy_command(command) or "heavy command"
     return (f"ARM: «{what}» not started: {why}. See who is using the space: `diskcare.py status`; "
-            f"free it with the DiskPulse button, where a person sees the plan. Do not run cleanup yourself: "
+            f"free it with the One button, where a person sees the plan. Do not run cleanup yourself: "
             f"it would hit other agents' caches. Run arm.py wait-space in the same folder, then retry when ready.")
 
 
@@ -3009,7 +3009,7 @@ def render_status(st):
 # is free (occupancy), so the task that goes first is admitted; on resume it counts again before
 # any new admission. ARM has no daemon, so what was paused for a priority task is resumed by
 # whoever comes by first (control_tick): the finish of that task's lease, the paused tasks' own
-# `arm run` wrappers, every hook call, CLI calls and the DiskPulse watch.
+# `arm run` wrappers, every hook call, CLI calls and the One watch.
 
 CONTROL_FILE = os.path.join(ARM_DIR, "control.json")
 CONTROL_RATE_FILE = os.path.join(ARM_DIR, "control-rate.json")
@@ -3180,7 +3180,7 @@ def _who(by, sid):
     if by == "human":
         return "человеком"
     if by in ("auto", "queue"):
-        return "DiskPulse"
+        return "One"
     title = _session_title(sid)
     return f"агентом «{title}»" if title else f"агентом {_short_sid(sid)}"
 
@@ -3381,7 +3381,7 @@ class _World:
             return None, "Непонятный id задачи: нужен lease:…, proc:<pid>-<старт> или session:… из arm.py active."
         kind, rest = m.groups()
         if kind == "session":
-            return None, ("Сессию агента DiskPulse не приостанавливает: только её тяжёлую работу "
+            return None, ("Сессию агента One не приостанавливает: только её тяжёлую работу "
                           "(сборку, тесты, рендер, установку). Выберите саму задачу.")
         for t in self.tasks():
             if t["id"] == tid or tid in t["aliases"]:
@@ -3400,7 +3400,7 @@ class _World:
                 if t["pid"] == pid:
                     return None, "Эта задача уже сменила id — обновите список (arm.py active)."
             return None, ("Это не сборка, тест, рендер или установка этого пользователя — "
-                          "DiskPulse такое не приостанавливает.")
+                          "One такое не приостанавливает.")
         if any(l["id"] == rest for l in self.live):
             return None, "Процесс задачи ещё не виден — попробуйте через несколько секунд."
         return None, "Такой задачи нет: она уже завершилась или id устарел."
@@ -3494,7 +3494,7 @@ def _resume_entry(dc, entry, by, procs=None, extra_roots=()):
         text = str(exc)
         if "уже идёт" in text or "уже завершилась" in text:
             return True   # continued from elsewhere, or gone
-        if "остановил не DiskPulse" in text:
+        if "остановил не One" in text:
             # Our throttle entry is gone, the tree is still stopped: continue it ourselves,
             # with the same identity checks.
             for p in entry.get("pids") or []:
@@ -3528,7 +3528,7 @@ def task_action(action, tid=None, mine=False, by=None, session=None, reason=None
         return _task_action(action, tid, mine, by, session, reason, cfg)
     except Exception as exc:
         log_error("task " + str(action), exc)
-        return _result(False, tid, action, f"Внутренняя ошибка DiskPulse, ничего не сделано: {exc}")
+        return _result(False, tid, action, f"Внутренняя ошибка One, ничего не сделано: {exc}")
 
 
 def _task_action(action, tid, mine, by, session, reason, cfg):
@@ -3547,7 +3547,7 @@ def _task_action(action, tid, mine, by, session, reason, cfg):
         w = _World(cfg)
     except Exception as exc:
         log_error("task world", exc)
-        return _result(False, tid, action, f"DiskPulse не смог прочитать список процессов: {exc}")
+        return _result(False, tid, action, f"One не смог прочитать список процессов: {exc}")
     cc = control_cfg(w.cfg)
     me = w.agent_of(os.getpid())
     sid = session or env_sid or (f"pid-{me}" if me else "unknown")
@@ -3629,7 +3629,7 @@ def _do_pause(w, actor, t, reason, quiet=False):
     _save_control(lambda d: d["paused"].__setitem__(t["id"], entry))
     who = _who(actor.by, actor.sid)
     _notify_owner(entry, actor.sid, "pause", t["id"],
-                  f"DiskPulse: «{entry['title']}» приостановлена {who}: {reason}. Процесс не завершён, "
+                  f"One: «{entry['title']}» приостановлена {who}: {reason}. Процесс не завершён, "
                   f"команда просто ждёт; продолжится по arm.py task resume {t['id']}.", actor.by)
     tail = "нажмите «Продолжить»" if actor.human else f"arm.py task resume {t['id']}"
     return _result(True, t["id"], "pause", f"«{entry['title']}» на паузе: ничего не удалено и не завершено, "
@@ -3648,7 +3648,7 @@ def _do_resume(w, actor, cc, tid, t, err):
         th = w.throttle_entry(t)
         if th and not th.get("hold"):
             if not actor.human:
-                return _result(False, tid, "resume", f"«{title}» приостановил DiskPulse, потому что кончается место; "
+                return _result(False, tid, "resume", f"«{title}» приостановил One, потому что кончается место; "
                                f"продолжит сам, когда место вернётся. Агенту эту паузу снимать нельзя.")
             try:
                 w.dc.throttle_manual("resume", t["pid"], t["start"], t["name"], procs=w.procs,
@@ -3657,7 +3657,7 @@ def _do_resume(w, actor, cc, tid, t, err):
                 return _result(False, tid, "resume", f"«{title}»: {exc}")
             return _result(True, tid, "resume", f"«{title}» продолжена по вашему решению.", [tid])
         if t.get("stopped"):
-            return _result(False, tid, "resume", f"«{title}» остановил не DiskPulse — не трогаю.")
+            return _result(False, tid, "resume", f"«{title}» остановил не One — не трогаю.")
         return _result(False, tid, "resume", f"«{title}» и так идёт.")
     pseudo = {"session": entry.get("owner_session"), "agent_pid": None}
     if not actor.human and cc["agents"] == "own" and not (actor.sid and pseudo["session"] == actor.sid):
@@ -3667,7 +3667,7 @@ def _do_resume(w, actor, cc, tid, t, err):
         return _result(False, tid, "resume", "Очередь сборок занята — не продолжил, попробуйте через минуту.")
     _save_control(lambda d: d["paused"].pop(tid, None))
     title = entry.get("title") or tid
-    _notify_owner(entry, actor.sid, "resume", tid, f"DiskPulse: «{title}» продолжена {_who(actor.by, actor.sid)}.", actor.by)
+    _notify_owner(entry, actor.sid, "resume", tid, f"One: «{title}» продолжена {_who(actor.by, actor.sid)}.", actor.by)
     return _result(True, tid, "resume", f"«{title}» продолжена.", [tid])
 
 
@@ -3710,14 +3710,14 @@ def _do_prioritize(w, actor, cc, t, reason):
     who = _who(actor.by, actor.sid)
     for cid, e in paused.items():
         _notify_owner(e, actor.sid, "pause", cid,
-                      f"DiskPulse: «{e['title']}» приостановлена {who}, чтобы первой прошла «{title}»"
+                      f"One: «{e['title']}» приостановлена {who}, чтобы первой прошла «{title}»"
                       + (f" ({reason})" if reason else "") + f"; продолжится сама после неё, не позже чем через "
                       f"{_dur(meta['max_s'])}. Процесс не завершён, команда просто ждёт.", actor.by)
     if t["state"] == "queued":
         for q in w.tasks():
             if q["state"] == "queued" and q["id"] != t["id"] and q.get("pool") == t.get("pool"):
                 _notify_owner(q, actor.sid, "overtaken", q["id"],
-                              f"DiskPulse: «{title}» пропущена вперёд {who}; «{w.title(q)}» ждёт после неё.", actor.by)
+                              f"One: «{title}» пропущена вперёд {who}; «{w.title(q)}» ждёт после неё.", actor.by)
     affected += list(paused)
     names = ", ".join(f"«{e['title']}»" for e in paused.values())
     max_text = _dur(meta["max_s"])
@@ -3843,7 +3843,7 @@ def _control_tick(ended, now):
                 why = "приоритетная задача закончилась"
             else:
                 why = "её ARM-обёртка завершилась"
-            text = f"DiskPulse: «{e.get('title') or tid}» продолжена: {why}."
+            text = f"One: «{e.get('title') or tid}» продолжена: {why}."
             if e.get("owner_session"):
                 inbox_post(e["owner_session"], "resume", tid, text, "auto")
             control_event({"action": "resume", "id": tid, "by": "auto", "session": None, "reason": why,
@@ -4221,24 +4221,24 @@ MCP_TOOLS = [
      "inputSchema": {"type": "object", "properties": {"hours": {"type": "number"}}}},
     {"name": "arm_cancel", "description": "Cancel one of ARM's queued (not yet started) tasks by id.",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
-    {"name": "arm_tasks", "description": "DiskPulse: the heavy work running or waiting on this Mac right now "
+    {"name": "arm_tasks", "description": "One: the heavy work running or waiting on this Mac right now "
      "(builds, tests, renders, package installs, simulators, agent sessions): id, kind, title, whose it is, "
      "state running/paused/queued, disk taken, who paused it and why, and which actions are valid "
      "(pause/resume/prioritize). Read-only. Use these ids with arm_pause, arm_resume, arm_prioritize.",
      "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "arm_pause", "description": "DiskPulse: pause one running task (build, test, render, install) by its id "
+    {"name": "arm_pause", "description": "One: pause one running task (build, test, render, install) by its id "
      "from arm_tasks. The process tree is stopped (SIGSTOP), never killed; nothing is deleted, its disk stays "
      "reserved, its slot goes to others; the task's agent is told. Agent sessions themselves cannot be paused. "
      "To stop other builds so that your own goes ahead, use arm_prioritize with mine: true instead.",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "reason": {"type": "string",
                      "description": "short reason shown to the person and to the task's agent"}}, "required": ["id"]}},
-    {"name": "arm_resume", "description": "DiskPulse: continue a task paused with arm_pause or arm_prioritize "
-     "(id from arm_tasks). A pause DiskPulse made because the disk is running out is not lifted by agents.",
+    {"name": "arm_resume", "description": "One: continue a task paused with arm_pause or arm_prioritize "
+     "(id from arm_tasks). A pause One made because the disk is running out is not lifted by agents.",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "reason": {"type": "string"}},
                      "required": ["id"]}},
-    {"name": "arm_prioritize", "description": "DiskPulse: let one task go first. Competing running tasks of the "
+    {"name": "arm_prioritize", "description": "One: let one task go first. Competing running tasks of the "
      "same kind (other builds/tests) are paused until it ends (at most 2 h), then resume by themselves, oldest "
-     "first; if it waits in the queue it moves to the head. For a request like «через DiskPulse останови такую-то "
+     "first; if it waits in the queue it moves to the head. For a request like «через One останови такую-то "
      "сборку и дай ход моей задаче» / \"pause the other builds and let mine through\", call it with mine: true "
      "(your own newest queued or running task) and a reason; pass id to prioritise a specific task instead.",
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "mine": {"type": "boolean"},
@@ -4271,7 +4271,7 @@ def mcp_handle(msg):
         if method == "initialize":
             proto = (msg.get("params") or {}).get("protocolVersion") or "2024-11-05"
             result = {"protocolVersion": proto, "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "diskpulse-arm", "version": str(V)}}
+                      "serverInfo": {"name": "one-arm", "version": str(V)}}
         elif method == "ping":
             result = {}
         elif method == "tools/list":
@@ -4434,7 +4434,7 @@ USAGE = """usage: arm.py <command> [options]
   cancel ID              cancel a queued task, or SIGTERM a running managed task
   task pause|resume|prioritize ID | prioritize --mine [--json] [--by human|agent] [--session ID] [--reason TEXT]
                          pause (SIGSTOP, never kill), resume, or let one task go first (docs/ACTIVE_TASKS.md)
-  inbox [--session ID] [--json]   DiskPulse messages to an agent session about its tasks
+  inbox [--session ID] [--json]   One messages to an agent session about its tasks
   session register --agent NAME [--cwd D] [--pid P] [--ttl S] [--path P]... | heartbeat ID | end ID
   artifact reserve PATH [--ttl SECONDS] | list | release ID
   hook                   Claude Code / Codex hook handler (JSON on stdin)

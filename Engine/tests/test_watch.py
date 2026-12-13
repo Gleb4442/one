@@ -188,7 +188,7 @@ from unittest.mock import patch
 q_file = dc.NOTIFY_QUEUE
 if os.path.exists(q_file):
     os.unlink(q_file)
-with patch.object(dc, "run") as run, patch.object(dc, "is_diskpulse_running", return_value=False):
+with patch.object(dc, "run") as run, patch.object(dc, "is_one_running", return_value=False):
     dc.notify("Тест заголовок", "Тест текст")
     check("app closed: event remains in the native queue", dc._read_json(q_file, [])[0]["kind"] == "review")
     check("never dispatches through osascript", not run.called)

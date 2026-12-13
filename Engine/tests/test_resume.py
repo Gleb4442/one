@@ -52,7 +52,7 @@ class QuietLive:
     def cmd_matches(self, _): return False
 
 
-box = os.path.realpath(tempfile.mkdtemp(dir=dc.TMPDIR, prefix="diskpulse-resume-"))
+box = os.path.realpath(tempfile.mkdtemp(dir=dc.TMPDIR, prefix="one-resume-"))
 
 # ------------------------------------------------------------ ~/.hermes protected
 check("~/.hermes is protected", dc.H(".hermes") in dc.PROTECTED)
@@ -462,7 +462,7 @@ mark = dc.APP_PLAN_MARK
 touch(mark, "")
 check("app_in_use: plan mark from the last day", dc.app_in_use(time.time()))
 os.utime(mark, (now - 2 * DAY,) * 2)
-with patch.object(dc, "is_diskpulse_running", return_value=False):
+with patch.object(dc, "is_one_running", return_value=False):
     check("app_in_use: old mark and no heartbeat", not dc.app_in_use(time.time()))
 
 sys.exit(check.done())

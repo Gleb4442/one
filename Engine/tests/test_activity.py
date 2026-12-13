@@ -122,7 +122,7 @@ def by_id(result):
 REPO = os.path.join(WORK, "Developer", "Acme-iOS")
 WT = os.path.join(REPO, ".claude", "worktrees", "map-fix")
 WT2 = os.path.join(WORK, "Developer", "any", ".claude", "worktrees", "release-integrate")
-PLAIN = os.path.join(WORK, "Developer", "DiskPulse")
+PLAIN = os.path.join(WORK, "Developer", "One")
 os.makedirs(os.path.join(PLAIN, ".git"), exist_ok=True)
 os.makedirs(os.path.join(PLAIN, "Engine"), exist_ok=True)
 mkfile(os.path.join(WT, "build", "DD", "Build", "Products", "App.o"), 3 * MB)
@@ -216,7 +216,7 @@ check("shell mentioning xcodebuild, agent helpers and `xcodebuild -version` are 
       not ({P[980], P[981], P[982]} & ids))
 check("titles: <project> · <worktree>, a plain repo with its folder",
       t[P[910]]["title"] == "Acme-iOS · map-fix" and t[P[930]]["title"] == "any · release-integrate"
-      and t[P[920]]["title"] == "DiskPulse · Engine" and t[P[940]]["title"] == "DiskPulse")
+      and t[P[920]]["title"] == "One · Engine" and t[P[940]]["title"] == "One")
 check("owner from the agent ancestor: claude, job session, task name after « · »",
       t[P[910]]["agent"] == "claude" and t[P[910]]["session_id"] == "cj-aaaaaaaa"
       and t[P[910]]["subtitle"] == "Сборка Xcode · Починить карту"
@@ -270,10 +270,10 @@ check("a previous snapshot older than RATE_MAX_GAP gives no rate", by_id(r5)[P[9
 LEASE_ROWS = [
     (700, 1, "S", 3600, f"{AGENT} --model opus"),
     (701, 700, "S", 600, "/bin/zsh -c arm"),
-    (710, 701, "S", 500, "/usr/bin/python3 /Applications/DiskPulse.app/Contents/Resources/engine/arm.py run -- xcodebuild build"),
+    (710, 701, "S", 500, "/usr/bin/python3 /Applications/One.app/Contents/Resources/engine/arm.py run -- xcodebuild build"),
     (711, 710, "T", 499, f"{XCB} -project Acme.xcodeproj -scheme Acme build"),
     (712, 711, "T", 400, "/usr/bin/clang -c x.m"),
-    (720, 701, "S", 30, "/usr/bin/python3 /Applications/DiskPulse.app/Contents/Resources/engine/arm.py run -- swift test"),
+    (720, 701, "S", 30, "/usr/bin/python3 /Applications/One.app/Contents/Resources/engine/arm.py run -- swift test"),
     (730, 1, "S", 60, "/usr/bin/python3 arm.py run -- zsh shoot.sh"),
     (731, 730, "S", 59, "zsh shoot.sh"),
     (732, 731, "S", 58, f"/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl bootstatus {UDID} -b"),
@@ -304,7 +304,7 @@ write_json(activity.CONTROL_FILE, {"paused": {"lease:L1": {
     "pids": [{"pid": 711, "start": start_of(499)}]}}, "priority": ["lease:Q1"]})
 rows = LEASE_ROWS + [(960, 1, "S", 400, "node scripts/render-motion.mjs film"),
                      (963, 960, "R", 380, "/w/node_modules/@remotion/compositor-darwin-arm64/remotion {}"),
-                     (800, 1, "S", 100, f"{XCB} -scheme DiskPulse build")]
+                     (800, 1, "S", 100, f"{XCB} -scheme One build")]
 r, _ = snap(rows, cwds={700: WORK, 701: WT, 710: WT, 711: WT, 730: WT2, 960: WT2, 800: PLAIN})
 t = by_id(r)
 check("running lease → lease:<id>, its child is not listed again as proc:",
@@ -336,7 +336,7 @@ check("queued tasks sort after running ones with the same bytes",
       [x["state"] for x in r["tasks"]].index("queued") > [x["state"] for x in r["tasks"]].index("running"))
 check("shape matches v1 (leases)", shape_problems(r) == [])
 
-# --- 4. paused by DiskPulse's queue, by a person, by someone else -------------------------------------------
+# --- 4. paused by One's queue, by a person, by someone else -------------------------------------------
 clear_state()
 PAUSE_ROWS = [(600, 1, "T", 300, f"{XCB} -scheme A build"), (601, 600, "T", 290, "/usr/bin/clang -c a.m"),
               (610, 1, "T", 300, "swift-build -c release"),
@@ -356,7 +356,7 @@ check("throttle pause → paused_by queue, its reason, resumes «когда св
       and a["resumes"] == "когда свободно 10 ГБ" and a["actions"] == ["resume"])
 check("manual pause from the panel → paused_by human, resumes «вручную»",
       b.get("paused_by") == "human" and b.get("resumes") == "вручную" and b["actions"] == ["resume"])
-check("stopped outside DiskPulse → paused, paused_by null, no actions",
+check("stopped outside One → paused, paused_by null, no actions",
       c.get("state") == "paused" and c.get("paused_by") is None and c.get("actions") == []
       and c.get("pause_reason"))
 check("a running process is running", d.get("state") == "running" and d.get("paused_by") is None)
@@ -435,7 +435,7 @@ check("after SIZE_REFRESH it is re-measured, keeping the old value meanwhile",
 check("title clipped to 40 chars with an ellipsis",
       len(activity.title_for(os.path.join(WORK, "Developer", "Project", ".claude", "worktrees", "x" * 60))) == 40
       and activity.title_for(os.path.join(WORK, "Developer", "Project", ".claude", "worktrees", "x" * 60)).endswith("…"))
-check("codex worktree title", activity.title_for("/u/.codex/worktrees/fix-1/diskpulse") == "diskpulse · fix-1")
+check("codex worktree title", activity.title_for("/u/.codex/worktrees/fix-1/one") == "one · fix-1")
 check("agent_of: claude CLI, version binary, process title, desktop claude; helpers excluded",
       activity.agent_of(["/u/.local/bin/claude"]) == "claude"
       and activity.agent_of([AGENT, "--resume", "x"]) == "claude"

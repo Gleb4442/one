@@ -9,7 +9,7 @@ Every number below was measured on the development Mac: M4, 10 cores, 16 GB RAM.
 | Area | Change | Files |
 |---|---|---|
 | Safety fix R1 | `git repack --cruft`/`git prune` keep unreachable objects younger than 15 min (`GIT_PRUNE_GRACE`). `git_busy` is checked again right before prune; if git started meanwhile, prune is deferred to the pending repack | `Engine/diskcare.py` |
-| Safety fix R3 | The guard refusal no longer tells agents to run `clean --emergency`; it points to `status` and the DiskPulse button | `Engine/diskcare.py` |
+| Safety fix R3 | The guard refusal no longer tells agents to run `clean --emergency`; it points to `status` and the One button | `Engine/diskcare.py` |
 | Command parser | `heavy_command` and helpers moved to `Engine/cmdclass.py` and re-exported by the engine, so behaviour and tests are unchanged. New `command_class()` maps a command to `build` / `test` / `install` / `sim` | `Engine/cmdclass.py`, `Engine/diskcare.py` |
 | ARM | Resource monitor, policy engine, file queue, flock leases, `arm run`, hooks, sessions, MCP server, metrics, adaptive limits, benchmark harness, `integrate` | `Engine/arm.py` (new) |
 | Cleanup honours ARM | `Live.busy()` and the new `arm_busy()` treat the folders of live ARM tasks, recent hook grants (until PostToolUse, at most 2 h) and registered sessions as busy, including the parents of those folders. Roots that are too broad (`~`, `~/Developer`) are ignored. DerivedData of a project under such a folder is kept too (`derived_idle`, `derived_ask`) | `Engine/diskcare.py` |
@@ -212,7 +212,7 @@ Memory pressure stayed at level 1, thermal at nominal and swap unchanged in ever
 The paths below are for the installed app; in a checkout use `Engine/arm.py`.
 
 ```bash
-E=/Applications/DiskPulse.app/Contents/Resources/engine
+E=/Applications/One.app/Contents/Resources/engine
 /usr/bin/python3 $E/arm.py status                       # resources, pools, leases, queue
 /usr/bin/python3 $E/arm.py run -- xcodebuild -scheme App build
 /usr/bin/python3 $E/arm.py metrics --hours 24
@@ -249,14 +249,14 @@ The baseline is commit `7081ab5`. The main checkout was never modified.
 
 ## 7a. Onboarding for every user of the Mac
 
-DiskPulse explains and sets up the agent integration on its own, separately for each macOS user (their own `~/.claude`, `~/.codex`, DiskPulse settings and ARM state).
+One explains and sets up the agent integration on its own, separately for each macOS user (their own `~/.claude`, `~/.codex`, One settings and ARM state).
 
 - **Panel banner** (`AgentsBanner`, shown under the update banner). It makes one suggestion at a time, and «Не сейчас» / «Понятно» hides that suggestion for good (`agents.dismissed` in the user's defaults):
   - an installed agent that is not connected → «Подключить Claude Code / Codex к менеджеру ресурсов?» with a «Подключить» button;
-  - hooks that point at an old DiskPulse location (the app was moved) → reconnect;
-  - Codex connected but its hooks not yet approved → «Откройте Codex, введите /hooks и отметьте хуки DiskPulse как доверенные. Пока они не одобрены, Codex работает как раньше».
-- **Settings → «Агенты»**: status and a Connect/Disconnect button per agent. The statuses are «Не установлен», «Не подключён», «Ждёт одобрения в Codex (/hooks)», «Подключён, ждёт первой команды», «Подключён и работает» and «Путь к DiskPulse изменился».
-- **How DiskPulse knows Codex approved the hooks.** Every hook call touches `arm/seen-<agent>`. Codex runs non-managed hooks only after the user trusts them, so a touch newer than the connection time proves approval. Until the first Codex command after approval, the status stays «Ждёт одобрения».
+  - hooks that point at an old One location (the app was moved) → reconnect;
+  - Codex connected but its hooks not yet approved → «Откройте Codex, введите /hooks и отметьте хуки One как доверенные. Пока они не одобрены, Codex работает как раньше».
+- **Settings → «Агенты»**: status and a Connect/Disconnect button per agent. The statuses are «Не установлен», «Не подключён», «Ждёт одобрения в Codex (/hooks)», «Подключён, ждёт первой команды», «Подключён и работает» and «Путь к One изменился».
+- **How One knows Codex approved the hooks.** Every hook call touches `arm/seen-<agent>`. Codex runs non-managed hooks only after the user trusts them, so a touch newer than the connection time proves approval. Until the first Codex command after approval, the status stays «Ждёт одобрения».
 - **Engine side.** `arm.py agents --json` and `arm.py integrate claude|codex --apply|--disconnect`:
   - `--disconnect` removes only ARM's hooks and puts back the old `diskcare.py guard` if it was there; later edits by the user are kept;
   - a broken settings file is never overwritten;
@@ -267,13 +267,13 @@ DiskPulse explains and sets up the agent integration on its own, separately for 
 
 Done on 2026-10-25, at the owner's request to finish the task.
 
-1. **Backups:** the previous app (`ditto` copy) and `~/.claude/settings.json` were saved to `~/Developer/DiskPulse-backups/`. `settings.json.arm-backup` sits next to the settings file.
+1. **Backups:** the previous app (`ditto` copy) and `~/.claude/settings.json` were saved to `~/Developer/One-backups/`. `settings.json.arm-backup` sits next to the settings file.
 2. **Install:** `./install.sh` from branch `arm`. The installed bundle contains `diskcare.py`, `cmdclass.py`, `arm.py` and `schedule.sh`. The LaunchAgent, the app, `diskcare.py guard` and the `disk-cleanup` skill symlink were all checked afterwards.
 3. **Claude Code:** `arm.py integrate claude --apply`. Only the `PreToolUse` Bash guard was replaced, and the PostToolUse/PostToolUseFailure hooks were added; the SessionStart/End hooks are unchanged. A real `claude -p` run on the live settings: the `swift build` call waited **11.2 s** (kernel memory pressure at warn plus another agent's build running), then ran and was recorded.
 4. **Codex:** `~/.codex/hooks.json` was created; the file did not exist before. A real `codex exec` run recorded its `swift build` with a 3.1 s wait. **The Codex app asks once to review and trust these hooks; until then it does not run them.**
 5. **Adaptive limits live:** the compile limit went from 2 to 1 after a task finished under memory pressure ("memory pressure", frozen for 30 min). While another session's `swift-test` ran, ARM made new compile work wait for it.
 
-To undo: `arm.py integrate claude --revert`, delete `~/.codex/hooks.json`, and restore the app from `~/Developer/DiskPulse-backups/DiskPulse-before-arm.app`. `arm.py bypass on` stops all waiting at once.
+To undo: `arm.py integrate claude --revert`, delete `~/.codex/hooks.json`, and restore the app from `~/Developer/One-backups/One-before-arm.app`. `arm.py bypass on` stops all waiting at once.
 
 ## 9. Not implemented (and why)
 

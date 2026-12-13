@@ -1,4 +1,4 @@
-// Ed25519 tool for DiskPulse update manifests. Compiled and driven by scripts/release.py.
+// Ed25519 tool for One update manifests. Compiled and driven by scripts/release.py.
 // Private keys are read from stdin only (never from arguments), so they do not appear in `ps`.
 //
 //   update-signer generate                 -> {"private": b64, "public": b64}   (stdout, consumed by release.py)

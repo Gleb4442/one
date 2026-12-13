@@ -317,7 +317,7 @@ check("на паузе сборка ждёт 8 ГБ — заголовок го�
 dc.throttle_procs = lambda: []
 dc._write_atomic(dc.THROTTLE_FILE, json.dumps({"paused": []}))
 
-# --- кризис: в сводке сказано про список, флаг для DiskPulse -------------------------------------
+# --- кризис: в сводке сказано про список, флаг для One -------------------------------------
 sec = dc.crisis_explain_tick(150 * MB, -8 * GB / 600, procs=[], jobs={}, cwds={}, mem={}, state={}, pressure={})
 check("сводка кризиса: флаг space_checklist и строка про список",
       sec["space_checklist"] is True and any("список с галочками" in line for line in sec["lines"]))

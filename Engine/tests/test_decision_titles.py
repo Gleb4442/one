@@ -10,7 +10,7 @@ from _engine import load, Checks
 
 dc = load()
 check = Checks()
-box = os.path.realpath(tempfile.mkdtemp(prefix="diskpulse-titles-"))
+box = os.path.realpath(tempfile.mkdtemp(prefix="one-titles-"))
 sid = "12345678-abcd-1234-abcd-123456789abc"
 project = os.path.join(box, "project")
 os.makedirs(project)

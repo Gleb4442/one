@@ -406,7 +406,7 @@ with patch.object(dc, "booted_sims", lambda now=None: {UDID: {"name": "Друг�
     check("симулятор подменён (другое имя) → отказ", raises(dc.Refused, lambda: dc.answer_memory_decision(sim, True)))
 check("simctl не вызывался", osa == [])
 
-# старая панель DiskPulse (отметка «1») показала бы «Удалить» — вопросы о памяти не кладутся
+# старая панель One (отметка «1») показала бы «Удалить» — вопросы о памяти не кладутся
 with open(dc.DECISIONS_UI, "w") as fh:
     fh.write("1")
 with patch.object(dc, "notify", lambda t, x: notes.append((t, x))), \

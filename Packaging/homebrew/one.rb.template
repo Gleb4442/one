@@ -1,0 +1,28 @@
+# Homebrew cask for One. scripts/release.py writes the filled-in copy to dist/<version>/one.rb;
+# put it into the tap repository github.com/Gleb4442/homebrew-tap as Casks/one.rb.
+cask "one" do
+  version "__VERSION__"
+  sha256 "__SHA256__"
+
+  url "https://github.com/Gleb4442/one/releases/download/v#{version}/One-#{version}.zip"
+  name "One"
+  desc "Menu-bar disk guard for developer Macs: safe cache cleanup, all local"
+  homepage "https://sverkaus.com/one"
+
+  auto_updates true
+  depends_on macos: ">= :sequoia"
+
+  app "One.app"
+
+  uninstall launchctl: "local.one.diskcare",
+            quit:      "com.sverkaus.one"
+
+  zap trash: [
+    "~/Library/Application Support/diskcare",
+    "~/Library/Caches/com.sverkaus.one",
+    "~/Library/Logs/diskcare-scheduled.log",
+    "~/Library/Logs/diskcare-shadow.jsonl",
+    "~/Library/Logs/diskcare.jsonl",
+    "~/Library/Preferences/com.sverkaus.one.plist",
+  ]
+end

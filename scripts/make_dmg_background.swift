@@ -74,11 +74,11 @@ func render(scale: CGFloat) -> Data {
     color(0x1A1A1C, 0.7).setStroke()
     head.stroke()
 
-    text("Drag DiskPulse to Applications", size: 21, weight: .semibold, color: color(0x1A1A1C), centerY: 62, kern: -0.2)
-    text("Перетащите DiskPulse в папку «Программы»", size: 13, weight: .regular, color: color(0x1A1A1C, 0.55), centerY: 92)
-    text("Then open it from Applications or Launchpad — DiskPulse lives in the menu bar.",
+    text("Drag One to Applications", size: 21, weight: .semibold, color: color(0x1A1A1C), centerY: 62, kern: -0.2)
+    text("Перетащите One в папку «Программы»", size: 13, weight: .regular, color: color(0x1A1A1C, 0.55), centerY: 92)
+    text("Then open it from Applications or Launchpad — One lives in the menu bar.",
          size: 11.5, weight: .regular, color: color(0x1A1A1C, 0.5), centerY: 352)
-    text("Затем откройте его из «Программ» — DiskPulse живёт в строке меню.",
+    text("Затем откройте его из «Программ» — One живёт в строке меню.",
          size: 11.5, weight: .regular, color: color(0x1A1A1C, 0.42), centerY: 372)
 
     NSGraphicsContext.restoreGraphicsState()

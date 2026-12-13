@@ -1,4 +1,4 @@
-# Architecture gap analysis: DiskPulse → Agent Resource Manager (ARM)
+# Architecture gap analysis: One → Agent Resource Manager (ARM)
 
 This document compares the system found in [AUDIT_REPORT.md](AUDIT_REPORT.md) with the target ARM architecture. The guiding metric is **throughput**: successfully completed tasks per hour. The number of open agent sessions is not the goal.
 

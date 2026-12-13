@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""diskcare — аудит и безопасная чистка диска Mac (движок DiskPulse).
+"""diskcare — аудит и безопасная чистка диска Mac (движок One).
 
 Рассчитан на Mac разработчика, где параллельно идут сессии AI-агентов
 (Claude Code) и сборки Xcode/SwiftPM/npm: именно они чаще всего забивают диск
@@ -15,7 +15,7 @@
     diskcare.py hook                           для хука SessionStart/SessionEnd (JSON, код 0)
     diskcare.py scheduled                      старый ежечасный режим launchd (оставлен для совместимости)
     diskcare.py watch                          тик launchd раз в 5 мин: замер, тренд, чистка по необходимости
-    diskcare.py status [--json]                статус и короткий отчёт (их же читает DiskPulse)
+    diskcare.py status [--json]                статус и короткий отчёт (их же читает One)
     diskcare.py pressure [--daemon|--once|--shadow-report|--task-end|--snippet] [--json]
                                                вытеснение по давлению (см. pressure.py): постоянный процесс,
                                                один проход, сводка shadow, хук конца задачи
@@ -135,8 +135,8 @@ STATE_DIR = os.path.realpath(os.path.expanduser(
     os.environ.get("DISKCARE_STATE_DIR") or H("Library/Application Support/diskcare")))
 CONFIG = os.path.join(STATE_DIR, "config.json")
 NOTIFY_QUEUE = os.path.join(STATE_DIR, "notify-queue.json")
-NOTIFY_LOCK = os.path.join(STATE_DIR, "notify-queue.lock")   # тот же файл блокирует и DiskPulse
-HEARTBEAT = os.path.join(STATE_DIR, "app-heartbeat")         # DiskPulse трогает его при каждом разборе очереди
+NOTIFY_LOCK = os.path.join(STATE_DIR, "notify-queue.lock")   # тот же файл блокирует и One
+HEARTBEAT = os.path.join(STATE_DIR, "app-heartbeat")         # One трогает его при каждом разборе очереди
 HEARTBEAT_FRESH = 30   # с: дольше — приложение не разбирает очередь
 
 
@@ -471,7 +471,7 @@ PROTECTED_RE = [_glob_re(p) for p in [
     H("Library/Caches/com.apple.*"), H("Library/Caches/com.apple.*/**"),   # системные кэши macOS
     # Свои журналы (что удалено, теневой журнал эвристик, лог фона) — никогда.
     H("Library/Logs/diskcare*"), H("Library/Logs/disk-sentinel*"),
-    H("Library/Logs/DiskPulse*"), H("Library/Logs/DiskPulse*/**"),
+    H("Library/Logs/One*"), H("Library/Logs/One*/**"),
 ]]
 
 
@@ -2246,7 +2246,7 @@ class Ctx:
         self.emergency = emergency
         self.deep = deep_allowed(deep, emergency, self.free_before, CFG)
         # ask — пункты, которые удаляются только по подтверждению человека
-        # (план DiskPulse с plan_id или явный --ask). Фон и хук их не видят.
+        # (план One с plan_id или явный --ask). Фон и хук их не видят.
         self.ask = bool(ask) and mode not in ("watch", "hook", "scheduled")
         self.skipped = []
         self.failed = []
@@ -3917,7 +3917,7 @@ GIT_REPACK_TIMEOUT = 30 * 60
 # Недостижимые объекты моложе этого срока repack/prune не трогают: их мог только
 # что записать параллельный git, ещё не обновивший ссылку (как gc.pruneExpire).
 GIT_PRUNE_GRACE = "15.minutes.ago"
-GIT_REPACK_ASK_TIMEOUT = 5 * 60  # по ответу в панели: DiskPulse ждёт ответа 7 мин
+GIT_REPACK_ASK_TIMEOUT = 5 * 60  # по ответу в панели: One ждёт ответа 7 мин
 GIT_REPACK_RESERVE = 512 * MB
 GIT_REPACK_PENDING_TTL = 7 * DAY
 ASK_REFS = None   # decide: снимки, показанные человеку ({ссылка: oid}), — не новее
@@ -4154,7 +4154,7 @@ def add_codex_excludes(gitdir, roots, dirs):
     with open(path, "a", encoding="utf-8") as fh:
         if tail and tail != b"\n":
             fh.write("\n")
-        fh.write(f"# DiskPulse {dt.date.today().isoformat()}: крупные неотслеживаемые файлы попадали"
+        fh.write(f"# One {dt.date.today().isoformat()}: крупные неотслеживаемые файлы попадали"
                  f" в снимки Codex (refs/codex) — с согласия человека\n")
         for line in add:
             fh.write(line + "\n")
@@ -4200,12 +4200,12 @@ def git_repack(gitdir, roots, label, expect, timeout=GIT_REPACK_TIMEOUT):
     live = guard_live(fresh=True)
     if git_busy(live, roots):
         _set_pending_repack(gitdir, {"ts": int(time.time()), "bytes": int(expect), "label": label})
-        return 0, "уплотнение отложено: в репозитории сейчас работает git — DiskPulse сделает его позже", []
+        return 0, "уплотнение отложено: в репозитории сейчас работает git — One сделает его позже", []
     before = _pack_bytes(gitdir)
     free = free_bytes()
     if free is not None and free < max(0, before - expect) + GIT_REPACK_RESERVE:
         _set_pending_repack(gitdir, {"ts": int(time.time()), "bytes": int(expect), "label": label})
-        return 0, "уплотнение отложено: не хватает места под новую упаковку — DiskPulse повторит позже", []
+        return 0, "уплотнение отложено: не хватает места под новую упаковку — One повторит позже", []
     assert_config()
     # Срок не «now»: параллельный git (commit/stash в соседнем воркtree) пишет
     # объекты раньше ссылки на них — с «now» repack/prune мог удалить только что
@@ -4215,7 +4215,7 @@ def git_repack(gitdir, roots, label, expect, timeout=GIT_REPACK_TIMEOUT):
              timeout=timeout)
     if p is None:
         _set_pending_repack(gitdir, {"ts": int(time.time()), "bytes": int(expect), "label": label})
-        return 0, "уплотнение не уложилось по времени — DiskPulse закончит его позже", []
+        return 0, "уплотнение не уложилось по времени — One закончит его позже", []
     errors = []
     if p.returncode != 0:
         msg = f"git repack в {label} не удался: {(p.stderr or '').strip()[:300]}"
@@ -4229,7 +4229,7 @@ def git_repack(gitdir, roots, label, expect, timeout=GIT_REPACK_TIMEOUT):
             # repack уже сделан; россыпь подберёт отложенное уплотнение позже
             _set_pending_repack(gitdir, {"ts": int(time.time()), "bytes": 0, "label": label})
             return max(0, before - _pack_bytes(gitdir)), \
-                "prune отложен: в репозитории начал работать git — DiskPulse закончит позже", []
+                "prune отложен: в репозитории начал работать git — One закончит позже", []
         q = _git(gitdir, ["prune", f"--expire={GIT_PRUNE_GRACE}"], timeout=timeout)
         if q is None or q.returncode != 0:
             msg = f"git prune в {label} не удался: {((q.stderr if q else '') or 'нет ответа').strip()[:300]}"
@@ -4243,7 +4243,7 @@ def git_repack(gitdir, roots, label, expect, timeout=GIT_REPACK_TIMEOUT):
         msg = f"ВНИМАНИЕ: git fsck --connectivity-only в {label} не чистый после уплотнения: {out[:300]}"
         _log_loud("git_fsck_failed", repo=short(gitdir), output=out[:4000])
         errors.append(msg)
-        notify("DiskPulse: проверьте git", f"После уплотнения {label} git fsck сообщил об ошибках — см. журнал.")
+        notify("One: проверьте git", f"После уплотнения {label} git fsck сообщил об ошибках — см. журнал.")
     return max(0, before - after), None, errors
 
 
@@ -4282,7 +4282,7 @@ def drop_codex_refs(ctx, gitdir, roots, label, refs, dirs, key):
         added = []
         result.failed.append(f"не удалось дописать .git/info/exclude: {exc}")
     if added:
-        print(f"  + .git/info/exclude ({label}): {', '.join(added)}", file=sys.stderr)   # stdout — JSON для DiskPulse
+        print(f"  + .git/info/exclude ({label}): {', '.join(added)}", file=sys.stderr)   # stdout — JSON для One
     timeout = GIT_REPACK_ASK_TIMEOUT if getattr(ctx, "trigger", "") == "decision" else GIT_REPACK_TIMEOUT
     freed, later, errors = git_repack(gitdir, roots, label, fresh["bytes"], timeout=timeout)
     result.removed_bytes = freed
@@ -4614,7 +4614,7 @@ ASK_PATHS = None   # clean --ask --ask-path: только эти папки (п�
 def sweep_tmp_ask(ctx):
     """Крупные незнакомые папки в /private/tmp — только с согласия человека.
     Что это, движок не знает, поэтому сам не трогает: показывает в плане
-    DiskPulse «Глубже…» (или `plan --ask`), удаляет после подтверждения.
+    One «Глубже…» (или `plan --ask`), удаляет после подтверждения.
     Условия: своя, не сборка, ≥ 500 МБ, сутки без записи, никем не занята, без
     сокетов и без git с несохранённой работой."""
     for root in _tmp_children(ctx):
@@ -4709,7 +4709,7 @@ CHROMIUM_PROFILE_MARKERS = {"Preferences", "Local State", "Cookies", "Network", 
 APP_CACHE_DEPTH = 4          # <app>/<…>/<…>/<…>/Cache: Partitions/<name>/Cache, Profile/v39/Cache
 APP_CACHE_IDLE = HOUR        # кэш, тронутый за час, не берём: программа могла только что закрыться
 APP_CACHE_MIN = 30 * MB      # меньше на приложение — не шуметь в плане
-APP_SKIP = {"diskcare", "DiskPulse", "MobileSync", "CrashReporter"}   # + TCC_NAMES (ниже, у discover)
+APP_SKIP = {"diskcare", "One", "MobileSync", "CrashReporter"}   # + TCC_NAMES (ниже, у discover)
 
 
 def chromium_cache(path):
@@ -5226,7 +5226,7 @@ def collect(ctx, only=None, skip=None, quiet=False):
         if "slow" in flags and (ctx.mode in ("hook", "scheduled", "watch", "app") or ctx.emergency):
             continue   # brew/pnpm/uv идут минутами — не в хуке, не в фоне, не по кнопке, не в аварии
         if "containers" in flags and ctx.mode in ("scheduled", "watch", "app"):
-            continue   # launchd/DiskPulse получили бы запрос TCC на чужой контейнер
+            continue   # launchd/One получили бы запрос TCC на чужой контейнер
         if "tcc" in flags and ctx.mode not in TCC_OK_MODES:
             continue   # Загрузки и бэкапы — только по действию человека, не из фона
         chosen.append((name, func))
@@ -5307,7 +5307,7 @@ def plan_summary(ctx, items):
     return {
         "updated_epoch": time.time(), "deep": ctx.deep,
         "safe_bytes": sum(i.size for i in items if i.tier == "safe"),
-        # Пункты «с согласия» входят в deep_bytes: DiskPulse показывает safe + deep.
+        # Пункты «с согласия» входят в deep_bytes: One показывает safe + deep.
         "deep_bytes": sum(i.size for i in items if i.tier == "deep") + ask,
         "ask_bytes": ask,
         "items": [{"sweep": i.sweep, "tier": i.tier, "description": i.desc, "key": i.key,
@@ -5623,7 +5623,7 @@ def classify(path):
             return "auto", "сборка во временной папке — уберёт tmp_builds после 2–24 ч простоя (чем меньше места, тем раньше)"
         if is_tmp_build_root(real):
             return "unknown", "остаток сборки: SourcePackages (SPM-чекауты с git) — движок не трогает, удалить можно вручную"
-        return "ask", "временная папка — удалить с согласия: DiskPulse → «Глубже…» или `diskcare.py clean --ask --ask-path <путь>`"
+        return "ask", "временная папка — удалить с согласия: One → «Глубже…» или `diskcare.py clean --ask --ask-path <путь>`"
     if real == H(".ollama") or real.startswith(H(".ollama") + "/"):
         return "unknown", "модели Ollama — список: `ollama list`, удалить ненужную: `ollama rm <модель>`"
     if real == H(".cache/huggingface") or real.startswith(H(".cache/huggingface") + "/"):
@@ -5886,7 +5886,7 @@ def audit(args):
 # сессии, а не мусор, и гонять чистку по кругу бессмысленно — нужен человек,
 # и статус называет, кто именно ест.
 #
-# Файлы (их читают DiskPulse и агенты, токены не нужны):
+# Файлы (их читают One и агенты, токены не нужны):
 #   ~/Library/Application Support/diskcare/status.json  — машинный статус
 #   ~/Library/Application Support/diskcare/report.md    — то же коротко словами
 #   ~/Library/Application Support/diskcare/config.json  — {"notify": true}
@@ -5895,9 +5895,9 @@ STATE = os.path.join(STATE_DIR, "state.json")
 STATUS = os.path.join(STATE_DIR, "status.json")
 REPORT = os.path.join(STATE_DIR, "report.md")
 LOCK = os.path.join(STATE_DIR, "lock")
-AGENT_LABEL = "local.diskpulse.diskcare"   # тот же, что в schedule.sh
+AGENT_LABEL = "local.one.diskcare"   # тот же, что в schedule.sh
 AGENT_PLIST = H(f"Library/LaunchAgents/{AGENT_LABEL}.plist")
-PRESSURE_LABEL = "local.diskpulse.pressure"
+PRESSURE_LABEL = "local.one.pressure"
 
 WATCH_OK_GB = 30              # выше и место не тает — «ok»
 WATCH_HORIZON_H = 1.0         # чистить заранее, если до EMERGENCY_GB меньше часа
@@ -6218,11 +6218,11 @@ def save_state(state):
 
 
 def config():
-    return load_config()   # перечитать: тумблер в DiskPulse меняет файл на лету
+    return load_config()   # перечитать: тумблер в One меняет файл на лету
 
 
 class Lock:
-    """Одна чистка за раз: watch из launchd, кнопка DiskPulse и хук сессии."""
+    """Одна чистка за раз: watch из launchd, кнопка One и хук сессии."""
 
     def __init__(self):
         self.fh = None
@@ -6569,7 +6569,7 @@ def advice(level, act, rate, disc=None, blocked=None, offers=None, mem=None):
     tips.append("Скрытые кэши приложений, старые логи, установщики и модели — «Глубже…»"
                 " или `diskcare.py plan --deep --ask`.")
     if act["orphans"]:
-        tips.append(f"Осиротевших процессов: {len(act['orphans'])} — проверить в DiskPulse и завершить.")
+        tips.append(f"Осиротевших процессов: {len(act['orphans'])} — проверить в One и завершить.")
     if level in ("refilling", "critical"):
         tips.append("Разбор того, что не мусор: `diskcare.py audit`.")
     return tips
@@ -6607,7 +6607,7 @@ def headline(level, free, rate, act, auto=True, disc=None, blocked=None):
     return f"Свободно {f} — всё в порядке"
 
 
-def is_diskpulse_running():
+def is_one_running():
     """Приложение запущено И разбирает очередь: по свежести heartbeat, а не по pgrep
     (зависшее приложение или без права на уведомления очередь не опустошит)."""
     try:
@@ -6652,7 +6652,7 @@ def notify(title, text, *, kind="review", limit=None, decision=None, amount=None
         if not _enqueue_notification(title, text, kind=kind, limit=limit, decision=decision, amount=amount):
             return False
         app = os.path.realpath(os.path.join(os.path.dirname(__file__), "../../.."))
-        if app.endswith("/DiskPulse.app") and os.path.isdir(app) and not is_diskpulse_running():
+        if app.endswith("/One.app") and os.path.isdir(app) and not is_one_running():
             run(["/usr/bin/open", "-g", "-j", "-a", app], timeout=5, any_code=True)
         return True
     except (OSError, ValueError):
@@ -7072,8 +7072,8 @@ def run_clean(state, trigger, mode, deep=False, emergency=False, budget=None,
 #
 # Пункты уровня ask (незнакомые временные папки, кэши приложений, простаивающие
 # сборки Xcode) движок сам не удаляет. Фоновый поиск складывает их в
-# decisions.json; DiskPulse показывает
-# панель у значка в строке меню («Оставить» / «Удалить»), без DiskPulse —
+# decisions.json; One показывает
+# панель у значка в строке меню («Оставить» / «Удалить»), без One —
 # уведомление. «Удалить» → `decide --id … --approve`: все проверки заново, и
 # удаляется только тот же объект (inode), что был показан. «Оставить»
 # запоминается: снова спросим, только если папка выросла на 1 ГБ или через 30 дней.
@@ -7140,7 +7140,7 @@ def decline_active(entry, now=None):
 
 
 def _decision_text(item, idle):
-    """(заголовок, что это, почему безопасно) — коротко, для панели DiskPulse."""
+    """(заголовок, что это, почему безопасно) — коротко, для панели One."""
     name = os.path.basename(item.target)
     size = fmt(item.size).replace(".", ",")
     if item.sweep == "live_build_ask" and isinstance(item.meta.get("text"), tuple):
@@ -7187,7 +7187,7 @@ def _decision_text(item, idle):
                 f" ({item.meta.get('count', 0)} шт., refs/codex) держат {size} файлов, которых нет ни в одной"
                 f" ветке: {names}.",
                 "Пропадёт только откат этих ходов Codex; файлы в рабочей папке, ветки и коммиты останутся."
-                " Затем DiskPulse уплотнит хранилище git (git repack и prune), если git в репозитории сейчас не"
+                " Затем One уплотнит хранилище git (git repack и prune), если git в репозитории сейчас не"
                 " работает, — иначе сделает это позже, — и допишет " + names + " в .git/info/exclude:"
                 " Codex перестанет их снимать, а git status — показывать.")
     if item.sweep == "caches_ask":
@@ -7354,7 +7354,7 @@ DECISIONS_UI = os.path.join(STATE_DIR, "decisions-ui")
 
 
 def decisions_ui_alive():
-    """DiskPulse с панелью решений отмечается здесь раз в 5 мин. Нет свежей
+    """One с панелью решений отмечается здесь раз в 5 мин. Нет свежей
     отметки (старая версия, приложение закрыто или упало) — спросить уведомлением."""
     try:
         return time.time() - os.path.getmtime(DECISIONS_UI) < 15 * 60
@@ -7364,7 +7364,7 @@ def decisions_ui_alive():
 
 def answer_decision(decision_id, approve, wait=90, by=None):
     """Ответ на вопрос. by — кто отказал (human / agent; см. decline_source).
-    Возвращает словарь для DiskPulse."""
+    Возвращает словарь для One."""
     d = load_decisions()
     x = next((p for p in d["pending"] if p.get("id") == decision_id), None)
     if x is None:
@@ -7479,7 +7479,7 @@ def journal_note(x, why):
 # счёт), ни один процесс не держит и не упоминает её пути, транскрипт сессии не
 # трогали за этот срок. Независимо от свободного места: watch проверяет раз в
 # session_scan_hours и предлагает заранее. Ничего не удаляется без явного
-# согласия (окно DiskPulse или `session --approve`); прямо перед удалением всё
+# согласия (окно One или `session --approve`); прямо перед удалением всё
 # проверяется заново (отпечаток сессии), и данные сначала уходят в бэкап.
 
 SESSIONS_FILE = os.path.join(STATE_DIR, "sessions.json")
@@ -7530,8 +7530,8 @@ _TMP_AGENT_RE = re.compile(r"(?:^|[^a-z0-9])(claude|codex|antigravity|gemini|cur
 # Antigravity удаляет неактивный разговор целиком по согласию человека (решение
 # пользователя 2026-10-29: насовсем, без копии — бэкап занял бы столько же места).
 VIEW_ONLY_KINDS = ()
-VIEW_ONLY_TEXT = "только просмотр: удалять сессии этого агента DiskPulse пока не умеет"
-CACHE_ONLY_TEXT = "сам разговор DiskPulse не удаляет — только временные файлы"
+VIEW_ONLY_TEXT = "только просмотр: удалять сессии этого агента One пока не умеет"
+CACHE_ONLY_TEXT = "сам разговор One не удаляет — только временные файлы"
 # Antigravity (Google, ~/.gemini/antigravity): разговор = conversations/<id>.db|pb
 # + brain/<id>/ (планы, скриншоты, логи); заголовки — conversation_summaries.db.
 ANTIGRAVITY = H(".gemini", "antigravity")
@@ -8915,7 +8915,7 @@ def sessions_lines(data, show_all=False, agent=None):
                               "none": "данные — без копии"}.get(p["copy"], "данные")}[p["cat"]]
             out.append(f"      {fmt(p['bytes']):>9}  {label}: {short(p['path'])}")
         if s.get("view_only"):
-            verdict = "только просмотр — удалять сессии этого агента DiskPulse пока не умеет"
+            verdict = "только просмотр — удалять сессии этого агента One пока не умеет"
         elif s.get("pinned"):
             verdict = "закреплена — не спрашивать"
         elif not s.get("inactive"):
@@ -9454,9 +9454,9 @@ def session_action(sid, action, token, approve=False, dry_run=False, wait=90, ag
         if not token or token != s.get("fingerprint"):
             raise Refused("Сессия изменилась — обновите список")
         if action != "keep" and s.get("view_only"):
-            raise Refused("Эту сессию DiskPulse только показывает — удалять сессии этого агента он пока не умеет")
+            raise Refused("Эту сессию One только показывает — удалять сессии этого агента он пока не умеет")
         if action == "whole" and s.get("kind") in VIEW_ONLY_KINDS:
-            raise Refused("Разговоры этого агента DiskPulse целиком не удаляет — только временные файлы")
+            raise Refused("Разговоры этого агента One целиком не удаляет — только временные файлы")
         targets = [s]
     if action == "keep":
         if dry_run or not approve:
@@ -9670,7 +9670,7 @@ MEM_OFFER_STOPS = False
 # Simulator — своими путями (остановка Docker, выключение симулятора).
 TERMINAL_APPS = {"Terminal", "iTerm", "iTerm2", "Ghostty", "Warp", "WezTerm", "Alacritty", "kitty",
                  "Hyper", "Tabby"}
-MEM_NEVER_QUIT = TERMINAL_APPS | {"Finder", "Dock", "DiskPulse", "Claude", "Simulator", "Docker",
+MEM_NEVER_QUIT = TERMINAL_APPS | {"Finder", "Dock", "One", "Claude", "Simulator", "Docker",
                                   "SystemUIServer", "loginwindow", "ControlCenter"}
 BROWSER_APPS = {"Google Chrome", "Google Chrome Canary", "Chromium", "Brave Browser", "Microsoft Edge",
                 "Arc", "Opera", "Vivaldi", "Firefox", "Safari", "Yandex", "Comet", "Dia", "Orion"}
@@ -10249,7 +10249,7 @@ def _flock(path, blocking):
 
 def update_decisions(fn):
     """decisions.json пишут поиск дисковых вопросов (watch, до минуты) и проверка памяти
-    (раз в минуту из DiskPulse): чтение-изменение-запись под своей блокировкой, чтобы
+    (раз в минуту из One): чтение-изменение-запись под своей блокировкой, чтобы
     один не стёр вопросы другого."""
     fh = _flock(DECISIONS_LOCK, blocking=True)
     try:
@@ -10339,7 +10339,7 @@ def mem_advice(level, groups, offers, snap=None):
 
 
 def memory_panel_ok():
-    """Можно ли класть вопросы о памяти в decisions.json. Панель DiskPulse старше этой
+    """Можно ли класть вопросы о памяти в decisions.json. Панель One старше этой
     версии показала бы «Закрыть Chrome?» с кнопкой «Удалить» — тогда только уведомление.
     Новая панель пишет в отметку «2»; нет живой панели — вопрос ждёт `decisions`."""
     if not decisions_ui_alive():
@@ -10570,9 +10570,9 @@ APP_PLAN_MARK = os.path.join(STATE_DIR, "app-plan-used")   # plan --trigger app 
 
 
 def app_in_use(now=None):
-    """DiskPulse открыт или им недавно пользовались (план по кнопке за сутки)."""
+    """One открыт или им недавно пользовались (план по кнопке за сутки)."""
     now = now or time.time()
-    if is_diskpulse_running():
+    if is_one_running():
         return True
     try:
         return now - os.stat(APP_PLAN_MARK).st_mtime < DAY
@@ -10581,7 +10581,7 @@ def app_in_use(now=None):
 
 
 def maybe_warm_plan(state, level, now):
-    """Места мало, а пользуются DiskPulse: заранее (в фоне, по одному воркtree,
+    """Места мало, а пользуются One: заранее (в фоне, по одному воркtree,
     с низким приоритетом) заполнить кэш проверок воркtree — тогда план по кнопке
     берёт ответы git из кэша и идёт секунды. Ничего не удаляет и не решает:
     удаление всё равно перепроверяет git заново. True — прогрев был."""
@@ -10599,7 +10599,7 @@ def maybe_warm_plan(state, level, now):
 
 # --- Слои диска: «Куда ушло место» ------------------------------------------
 #
-# Главный экран DiskPulse делит занятое место тома Data на пять слоёв по цене
+# Главный экран One делит занятое место тома Data на пять слоёв по цене
 # удаления: пересобираемые выходы агентов, общие кэши, репозитории и воркtree,
 # данные, окружение (macOS, рантаймы, приложения — остаток). Замер — du по
 # десяткам папок, поэтому он идёт не в тике, а отдельным процессом раз в 3 ч
@@ -10636,7 +10636,7 @@ LAYER_LIBRARY_DATA = ("Application Support", "Containers", "Group Containers", "
 
 def layer_protected(path):
     """Читается только по действию человека: TCC-папки, данные чужих программ, Корзина.
-    Из фона (launchd, DiskPulse) du по ним вызвал бы запрос доступа macOS (как
+    Из фона (launchd, One) du по ним вызвал бы запрос доступа macOS (как
     discover и уборки с флагом containers)."""
     p = os.path.normpath(path)
     guarded = TCC_FOLDERS + [H(".Trash")] + [H("Library", n) for n in LAYER_LIBRARY_DATA]
@@ -11273,7 +11273,7 @@ def capacity_lines(cap):
 def watch():
     """Один тик launchd. Дёшево, когда чистить не нужно."""
     # Память — первой и мимо блокировки уборки: давление растёт за секунды, а
-    # чистка диска может идти минутами. Без DiskPulse только этот тик и следит.
+    # чистка диска может идти минутами. Без One только этот тик и следит.
     try:
         memory_tick(act=True, trigger="watch")
     except Exception:
@@ -11403,7 +11403,7 @@ def guard_verdict(command, free, cfg, builds=running_builds):
     return (f"diskcare guard: свободно {fmt(free)} — меньше {limit_gb:g} ГБ. "
             f"«{what}» не запускаю: тяжёлая команда съест последнее место, и упадут "
             f"все сборки и сессии. Посмотреть, кто ест место: `diskcare.py status` "
-            f"(сборки, симуляторы, сессии); освободить — кнопкой в DiskPulse, где человек "
+            f"(сборки, симуляторы, сессии); освободить — кнопкой в One, где человек "
             f"видит план. Самому чистку не запускать: она заденет кэши соседних агентов. "
             f"Повторить, когда свободно ≥ {limit_gb:g} ГБ.")
 
@@ -11691,7 +11691,7 @@ def throttle_entry_text(e, resume_gb, now=None):
     """Строка статуса: что стоит на паузе, кто поставил, почему, когда продолжится."""
     now = now if now is not None else time.time()
     by = str(e.get("by") or "")
-    who = "по вашему решению" if by == "human" else "по просьбе агента" if by.startswith("agent") else "DiskPulse"
+    who = "по вашему решению" if by == "human" else "по просьбе агента" if by.startswith("agent") else "One"
     since = dt.datetime.fromtimestamp(e.get("ts") or now).strftime("%H:%M")
     when = e.get("when") or f"Продолжу сам от {float(e.get('resume_gb') or resume_gb):g} ГБ свободного."
     why = f" Почему: {e['why']}." if e.get("why") else ""
@@ -11897,7 +11897,7 @@ def throttle_tick(act=True, free=None, procs=None, cfg=None, now=None, eta_s=Non
             if (report["action"] == "resume"
                     and report["target"]["pid"] in report["target"]["pids"]
                     and config().get("notify_build_ready", False)):
-                notify("Сборка продолжилась", "DiskPulse снял её с паузы.", kind="ready")
+                notify("Сборка продолжилась", "One снял её с паузы.", kind="ready")
             if report["action"]:
                 print(f"{dt.datetime.now().isoformat(timespec='seconds')} throttle: {report['action']} "
                       f"{report['target']['name']} pid {report['target']['pid']}, свободно {fmt(free)}", flush=True)
@@ -11976,11 +11976,11 @@ def throttle_lines(rep):
 # пока место тает, движок пишет одну понятную сводку: сколько свободно, как быстро тает,
 # когда кончится, кто пишет (каждая сборка: проект, воркtree или задача, сколько идёт, на
 # паузе ли), своп и кто ест память, что движок уже сделал. Сводка — в status.json
-# (crisis_explain) и в DiskPulse, одно уведомление на ступень. И вопросы через
+# (crisis_explain) и в One, одно уведомление на ступень. И вопросы через
 # decisions.json: «Поставить на паузу сборку …» для каждой идущей (и для последней),
 # «Продолжить» для стоящих. «Да» исполняет та же очередь (SIGSTOP/SIGCONT дерева
 # процессов сборки), перепроверив, что pid — та же сборка. Ничего не завершается;
-# программы (ChatGPT, Chrome) — только совет, DiskPulse их не закрывает.
+# программы (ChatGPT, Chrome) — только совет, One их не закрывает.
 # Режим heuristics.crisis_explain: on (по умолчанию: только говорит и спрашивает),
 # shadow — строка в журнал shadow, off — молчит.
 
@@ -12030,7 +12030,7 @@ def build_place(cmd, cwd, jobs=None):
 
 def crisis_builds(procs, jobs=None, cwds=None):
     """Каждая сборка этого пользователя: что, где, сколько идёт, на паузе ли и кем.
-    paused_by: engine (очередь), human (по решению), other (остановлена не DiskPulse)."""
+    paused_by: engine (очередь), human (по решению), other (остановлена не One)."""
     entries = {e["pid"]: e for e in load_throttle()}
     roots = build_roots(procs or [])
     if cwds is None:
@@ -12057,9 +12057,9 @@ def _build_line(b, now):
     state = ""
     if b["paused_by"] in ("engine", "human"):
         since = dt.datetime.fromtimestamp(b.get("since") or now).strftime("%H:%M")
-        state = f" — на паузе с {since}" + (" (по вашему решению)" if b["paused_by"] == "human" else " (DiskPulse)")
+        state = f" — на паузе с {since}" + (" (по вашему решению)" if b["paused_by"] == "human" else " (One)")
     elif b["paused_by"] == "other":
-        state = " — остановлена не DiskPulse"
+        state = " — остановлена не One"
     return f"{b['label']} — идёт {age(b['etime'])}{state}"
 
 
@@ -12123,15 +12123,15 @@ def crisis_summary(free, rate, now=None, builds=None, swap=None, mem=None, did=N
         text = f"Своп на диске: {fmt(swap)} — память программ, которая не влезла в оперативную."
         if hogs:
             text += " Больше всех памяти у: " + ", ".join(f"{h['name']} {fmt(h['bytes'])}" for h in hogs) + "."
-            text += " Если что-то из них не нужно, закройте сами — DiskPulse программы не закрывает."
+            text += " Если что-то из них не нужно, закройте сами — One программы не закрывает."
         lines.append(text)
     elif hogs:
         lines.append("Больше всех памяти у: " + ", ".join(f"{h['name']} {fmt(h['bytes'])}" for h in hogs) + ".")
     did = did if did is not None else []
-    lines.append("DiskPulse уже: " + ("; ".join(did) if did else "ничего — удалить само было нечего") + ".")
+    lines.append("One уже: " + ("; ".join(did) if did else "ничего — удалить само было нечего") + ".")
     if running:
         lines.append(f"Можно поставить сборку на паузу: ничего не удаляется и не завершается, продолжу сам,"
-                     f" когда свободно станет {resume_gb:g} ГБ. Кнопки — в DiskPulse.")
+                     f" когда свободно станет {resume_gb:g} ГБ. Кнопки — в One.")
     return {"active": True, "updated_epoch": int(now), "headline": head, "lines": lines, "free_bytes": free,
             "rate_gb_per_min": round(per_min, 2) if per_min is not None else None,
             "eta_minutes": round(eta_min, 1) if eta_min is not None else None,
@@ -12245,7 +12245,7 @@ def crisis_explain_tick(free, rate, crisis=False, now=None, procs=None, jobs=Non
     sec = crisis_summary(free, rate, now=now, builds=builds, swap=swap, mem=mem, did=did, resume_gb=resume_gb)
     sec["space_checklist"] = heuristic_mode("space_checklist", cfg) == "on"
     if sec["space_checklist"]:
-        sec["lines"].append("Что можно удалить прямо сейчас — один список с галочками в DiskPulse"
+        sec["lines"].append("Что можно удалить прямо сейчас — один список с галочками в One"
                             " («Что удалить…»); удаляется только отмеченное.")
     if mode == "shadow":
         shadow_log("crisis_explain", now, would="explain", actual="none", free_bytes=free,
@@ -12337,7 +12337,7 @@ def throttle_manual(action, pid, start, name, procs=None, now=None, free=None, c
             children = kids
         else:
             if mine is None:
-                raise Refused("Эту сборку остановил не DiskPulse — не трогаю" if root["stopped"]
+                raise Refused("Эту сборку остановил не One — не трогаю" if root["stopped"]
                               else "Сборка уже идёт")
             pids = _resume_entry(mine, True)
             children = mine.get("children") or []
@@ -12363,7 +12363,7 @@ def crisis_lines(sec):
 #
 # 2026-11-02 человек получил из сессии агента один понятный список: свободно столько, нужно
 # столько, и строки с галочками — Docker, остатки установщика, общие пакеты в /tmp, старые
-# сборки выпуска — у каждой размер и что пропадёт. DiskPulse такого не умел: вопросы шли по
+# сборки выпуска — у каждой размер и что пропадёт. One такого не умел: вопросы шли по
 # одному. Теперь `space-options` собирает всё в одно окно (вопросы о сборках живых сессий,
 # паузу сборок, Docker без томов, остатки установщика Docker, общие папки в /tmp, старые
 # сборки dist/release* в воркtree, открытые вопросы decisions.json), а `space-apply --ids`
@@ -12713,7 +12713,7 @@ def space_options(now=None, free=None, live=None, cfg=None):
 
 
 def space_public(rep):
-    """То, что видят человек и DiskPulse: без внутренних отпечатков проверки."""
+    """То, что видят человек и One: без внутренних отпечатков проверки."""
     out = dict(rep)
     out["items"] = [{k: v for k, v in it.items() if k != "check"} for it in rep.get("items") or []]
     return out
@@ -12913,7 +12913,7 @@ def main():
     ap.add_argument("--ask", action="store_true",
                     help="plan/clean: включить пункты «с согласия» (человек уже подтвердил их)")
     ap.add_argument("--ask-path", action="append", default=None,
-                    help="clean --ask без плана DiskPulse: ровно эти папки, подтверждённые человеком")
+                    help="clean --ask без плана One: ровно эти папки, подтверждённые человеком")
     ap.add_argument("--days", type=int, default=7, help="history: за сколько дней")
     ap.add_argument("--id", help="decide: id решения из decisions")
     ap.add_argument("--ids", default="", help="space-apply: id отмеченных строк окна через запятую")
@@ -12928,7 +12928,7 @@ def main():
     ap.add_argument("--json", action="store_true", help="clean/status/memory: вывести JSON")
     ap.add_argument("--act", action="store_true",
                     help="memory: завершить строгих сирот и задать вопросы; throttle: подать сигналы (без него — только отчёт)")
-    ap.add_argument("--trigger", default=None, help="clean: кто позвал (app — кнопка DiskPulse)")
+    ap.add_argument("--trigger", default=None, help="clean: кто позвал (app — кнопка One)")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--refresh", action="store_true", help="layers: пересчитать сейчас (du, минуты), а не взять последний")
     ap.add_argument("--background", action="store_true",
@@ -12958,7 +12958,7 @@ def main():
         ap.error("--plan-selection requires clean --plan-id")
     only = {s for s in args.only.split(",") if s}
     skip = {s for s in args.skip.split(",") if s}
-    # Пункты «с согласия»: явный --ask или план «Глубже…» в DiskPulse — человек
+    # Пункты «с согласия»: явный --ask или план «Глубже…» в One — человек
     # видит их первыми в окне подтверждения и подтверждает планом с plan_id.
     ask = bool(args.ask or (args.trigger == "app" and args.deep))
 
@@ -13038,7 +13038,7 @@ def main():
     if args.cmd == "layers":
         res = None
         if args.refresh:
-            # Из фона и из DiskPulse охраняемое macOS не читаем (как уборки с флагом containers)
+            # Из фона и из One охраняемое macOS не читаем (как уборки с флагом containers)
             res = disk_layers(budget_s=args.budget or LAYERS_BUDGET,
                               interactive=not (args.background or args.trigger == "app"))
             if res is None and not args.quiet:
@@ -13156,7 +13156,7 @@ def main():
         if args.json:
             print(json.dumps({"busy": not bool(lock.error), "error": lock.error}, ensure_ascii=False))
         else:
-            print("Чистка уже идёт (launchd, DiskPulse или хук сессии) — статус: diskcare.py status")
+            print("Чистка уже идёт (launchd, One или хук сессии) — статус: diskcare.py status")
         return
     if args.cmd == "configure":
         if args.auto_deep is None and args.auto_idle_build_cache is None and args.notify is None and args.notify_build_ready is None and not args.pin and not args.unpin:
@@ -13195,7 +13195,7 @@ def main():
     if args.trigger == "app" and (not args.plan_id or args.plan_selection is None):
         raise Refused("Для очистки из приложения нужен план с выбранными пунктами")
     if args.ask and args.cmd == "clean" and not args.plan_id and not args.ask_path:
-        raise Refused("clean --ask без плана DiskPulse — только с --ask-path: ровно то, что подтвердил человек")
+        raise Refused("clean --ask без плана One — только с --ask-path: ровно то, что подтвердил человек")
     ASK_PATHS = {os.path.realpath(p) for p in args.ask_path} if args.ask_path else None
     approved_plan = None
     if args.plan_id:

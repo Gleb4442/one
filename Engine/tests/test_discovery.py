@@ -379,7 +379,7 @@ if not res.get("ok"):
 check("сборка: «удалить» убирает сборку, проект цел",
       res["ok"] and not os.path.exists(idle_dd) and os.path.exists(f"{idle_wt}/App.xcodeproj/project.pbxproj"))
 
-# --- 7г. кто покажет вопрос: панель DiskPulse или уведомление
+# --- 7г. кто покажет вопрос: панель One или уведомление
 check("нет отметки панели — спросим уведомлением", not dc.decisions_ui_alive())
 open(dc.DECISIONS_UI, "w").write("1")
 check("свежая отметка — спросит панель", dc.decisions_ui_alive())

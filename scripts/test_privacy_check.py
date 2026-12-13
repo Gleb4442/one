@@ -13,7 +13,7 @@ def env(email):
     return dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_COMMITTER_NAME="Test",
                 GIT_AUTHOR_EMAIL=email, GIT_COMMITTER_EMAIL=email)
 
-with tempfile.TemporaryDirectory(prefix="diskpulse-privacy-") as folder:
+with tempfile.TemporaryDirectory(prefix="one-privacy-") as folder:
     root = Path(folder)
     def git(*args, email=neutral):
         return subprocess.check_output(["git", "-C", folder, *args], env=env(email), stderr=subprocess.DEVNULL, text=True).strip()
@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix="diskpulse-privacy-") as folder:
     (root / "unsafe.txt").unlink()
 
     # Network code: allowed only in the updater transport, refused anywhere else.
-    sources = root / "Sources" / "DiskPulse" / "Updates"
+    sources = root / "Sources" / "One" / "Updates"
     sources.mkdir(parents=True)
     (sources / "UpdateTransport.swift").write_text("let s = URLSession.shared\n")
     allowed = subprocess.run([sys.executable, str(checker)], cwd=folder, capture_output=True)

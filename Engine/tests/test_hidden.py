@@ -134,7 +134,7 @@ for rel in ("", "Chatty", "Chatty/Local Storage", "Chatty/IndexedDB", "Chatty/Se
 check("разрешено: Application Support/<app>/Cache", dc.permitted(os.path.join(app, "Cache")))
 check("разрешено: …/Partitions/<имя>/Cache", dc.permitted(os.path.join(app, "Partitions/main/Cache")))
 for rel in ("diskcare-removed.jsonl", "diskcare-shadow.jsonl", "diskcare-scheduled.log", "diskcare.jsonl",
-            "DiskPulse/app.log"):
+            "One/app.log"):
     p = os.path.join(HOME, "Library/Logs", rel)
     check(f"свой журнал защищён: {rel}", not dc.permitted(p))
 check("Загрузки: только установщики", dc.permitted(os.path.join(HOME, "Downloads/App.dmg"))

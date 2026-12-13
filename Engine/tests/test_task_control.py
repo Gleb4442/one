@@ -3,7 +3,7 @@
 
 Sandbox: own state in $TMPDIR. Every process signalled here is a dummy this test started
 (python sleep trees under a sandbox `arm run`, and /bin/sh trees whose argv[0] is a
-sandbox path named ffmpeg). Fake ffmpeg is used on purpose: the real DiskPulse on this Mac
+sandbox path named ffmpeg). Fake ffmpeg is used on purpose: the real One on this Mac
 neither counts nor throttles it, so the test never makes a real build wait. Real
 SIGSTOP/SIGCONT are checked with `ps -o stat`. Everything started here is killed at the end.
 """
@@ -247,7 +247,7 @@ try:
     # A disk-queue pause: an agent may not lift it, the person may.
     dc.throttle_manual("pause", p1.pid, dc.proc_start(p1.pid), "ffmpeg", by="engine", extra_roots=[])
     r = act("resume", f1, by="agent", session="sess-X")
-    check("agent cannot lift a DiskPulse disk pause", not r["ok"] and stopped(p1.pid))
+    check("agent cannot lift a One disk pause", not r["ok"] and stopped(p1.pid))
     r = act("resume", f1, by="human")
     check("the person can", r["ok"] and not stopped(p1.pid))
     logged = [x for x in arm.read_tasks() if x.get("event") == "control"]
@@ -296,7 +296,7 @@ try:
 
         # --- 4. the hook delivers the inbox (at most 3, then "ещё N"), fast ---------------------
         for i in range(3):
-            arm.inbox_post("sess-A", "pause", ida, f"DiskPulse: тест {i}")
+            arm.inbox_post("sess-A", "pause", ida, f"One: тест {i}")
         hook_in = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "sess-A",
                               "tool_input": {"command": "ls -la"}})
         t0 = time.perf_counter()
@@ -308,7 +308,7 @@ try:
         code, out, errs = arm.hook(hook_in)
         msg2 = json.loads(out).get("systemMessage", "") if out else ""
         check("hook: next call delivers the remaining 2, then nothing",
-              msg2.count("DiskPulse") == 2 and arm.hook(hook_in)[1] == "")
+              msg2.count("One") == 2 and arm.hook(hook_in)[1] == "")
         check("inbox: all marked read", all(m["read"] for m in arm.inbox_list("sess-A")))
         quiet = json.dumps({"hook_event_name": "PreToolUse", "session_id": "sess-none",
                             "tool_input": {"command": "ls -la"}})

@@ -2,22 +2,22 @@
 import PackageDescription
 
 let package = Package(
-    name: "DiskPulse",
+    name: "One",
     platforms: [
         .macOS(.v15)
     ],
     products: [
-        .executable(name: "DiskPulse", targets: ["DiskPulse"])
+        .executable(name: "One", targets: ["One"])
     ],
     targets: [
         .executableTarget(
-            name: "DiskPulse",
-            path: "Sources/DiskPulse"
+            name: "One",
+            path: "Sources/One"
         ),
         .testTarget(
-            name: "DiskPulseTests",
-            dependencies: ["DiskPulse"],
-            path: "Tests/DiskPulseTests"
+            name: "OneTests",
+            dependencies: ["One"],
+            path: "Tests/OneTests"
         ),
     ]
 )

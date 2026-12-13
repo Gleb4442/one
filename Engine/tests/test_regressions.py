@@ -18,7 +18,7 @@ def raises(kind, action):
         return True
     return False
 
-with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-regression-") as root:
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="one-regression-") as root:
     sub = os.path.join(root, "sub")
     os.mkdir(sub)
     fresh = os.path.join(sub, "fresh")
@@ -143,7 +143,7 @@ with tempfile.TemporaryDirectory(dir=dc.TMPDIR) as root:
         dc._nsird_scan(time.time()-900, delete=True)
         check("NSIRD uses shared remover", remover.call_args.args == (empty,) and remover.call_args.kwargs == {"empty_only": True})
     check("NSIRD preserves nonempty data", os.path.isfile(os.path.join(nonempty, "human-file")))
-check("missing file is unknown", dc.recently_written("/no-such-diskpulse-regression-path") is None)
+check("missing file is unknown", dc.recently_written("/no-such-one-regression-path") is None)
 
 request = {"deep": False, "only": [], "skip": [], "cache_paths": None}
 plan_file = os.path.join(dc.STATE_DIR, "pending-plan.json")
@@ -218,7 +218,7 @@ class QuietLive:
 
 
 day_ago = time.time() - 86400
-with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-fresh-") as root:
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="one-fresh-") as root:
     wt = os.path.join(root, "repo", ".claude", "worktrees", "landed")
     build = os.path.join(wt, ".build")
     for rel in ("checkouts/swift-x/.git/HEAD", "checkouts/swift-x/.git/objects/ab/cdef",
@@ -321,7 +321,7 @@ with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-fresh-") as ro
 
 # --- adaptive idle threshold for worktree caches -------------------------------
 import subprocess as sp
-with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-idle-") as root:
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="one-idle-") as root:
     wt = os.path.join(root, "repo", ".claude", "worktrees", "w")
     os.makedirs(wt)
     sp.run(["git", "-C", wt, "init", "-q"], check=True)
@@ -358,7 +358,7 @@ with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-idle-") as roo
 
 # --- consent-only class: whole worktrees, shared simulators, data offers ------
 import json as _json
-with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-ask-") as root:
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="one-ask-") as root:
     remote = os.path.join(root, "remote.git")
     repo = os.path.join(root, "repo")
     g = lambda *a: sp.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
@@ -451,7 +451,7 @@ check("advice proposes consent-only data when space is low",
 check("no data offers when space is fine", dc.advice("tight", act0, None, offers=o) == [])
 
 # --- orphan reaper: the working directory check on a real (own) child --------
-with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-cwd-") as root:
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="one-cwd-") as root:
     work = os.path.join(root, "work")
     os.mkdir(work)
     child = sp.Popen(["sleep", "60"], cwd=work)
@@ -469,7 +469,7 @@ check("unknown process → not deleted (never kill the unknown)", dc.cwd_deleted
 
 
 # --- pip download cache: safe only while pip is idle ---------------------------
-with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-pip-") as root:
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="one-pip-") as root:
     pip = os.path.join(root, "pip")
     touch(os.path.join(pip, "http-v2", "a", "b", "body"), "z" * 4096)
     touch(os.path.join(pip, "wheels", "built.whl"))
@@ -503,7 +503,7 @@ with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-pip-") as root
     check("cache written within the hour is kept", pip_items(PipCtx()) == [])
 
 # --- SwiftPM module cache (clang/ModuleCache next to $TMPDIR) ------------------
-with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-clangmc-") as root:
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="one-clangmc-") as root:
     mc = os.path.join(root, "ModuleCache")
     touch(os.path.join(mc, "OLDHASH", "SwiftShims-X.pcm"), "p" * 4096)
     touch(os.path.join(mc, "Swift-OLD.swiftmodule"), "m" * 4096)
@@ -542,7 +542,7 @@ check("real SwiftPM module cache sits under the per-user C folder",
       dc.CLANG_MODULE_CACHE is None or dc.CLANG_MODULE_CACHE.endswith("/C/clang/ModuleCache"))
 
 # --- caches in tmp of paused jobs: consent only --------------------------------
-with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-paused-") as root:
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="one-paused-") as root:
     def job(jid, terminal, state, cache_age):
         d = os.path.join(root, jid)
         touch(os.path.join(d, "tmp", "spm", "checkouts", "x", "a.swift"), "s" * 4096)
@@ -601,7 +601,7 @@ check("an ancestor without diskcare in its command still counts", lv.cmd_mention
 # --- 2026-10-23: Docker update images superseded by a newer attached one -------
 # Four mounted update images (0.6–0.8 GB each) were all kept "while Docker runs";
 # free space fell to 1.5 GB. Only fakes here: hdiutil, lsof and ps never run.
-with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="diskpulse-docker-") as root:
+with tempfile.TemporaryDirectory(dir=dc.TMPDIR, prefix="one-docker-") as root:
     updates = os.path.join(root, "DockerDesktopUpdates")
     install = os.path.join(root, "com.docker.install")
     builds = {243774: (4, 3 * 86400), 244132: (5, 2 * 86400), 244353: (6, 10 * 3600), 244472: (7, 2 * 3600)}

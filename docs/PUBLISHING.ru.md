@@ -5,7 +5,7 @@
 ## 1. Последняя проверка (2 минуты)
 
 ```bash
-cd ~/DiskPulse
+cd ~/One
 git pull
 python3 scripts/privacy_check.py --authors   # должно быть «Privacy check passed»
 ```
@@ -25,7 +25,7 @@ GitHub → Settings → Emails:
 Одна команда:
 
 ```bash
-gh repo edit Gleb4442/diskpulse --visibility public --accept-visibility-change-consequences
+gh repo edit Gleb4442/one --visibility public --accept-visibility-change-consequences
 ```
 
 Или в браузере: репозиторий → Settings → внизу **Danger Zone** → **Change visibility** → Public.
@@ -39,14 +39,14 @@ gh repo edit Gleb4442/diskpulse --visibility public --accept-visibility-change-c
 
 1. Разовая настройка подписи и ключа обновлений — `docs/UPDATES.md` → «Releasing».
 2. `python3 scripts/release.py build`, затем `python3 scripts/release.py publish`.
-3. Homebrew: создать публичный репозиторий `Gleb4442/homebrew-tap` и положить туда `dist/<версия>/diskpulse.rb` как `Casks/diskpulse.rb`.
-4. Сайт: в `sverkaus-website/diskpulse/index.html` поставить `"released": true`, `"repoPublic": true` (и `"repoPublic": true` в `help.html`, `privacy.html`), затем выложить сайт.
+3. Homebrew: создать публичный репозиторий `Gleb4442/homebrew-tap` и положить туда `dist/<версия>/one.rb` как `Casks/one.rb`.
+4. Сайт: в `sverkaus-website/one/index.html` поставить `"released": true`, `"repoPublic": true` (и `"repoPublic": true` в `help.html`, `privacy.html`), затем выложить сайт.
 
 Подробно о том, что видит человек после скачивания, — `docs/DISTRIBUTION.md`.
 
 ## Если вы меняли визуал в других сессиях
 
-Работайте в `~/DiskPulse` как обычно. Каждый коммит проверяется автоматически: если в него попадёт личное, коммит не пройдёт и покажет, что именно мешает. Перед публикацией просто отправьте изменения: `git push`.
+Работайте в `~/One` как обычно. Каждый коммит проверяется автоматически: если в него попадёт личное, коммит не пройдёт и покажет, что именно мешает. Перед публикацией просто отправьте изменения: `git push`.
 
 Правила для агентов, которые меняют визуал, лежат в `CLAUDE.md`, и агенты читают его сами: менять только файлы оформления, не трогать движок, никакой сети, никаких личных данных и скриншотов.
 

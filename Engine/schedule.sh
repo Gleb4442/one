@@ -12,18 +12,18 @@
 # Тик стоит ~0,1 с (statfs + ps) плюс ~0,5 с на память (ps, top) и чистит только когда надо: свободно < 20 ГБ,
 # до 3 ГБ меньше часа при текущей скорости, < 3 ГБ (авария) или раз в 6 часов
 # плановая safe-уборка. Первым делом проверяет оперативную память (`memory --act`):
-# при давлении завершает строгих сирот и задаёт вопросы, даже когда DiskPulse закрыт.
+# при давлении завершает строгих сирот и задаёт вопросы, даже когда One закрыт.
 # Пропускает чужие контейнеры (иначе launchd-процесс
 # получил бы запрос TCC) и медленные brew/pnpm/uv.
 set -euo pipefail
 
-LABEL="local.diskpulse.diskcare"   # тот же, что AGENT_LABEL в diskcare.py
+LABEL="local.one.diskcare"   # тот же, что AGENT_LABEL в diskcare.py
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 SCRIPT="$(cd "$(dirname "$0")" && pwd)/diskcare.py"
 LOG="$HOME/Library/Logs/diskcare-scheduled.log"
 CONFIG="$HOME/Library/Application Support/diskcare/config.json"
 PY="/usr/bin/python3"
-PRESSURE_LABEL="local.diskpulse.pressure"
+PRESSURE_LABEL="local.one.pressure"
 PRESSURE_PLIST="$HOME/Library/LaunchAgents/$PRESSURE_LABEL.plist"
 PRESSURE_LOG="$HOME/Library/Logs/diskcare-pressure.log"
 

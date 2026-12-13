@@ -1190,7 +1190,7 @@ def build(procs, now=None, prev=None, io_total=None, sizes=None, errors=None, bu
                             resumes="вручную" if human else
                             f"когда свободно {_gb(float(_num(e.get('resume_gb')) or resume_gb))} ГБ")
                 return info, True
-        info.update(pause_reason="остановлена не DiskPulse")
+        info.update(pause_reason="остановлена не One")
         return info, False
 
     def make(task_id, kind, title, subtitle, owner, pid, cwd, started, state_info, out_paths, rate, ours):

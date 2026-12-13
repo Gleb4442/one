@@ -91,8 +91,8 @@ check("каждая: проект, воркtree, задача, сколько и
 check("своп на диске и кто ест память (без системного)",
       "Своп на диске: 9.0 ГБ" in text and "ChatGPT 3.0 ГБ" in text and "Google Chrome 2.0 ГБ" in text
       and "kernel_task" not in text)
-check("программы — только совет, DiskPulse их не закрывает", "DiskPulse программы не закрывает" in text)
-check("что сделано: «ничего»", "DiskPulse уже: ничего" in text)
+check("программы — только совет, One их не закрывает", "One программы не закрывает" in text)
+check("что сделано: «ничего»", "One уже: ничего" in text)
 check("сказано, что пауза продолжится сама от 8 ГБ", "продолжу сам, когда свободно станет 8 ГБ" in text)
 check("секция для status.json", dc.crisis_explain_section()["headline"] == sec["headline"])
 check("сводка в приложении без баннера", not notes)
@@ -199,8 +199,8 @@ check("строка статуса: что, почему, когда",
       "сборка xcodebuild Beta" in summ["paused"][0]["text"] and "Почему" in summ["paused"][0]["text"]
       and "Продолжу сам" in summ["paused"][0]["text"] and summ["notice"]["action"] == "pause")
 sec = tick(procs=world(stopped={300}))
-check("в сводке: «поставил на паузу» и сборка на паузе (DiskPulse)",
-      "поставил на паузу xcodebuild Beta" in "\n".join(sec["lines"]) and "(DiskPulse)" in "\n".join(sec["lines"]))
+check("в сводке: «поставил на паузу» и сборка на паузе (One)",
+      "поставил на паузу xcodebuild Beta" in "\n".join(sec["lines"]) and "(One)" in "\n".join(sec["lines"]))
 ws = dc.write_status({}, 150 * MB, RATE, "critical", 0.0, {"builds": 3, "booted_sims": 0, "live_jobs": 0,
                                                             "swap_used_bytes": 9 * GB, "orphans": []}, persist=False)
 check("status.json: crisis_explain и строка паузы", ws["crisis_explain"]["headline"] == sec["headline"]

@@ -5,7 +5,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-with tempfile.TemporaryDirectory(prefix="diskpulse-log-") as root:
+with tempfile.TemporaryDirectory(prefix="one-log-") as root:
     os.environ["DISKCARE_STATE_DIR"] = root
     import arm
     import diskcare as dc

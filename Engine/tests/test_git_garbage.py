@@ -362,7 +362,7 @@ check("«да»: ветки целы", g(CX, "for-each-ref", "--format=%(refname
       == before_branches)
 check("«да»: файл в рабочей папке цел", open(os.path.join(CX, "artifacts/motion/clip.mov"), "rb").read() == BIG)
 check("«да»: repack убрал объекты снимков", not has_obj(CX, blob) and res.get("freed", 0) > 0)
-check("«да»: exclude с комментарием и /artifacts/", "/artifacts/\n" in excl and "# DiskPulse" in excl
+check("«да»: exclude с комментарием и /artifacts/", "/artifacts/\n" in excl and "# One" in excl
       and "Codex" in excl)
 check("«да»: git status больше не видит artifacts/",
       "artifacts" not in g(CX, "status", "--porcelain").stdout)

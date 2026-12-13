@@ -1,6 +1,6 @@
-# DiskPulse audit (before the Agent Resource Manager work)
+# One audit (before the Agent Resource Manager work)
 
-Scope: the whole repository at commit `7081ab5` on branch `arm`. That commit is `origin/main` plus the uncommitted speed work that was in the main checkout, and its `Engine/diskcare.py` is byte-identical to the engine installed in `/Applications/DiskPulse.app`. It was a read-only audit: no engine command that deletes, stops or reconfigures anything was run on the real machine.
+Scope: the whole repository at commit `7081ab5` on branch `arm`. That commit is `origin/main` plus the uncommitted speed work that was in the main checkout, and its `Engine/diskcare.py` is byte-identical to the engine installed in `/Applications/One.app`. It was a read-only audit: no engine command that deletes, stops or reconfigures anything was run on the real machine.
 
 Labels used below:
 
@@ -8,14 +8,14 @@ Labels used below:
 - **[C]** confirmed by reading the code (function names and line numbers refer to `Engine/diskcare.py` at `7081ab5`)
 - **[U]** not verified
 
-## 1. What DiskPulse is today
+## 1. What One is today
 
-DiskPulse is a local-only macOS menu-bar app with a Python engine that keeps the internal SSD from filling up under heavy AI-agent development: Claude Code and Codex sessions, git worktrees, Xcode and SwiftPM builds, simulators. It has three layers (see [ARCHITECTURE.md](ARCHITECTURE.md)):
+One is a local-only macOS menu-bar app with a Python engine that keeps the internal SSD from filling up under heavy AI-agent development: Claude Code and Codex sessions, git worktrees, Xcode and SwiftPM builds, simulators. It has three layers (see [ARCHITECTURE.md](ARCHITECTURE.md)):
 
 | Layer | Files | Language | Role |
 |---|---|---|---|
-| Frontend | `Sources/DiskPulse/{PulseTheme,ContentView,DiskCareCard,ConfirmSheet,SettingsView,…}.swift` | SwiftUI | Panel, cards and confirmation sheets |
-| Core | `DiskPulseApp.swift`, `DiskMonitor.swift`, `DiskScanner.swift`, `DiskCare.swift`, `Updates/`, `Install/` | Swift | State, polling, engine bridge, updater, login item |
+| Frontend | `Sources/One/{PulseTheme,ContentView,DiskCareCard,ConfirmSheet,SettingsView,…}.swift` | SwiftUI | Panel, cards and confirmation sheets |
+| Core | `OneApp.swift`, `DiskMonitor.swift`, `DiskScanner.swift`, `DiskCare.swift`, `Updates/`, `Install/` | Swift | State, polling, engine bridge, updater, login item |
 | Engine | `Engine/diskcare.py` (8300 lines), `Engine/schedule.sh` | Python 3.9 (`/usr/bin/python3`, stdlib only) | Decides and deletes; memory check; Bash guard; session hooks |
 
 Supporting files: `install.sh`, `uninstall.sh`, `build_app.sh`, `scripts/release.py`, `scripts/privacy_check.py`, and `.githooks` (pre-commit privacy check).
@@ -24,12 +24,12 @@ Supporting files: `install.sh`, `uninstall.sh`, `build_app.sh`, `scripts/release
 
 | Entry point | Started by | How often | Notes |
 |---|---|---|---|
-| `diskcare.py watch` | LaunchAgent `local.diskpulse.diskcare` (`schedule.sh`) | Every 300 s plus `RunAtLoad`. `Nice 10`, `LowPriorityIO`, `ProcessType Background` [C][M] | Runs even when the app is closed. No timeout; a tick ran up to 354 s [M] |
+| `diskcare.py watch` | LaunchAgent `local.one.diskcare` (`schedule.sh`) | Every 300 s plus `RunAtLoad`. `Nice 10`, `LowPriorityIO`, `ProcessType Background` [C][M] | Runs even when the app is closed. No timeout; a tick ran up to 354 s [M] |
 | `diskcare.py hook` | Claude Code `SessionStart`/`SessionEnd` → `~/.claude/hooks/disk-guard.sh` | Per session event; skipped if the last clean was under 10 min ago (`HOOK_MIN_GAP`) | Always exits 0. Budget 30 s, but `Live()` lsof retries before the budget can take up to 180 s [C] |
 | `diskcare.py guard` | Claude Code `PreToolUse` (matcher `Bash`) | **Every Bash tool call** | Exit 2 refuses heavy commands below `guard_gb`, or a third parallel build below 20 GB. Takes 0.11–0.14 s and 47 MB RSS [M] |
 | `status`, `plan`, `clean --plan-id`, `memory --act`, `decide`, `configure`, `terminate` | Swift app (`DiskCareBridge`) | `memory --act` at most once a minute on a pressure alarm; `status` when the panel opens; the rest are user actions [C] | `clean` from the app needs a confirmed plan ID (≤120 s, single use) |
 | `discover`, `history`, `audit`, `decisions` | CLI, agents | On demand | Read-mostly |
-| DiskPulse.app | SMAppService login item (optional) | Resident | Timers: 2 s button, 3 s quick stats, about 15 s memory sysctl, 15 s status file (2 s while busy) [C]. 0.0 % CPU and 52 MB RSS when idle [M] |
+| One.app | SMAppService login item (optional) | Resident | Timers: 2 s button, 3 s quick stats, about 15 s memory sysctl, 15 s status file (2 s while busy) [C]. 0.0 % CPU and 52 MB RSS when idle [M] |
 
 **Outside the repo but interacting with it [M]:** `~/.local/share/disk-sentinel/sentinel.py` is a 228-line read-only watcher started by a Claude session. It polls every 60 s and logs to `~/Library/Logs/disk-sentinel.log`. It calls the installed engine and deletes nothing, but it is a second poller.
 
@@ -102,7 +102,7 @@ No sudo or root anywhere. The LaunchAgent is per user. The app has no privileged
 | `git_pack_garbage`, `codex_refs_ask`, `git_repack_pending` | Abandoned pack temp files; Codex snapshot refs plus repack/prune | git_busy |
 | `tool_caches`, `app_support_caches`, `old_logs`, `updater_leftovers`, `firmware`, `docker`, `pkg_prune`, `sign_clones`, `downloads_ask`, `iphone_backups_ask`, `ai_models_ask` | Package-manager, app, log and installer caches | App open (lsof / SingletonLock), idle time |
 
-## 3. Critical check: can DiskPulse delete data an active agent is using?
+## 3. Critical check: can One delete data an active agent is using?
 
 **Short answer:** for Claude Code and Codex the protection is layered and fails closed. For other agents, and for builds that pause, rebuildable caches can be deleted while work is still "in progress". Source code, `.git` contents and documents are never deleted. The one exception is the consent-only `git worktree remove`, which also removes git-ignored files (R2).
 
@@ -206,7 +206,7 @@ The last row is a prototype probe, not existing code. It shows that a full snaps
 - Pending plans expire after 120 s and decisions after 1 day.
 - `git-repack-pending.json` survives for 7 days and runs on its own (see R1).
 
-**Ways DiskPulse can block development [C]:**
+**Ways One can block development [C]:**
 
 - The guard refuses heavy commands below 5 GB, and a third build below 20 GB. Hung or orphaned `xcodebuild` processes count towards that limit, and it refuses instead of waiting.
 - The SessionStart hook can be slow (R5).
@@ -238,7 +238,7 @@ The last row is a prototype probe, not existing code. It shows that a full snaps
 | `test_hidden.py` | Hidden caches | 69 |
 | `test_git_garbage.py` | Git pack garbage, Codex refs | 62 |
 | `test_speed.py` | iCloud dataless files, probe skipping | 16 |
-| `Tests/DiskPulseTests/*.swift` | Status/memory decoding, cache guard, notifications, install, updater | 49 |
+| `Tests/OneTests/*.swift` | Status/memory decoding, cache guard, notifications, install, updater | 49 |
 
 **Untested:** `schedule.sh`, `install.sh`, `uninstall.sh`; the Swift process runner (timeouts, busy replies); poll cadence. **Nothing tests concurrency control.** There is none beyond the guard refusal.
 

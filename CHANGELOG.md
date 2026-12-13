@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to DiskPulse. The newest version is at the top.
+All notable changes to One (called DiskPulse before 1.3). The newest version is at the top.
 
 Each `## [x.y.z]` section is shipped inside the signed update manifest and shown in the app's
 “What’s new” window, so write it for users: short lines, what changed for them, no internal jargon.
@@ -10,6 +10,9 @@ Each `## [x.y.z]` section is shipped inside the signed update manifest and shown
 Sections: **Added**, **Changed**, **Fixed**, **Safety** (anything about what can or cannot be deleted).
 
 ## [Unreleased]
+
+### Changed
+- DiskPulse is now called **One**: new app name, bundle identifier `com.sverkaus.one` and repository. Language and Dock settings carry over, and `install.sh` moves automatic cleanup to the new name.
 
 ### Fixed
 - Build queue: when many agents queue builds at once, a build no longer fails with "ARM could not verify disk admission" or starts outside the queue. A busy queue now just means waiting your turn.

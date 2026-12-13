@@ -1,10 +1,10 @@
-# DiskPulse
+# One
 
 **A tiny menu-bar app for macOS that shows what is eating your disk and memory, and keeps your disk from filling up — safely, and entirely on your Mac.**
 
 [Русская версия →](README.ru.md)
 
-DiskPulse is built for developer Macs where Xcode, simulators, npm and AI coding agents (like Claude Code) quietly fill the disk until builds start failing. It watches free space, explains where it went, and cleans only what is provably safe to rebuild.
+One is built for developer Macs where Xcode, simulators, npm and AI coding agents (like Claude Code) quietly fill the disk until builds start failing. It watches free space, explains where it went, and cleans only what is provably safe to rebuild.
 
 - 🔒 **Local.** No accounts, no analytics; your data never leaves the Mac. The only network request is an opt-in daily update check against GitHub. Read [PRIVACY.md](docs/PRIVACY.md).
 - ⬆️ **Signed updates.** «Update and relaunch» in one click, with release notes; every update is verified by signature before it is installed. Read [UPDATES.md](docs/UPDATES.md).
@@ -20,12 +20,12 @@ You need **macOS 15 or newer**. Every way installs the same app, signed with a D
 
 | | |
 |---|---|
-| **Download** | [DiskPulse.dmg](https://github.com/Gleb4442/diskpulse/releases/latest/download/DiskPulse.dmg) → open it → drag DiskPulse onto Applications. Product page: [sverkaus.com/diskpulse](https://sverkaus.com/diskpulse/) |
-| **Homebrew** | `brew install --cask gleb4442/tap/diskpulse` |
-| **Terminal** | `curl -fsSL https://github.com/Gleb4442/diskpulse/releases/latest/download/get.sh \| bash` (checks checksum, signature and notarization; no sudo) |
-| **From source** | `xcode-select --install`, then `git clone https://github.com/Gleb4442/diskpulse.git && cd diskpulse && ./install.sh` |
+| **Download** | [One.dmg](https://github.com/Gleb4442/one/releases/latest/download/One.dmg) → open it → drag One onto Applications. Product page: [sverkaus.com/one](https://sverkaus.com/one/) |
+| **Homebrew** | `brew install --cask gleb4442/tap/one` |
+| **Terminal** | `curl -fsSL https://github.com/Gleb4442/one/releases/latest/download/get.sh \| bash` (checks checksum, signature and notarization; no sudo) |
+| **From source** | `xcode-select --install`, then `git clone https://github.com/Gleb4442/one.git && cd one && ./install.sh` |
 
-On first launch DiskPulse offers to move itself into Applications if you opened it from the disk image or Downloads, then a short welcome sets up automatic cleanup, notifications, update checks and «Open at login». Cleanup uses Apple's free **Command Line Tools** (Python); if they are missing, the welcome installs them with one click. Step by step: [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md).
+On first launch One offers to move itself into Applications if you opened it from the disk image or Downloads, then a short welcome sets up automatic cleanup, notifications, update checks and «Open at login». Cleanup uses Apple's free **Command Line Tools** (Python); if they are missing, the welcome installs them with one click. Step by step: [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md).
 
 **Automatic cleanup** runs in the background every 5 minutes, even when the panel is closed, and cleans only when space is running low (plus a light routine pass every 6 hours).
 
@@ -47,16 +47,16 @@ Only things that rebuild themselves, and only when nobody is using them:
 
 **Only with your consent** (listed first in «Глубже…», never from the background): installers and archives in Downloads older than 30 days, iPhone backups older than six months, Hugging Face / LM Studio models not downloaded for a month — plus large unknown temp folders and app caches.
 
-**Open apps are left alone.** If an app is open, you are using it: DiskPulse never asks you to quit it. Its caches simply wait until it is closed.
+**Open apps are left alone.** If an app is open, you are using it: One never asks you to quit it. Its caches simply wait until it is closed.
 
 **Never touched:** your documents, desktop, photos, mail, keychains, git repositories and anything with uncommitted or unpushed work, open AI-agent sessions and their memory/history, other agents' folders (`~/.codex`, `~/.gemini`, `~/.cursor`), SwiftPM stores, and anything a running process has open.
 
 ## Memory (RAM)
 
-Swap lives on the disk, so a full disk makes macOS run out of memory sooner ("Your system has run out of application memory") and start quitting apps. DiskPulse watches both: system memory-pressure events plus a light `sysctl` check every 15 s while the app runs, and the 5-minute background tick when it does not (`diskcare.py memory --json` shows the same report, `--act` acts).
+Swap lives on the disk, so a full disk makes macOS run out of memory sooner ("Your system has run out of application memory") and start quitting apps. One watches both: system memory-pressure events plus a light `sysctl` check every 15 s while the app runs, and the 5-minute background tick when it does not (`diskcare.py memory --json` shows the same report, `--act` acts).
 
 - **By itself, only under pressure** (or when the forecast says under 15 minutes): it ends strict orphans — MCP and language servers whose parent process is gone and that have no client left, and build tools of finished agent jobs. Polite `SIGTERM` after re-checking the process identity; never `SIGKILL`, `purge` or `sudo`.
-- **Instead of quitting apps:** swap needs disk space, so under memory pressure DiskPulse frees disk space (an earlier ordinary cleanup) rather than asking you to close anything.
+- **Instead of quitting apps:** swap needs disk space, so under memory pressure One frees disk space (an earlier ordinary cleanup) rather than asking you to close anything.
 - **Never:** open apps, running simulators and Docker, system processes, other users' processes, running AI-agent sessions and their children, terminals.
 
 ## Your own rules (optional)
@@ -65,7 +65,7 @@ Create `~/Library/Application Support/diskcare/config.json` to add personal rule
 
 | Key | What it does |
 |---|---|
-| `protect` | Extra folders DiskPulse must never touch |
+| `protect` | Extra folders One must never touch |
 | `spm_store` | A shared SwiftPM checkout folder; duplicate copies in Xcode build data become links to it |
 | `agent_sim_prefix` | Name prefix of simulators your agents create (e.g. `myapp-`) |
 | `erase_idle_simulators` | Offer to erase large idle shared simulators — only with your consent, in the decision panel (default `false`) |
@@ -82,7 +82,7 @@ Cleaning cannot outrun three parallel Xcode builds. `guard` is a `PreToolUse` ho
 
 ```json
 "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command",
-  "command": "python3 /Applications/DiskPulse.app/Contents/Resources/engine/diskcare.py guard"}]}]
+  "command": "python3 /Applications/One.app/Contents/Resources/engine/diskcare.py guard"}]}]
 ```
 
 ## Run more agents without overloading the Mac (ARM)

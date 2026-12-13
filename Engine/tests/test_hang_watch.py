@@ -117,7 +117,7 @@ finally:
     child.kill()
     child.wait()
 
-# --- Сборку остановил DiskPulse (SIGSTOP троттла) — это пауза, а не зависание (28.11) -------------
+# --- Сборку остановил One (SIGSTOP троттла) — это пауза, а не зависание (28.11) -------------
 import signal  # noqa: E402
 said.clear()
 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])

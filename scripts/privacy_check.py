@@ -38,13 +38,13 @@ PATTERNS = [
 ]
 EMAIL_OK = re.compile(r"@(?:users\.noreply\.github\.com|noreply\.github\.com|example\.(?:com|org)|anthropic\.com)$", re.I)
 
-# DiskPulse is local-only by promise: no network APIs in app or engine code.
+# One is local-only by promise: no network APIs in app or engine code.
 NETWORK = re.compile(r"URLSession|AsyncImage\s*\(\s*url|NWConnection|URLRequest|WKWebView|"
                      r"\burllib\b|http\.client|\bsocket\.|\brequests\.")
 CODE = re.compile(r"^(Sources|Engine)/.*\.(swift|py|sh)$")
 # The one exception: the updater fetches its signed manifest and archive from GitHub Releases.
 # Nothing else may talk to the network; see docs/UPDATES.md and docs/PRIVACY.md.
-NETWORK_ALLOWED = {"Sources/DiskPulse/Updates/UpdateTransport.swift"}
+NETWORK_ALLOWED = {"Sources/One/Updates/UpdateTransport.swift"}
 
 FORBIDDEN_NAMES = re.compile(
     r"(^|/)(\.env(\..*)?|.*\.(pem|p12|key|mobileprovision|sqlite|db|jsonl|log))$", re.I)
@@ -113,7 +113,7 @@ def main():
                             continue
                         problems.append(f"{path}:{no}: {label}: {m.group(0)}")
             if CODE.search(path) and path not in NETWORK_ALLOWED and NETWORK.search(line):
-                problems.append(f"{path}:{no}: network API — DiskPulse must stay local-only")
+                problems.append(f"{path}:{no}: network API — One must stay local-only")
             for word, rx in words:
                 if rx.search(line):
                     problems.append(f"{path}:{no}: denylisted word: {word}")

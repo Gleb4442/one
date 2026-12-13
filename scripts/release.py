@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DiskPulse release pipeline: build → sign → notarize → DMG/ZIP → signed update manifest.
+"""One release pipeline: build → sign → notarize → DMG/ZIP → signed update manifest.
 
     python3 scripts/release.py doctor            what is ready, what is missing
     python3 scripts/release.py keygen            once: update-signing key (private → Keychain, public → repo)
@@ -9,10 +9,10 @@
 
 Secrets never pass through this script's arguments or the repository:
   * Developer ID certificate: your login Keychain (codesign finds it by name).
-  * Notarization: `xcrun notarytool store-credentials diskpulse-notary` (you type the password).
-  * Update-signing key: Keychain item `diskpulse-update-signing`, created by `keygen`.
-Local settings without secrets: ~/.config/diskpulse/release.json
-  {"identity": "Developer ID Application: Name (TEAMID)", "notaryProfile": "diskpulse-notary"}
+  * Notarization: `xcrun notarytool store-credentials one-notary` (you type the password).
+  * Update-signing key: Keychain item `one-update-signing`, created by `keygen`.
+Local settings without secrets: ~/.config/one/release.json
+  {"identity": "Developer ID Application: Name (TEAMID)", "notaryProfile": "one-notary"}
 
 See docs/UPDATES.md. Standard library only.
 """
@@ -29,10 +29,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-REPO = "Gleb4442/diskpulse"
-KEY_SERVICE = "diskpulse-update-signing"
+REPO = "Gleb4442/one"
+KEY_SERVICE = "one-update-signing"
 KEY_ACCOUNT = "ed25519"
-CONFIG = Path.home() / ".config" / "diskpulse" / "release.json"
+CONFIG = Path.home() / ".config" / "one" / "release.json"
 PUBLIC_KEY_FILE = ROOT / "Packaging" / "update-public-key.txt"
 SIGNER_SOURCE = ROOT / "scripts" / "update_signer.swift"
 SIGNER = ROOT / ".build" / "update-signer"
@@ -64,9 +64,9 @@ def settings(args):
     if CONFIG.exists():
         data = json.loads(CONFIG.read_text())
     return {
-        "identity": args.identity or os.environ.get("DISKPULSE_SIGN_IDENTITY") or data.get("identity", ""),
-        "notaryProfile": args.notary_profile or os.environ.get("DISKPULSE_NOTARY_PROFILE")
-                         or data.get("notaryProfile", "diskpulse-notary"),
+        "identity": args.identity or os.environ.get("ONE_SIGN_IDENTITY") or data.get("identity", ""),
+        "notaryProfile": args.notary_profile or os.environ.get("ONE_NOTARY_PROFILE")
+                         or data.get("notaryProfile", "one-notary"),
     }
 
 
@@ -116,7 +116,7 @@ def cmd_keygen(args):
                            "refuse future updates; delete it by hand only if you really mean it.")
     pair = json.loads(run([signer(), "generate"], capture=True))
     # `security -i` reads the command from stdin, so the key never appears in a process list.
-    command = (f'add-generic-password -s {KEY_SERVICE} -a {KEY_ACCOUNT} -l "DiskPulse update signing key" '
+    command = (f'add-generic-password -s {KEY_SERVICE} -a {KEY_ACCOUNT} -l "One update signing key" '
                f'-D "Ed25519 private key" -w {pair["private"]}')
     if args.keychain:
         command += f' "{args.keychain}"'
@@ -127,7 +127,7 @@ def cmd_keygen(args):
     path.write_text(pair["public"] + "\n")
     say(f"✅ Private key stored in Keychain ({KEY_SERVICE}). Public key written to {path.relative_to(ROOT) if path.is_relative_to(ROOT) else path}.")
     say("   Commit the public key. Back up the Keychain item (e.g. export to your password manager):")
-    say("   without it you cannot ship updates to people who already installed DiskPulse.")
+    say("   without it you cannot ship updates to people who already installed One.")
 
 
 def sign_file(args, path):
@@ -273,7 +273,7 @@ def make_dmg(app, dmg):
     run(["tiffutil", "-cathidpicheck", art / "dmg-background.png", art / "dmg-background-2x.png",
          "-out", background], capture=True)
     run([dmgbuild(), "-s", ROOT / "Packaging" / "dmg_settings.py", "-D", f"app={app}",
-         "-D", f"background={background}", "-D", f"icon={ROOT / 'AppIcon.icns'}", "DiskPulse", dmg], capture=True)
+         "-D", f"background={background}", "-D", f"icon={ROOT / 'AppIcon.icns'}", "One", dmg], capture=True)
     shutil.rmtree(art)
 
 
@@ -309,12 +309,12 @@ def cmd_build(args):
         shutil.rmtree(out)
     out.mkdir(parents=True)
 
-    env = dict(os.environ, DISKPULSE_UNIVERSAL="1", DISKPULSE_SIGN_IDENTITY=conf["identity"],
-               DISKPULSE_VERSION=version, DISKPULSE_BUILD=str(build), DISKPULSE_PACKAGE_DIR=str(out),
-               DISKPULSE_BUILD_DIR=str(ROOT / ".build" / "release-universal"),
-               DISKPULSE_UPDATE_PUBLIC_KEY=public_key_path(args).read_text().strip())
+    env = dict(os.environ, ONE_UNIVERSAL="1", ONE_SIGN_IDENTITY=conf["identity"],
+               ONE_VERSION=version, ONE_BUILD=str(build), ONE_PACKAGE_DIR=str(out),
+               ONE_BUILD_DIR=str(ROOT / ".build" / "release-universal"),
+               ONE_UPDATE_PUBLIC_KEY=public_key_path(args).read_text().strip())
     run(["./build_app.sh"], env=env)
-    app = out / "DiskPulse.app"
+    app = out / "One.app"
 
     say("🔍 Verifying the bundle…")
     run(["codesign", "--verify", "--strict", "--deep", "--verbose=1", app], capture=True)
@@ -327,7 +327,7 @@ def cmd_build(args):
         raise ReleaseError("bundle is not signed by the configured team")
     if "runtime" not in details:
         raise ReleaseError("hardened runtime missing")
-    archs = run(["lipo", "-archs", app / "Contents/MacOS/DiskPulse"], capture=True).split()
+    archs = run(["lipo", "-archs", app / "Contents/MacOS/One"], capture=True).split()
     if sorted(archs) != ["arm64", "x86_64"]:
         raise ReleaseError(f"expected a universal binary, got {archs}")
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
@@ -345,9 +345,9 @@ def cmd_build(args):
         run(["spctl", "--assess", "--type", "execute", "--verbose=2", app])
 
     say("📦 Packaging ZIP and DMG…")
-    archive = out / f"DiskPulse-{version}.zip"
+    archive = out / f"One-{version}.zip"
     run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, archive])
-    dmg = out / f"DiskPulse-{version}.dmg"
+    dmg = out / f"One-{version}.dmg"
     make_dmg(app, dmg)
     run(["codesign", "--force", "--timestamp", "-s", conf["identity"], dmg])
     if not args.no_notarize:
@@ -380,17 +380,17 @@ def cmd_build(args):
     get_sh = (ROOT / "Packaging" / "get.sh").read_text().replace("__TEAM_ID__", signed_team.group(1))
     (out / "get.sh").write_text(get_sh)
     os.chmod(out / "get.sh", 0o755)
-    cask = (ROOT / "Packaging" / "homebrew" / "diskpulse.rb.template").read_text()
-    (out / "diskpulse.rb").write_text(cask.replace("__VERSION__", version).replace("__SHA256__", manifest["sha256"]))
+    cask = (ROOT / "Packaging" / "homebrew" / "one.rb.template").read_text()
+    (out / "one.rb").write_text(cask.replace("__VERSION__", version).replace("__SHA256__", manifest["sha256"]))
 
-    # Stable names for the landing page button: releases/latest/download/DiskPulse.dmg
-    shutil.copyfile(dmg, out / "DiskPulse.dmg")
-    shutil.copyfile(archive, out / "DiskPulse.zip")
+    # Stable names for the landing page button: releases/latest/download/One.dmg
+    shutil.copyfile(dmg, out / "One.dmg")
+    shutil.copyfile(archive, out / "One.zip")
     sums = [f"{sha256(p)}  {p.name}" for p in sorted(out.iterdir())
             if p.is_file() and p.suffix in {".zip", ".dmg", ".json", ".sig", ".sh"}]
     (out / "SHA256SUMS").write_text("\n".join(sums) + "\n")
 
-    say(f"\n✅ DiskPulse {version} ({build}) is ready in {out}")
+    say(f"\n✅ One {version} ({build}) is ready in {out}")
     for path in sorted(out.iterdir()):
         if path.is_file():
             say(f"   {path.name:28} {path.stat().st_size:>12,} bytes")
@@ -405,13 +405,13 @@ def cmd_build(args):
 def cmd_publish(args):
     version = version_of(args)
     out = Path(args.out or ROOT / "dist" / version).resolve()
-    assets = [out / name for name in (f"DiskPulse-{version}.dmg", f"DiskPulse-{version}.zip", "DiskPulse.dmg",
-                                      "DiskPulse.zip", "update.json", "update.json.sig", "get.sh", "SHA256SUMS")]
+    assets = [out / name for name in (f"One-{version}.dmg", f"One-{version}.zip", "One.dmg",
+                                      "One.zip", "update.json", "update.json.sig", "get.sh", "SHA256SUMS")]
     missing = [p.name for p in assets if not p.exists()]
     if missing:
         raise ReleaseError(f"missing in {out}: {', '.join(missing)} — run build first")
     verify_signature(args, out / "update.json", out / "update.json.sig")
-    run(["xcrun", "stapler", "validate", out / f"DiskPulse-{version}.dmg"], capture=True)   # notarized builds only
+    run(["xcrun", "stapler", "validate", out / f"One-{version}.dmg"], capture=True)   # notarized builds only
     gh = shutil.which("gh", path="/opt/homebrew/bin:" + os.environ.get("PATH", ""))
     if not gh:
         raise ReleaseError("GitHub CLI not found: brew install gh")
@@ -426,12 +426,12 @@ def cmd_publish(args):
         return 1
     if subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], cwd=ROOT,
                       capture_output=True).returncode != 0:
-        run(["git", "tag", "-a", tag, "-m", f"DiskPulse {version}"])
+        run(["git", "tag", "-a", tag, "-m", f"One {version}"])
     run(["git", "push", "origin", tag])
-    run([gh, "release", "create", tag, *assets, "--repo", REPO, "--title", f"DiskPulse {version}",
+    run([gh, "release", "create", tag, *assets, "--repo", REPO, "--title", f"One {version}",
          "--notes-file", notes, "--latest"])
     say(f"✅ Published. Installed copies will see {version} on their next daily check.")
-    say(f"   Homebrew: copy {out / 'diskpulse.rb'} to Casks/diskpulse.rb in github.com/{REPO.split('/')[0]}/homebrew-tap.")
+    say(f"   Homebrew: copy {out / 'one.rb'} to Casks/one.rb in github.com/{REPO.split('/')[0]}/homebrew-tap.")
     return 0
 
 

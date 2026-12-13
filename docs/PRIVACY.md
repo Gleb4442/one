@@ -1,8 +1,8 @@
 # Privacy
 
-**Short version: DiskPulse never sends anything about you anywhere.** No accounts, no analytics, no crash reporter. Everything below stays on your Mac.
+**Short version: One never sends anything about you anywhere.** No accounts, no analytics, no crash reporter. Everything below stays on your Mac.
 
-The one network request: **if you allow it**, once a day DiskPulse downloads two small public files from GitHub, `update.json` and its signature, to see whether a new version exists, and downloads the new version when you press «Update». The request carries no identifiers, cookies or data about your Mac (only `User-Agent: DiskPulse/<version>`, plus what any HTTPS connection reveals to GitHub: your IP address). You choose on first launch; change it any time in Settings → Updates → «Check automatically». «Check now» works with automatic checks off. Details: [UPDATES.md](UPDATES.md).
+The one network request: **if you allow it**, once a day One downloads two small public files from GitHub, `update.json` and its signature, to see whether a new version exists, and downloads the new version when you press «Update». The request carries no identifiers, cookies or data about your Mac (only `User-Agent: One/<version>`, plus what any HTTPS connection reveals to GitHub: your IP address). You choose on first launch; change it any time in Settings → Updates → «Check automatically». «Check now» works with automatic checks off. Details: [UPDATES.md](UPDATES.md).
 
 ## What it reads
 
@@ -21,18 +21,18 @@ The one network request: **if you allow it**, once a day DiskPulse downloads two
 |---|---|
 | `~/Library/Application Support/diskcare/` | `status.json`, `report.md`, `state.json` (recent free-space samples, cleanup history), your optional `config.json` |
 | `~/Library/Logs/diskcare.jsonl`, `diskcare-scheduled.log` | What was cleaned and when |
-| `~/Library/LaunchAgents/local.diskpulse.diskcare.plist` | Only if you turn on automatic cleanup |
-| App preferences (`com.sverkaus.diskpulse`; older builds: `com.local.diskpulse`) | Panel toggles, update settings and update history |
-| `~/Library/Caches/com.sverkaus.diskpulse/`, temporary items next to the app | A downloaded update, only until it is installed |
+| `~/Library/LaunchAgents/local.one.diskcare.plist` | Only if you turn on automatic cleanup |
+| App preferences (`com.sverkaus.one`; older builds: `com.sverkaus.diskpulse`, `com.local.diskpulse`) | Panel toggles, update settings and update history |
+| `~/Library/Caches/com.sverkaus.one/`, temporary items next to the app | A downloaded update, only until it is installed |
 
 `./uninstall.sh` removes all of it.
 
 ## Notifications
 
-DiskPulse sends actionable disk alerts through the native macOS Notification Center. The engine writes short messages and routing identifiers to its local queue. Use the notification switches in DiskPulse or the system permission for DiskPulse to control banners. Build readiness is a separate opt-in.
+One sends actionable disk alerts through the native macOS Notification Center. The engine writes short messages and routing identifiers to its local queue. Use the notification switches in One or the system permission for One to control banners. Build readiness is a separate opt-in.
 
 ## How we keep it this way
 
 - Every commit and push runs `scripts/privacy_check.py`: it blocks home-folder paths, emails, tokens, keys, screenshots and a private word list that lives only on the maintainer's Mac.
-- CI fails if network APIs appear in the code (`URLSession`, `AsyncImage`, `urllib`, …) anywhere except `Sources/DiskPulse/Updates/UpdateTransport.swift`, which can only reach GitHub.
+- CI fails if network APIs appear in the code (`URLSession`, `AsyncImage`, `urllib`, …) anywhere except `Sources/One/Updates/UpdateTransport.swift`, which can only reach GitHub.
 - Site icons for browser tabs are drawn locally on purpose: fetching them from an icon service would reveal your open tabs.

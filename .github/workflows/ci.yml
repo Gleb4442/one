@@ -48,11 +48,11 @@ jobs:
 
       - name: Package the app (universal, unsigned)
         env:
-          DISKPULSE_UNIVERSAL: "1"
+          ONE_UNIVERSAL: "1"
         run: |
           ./build_app.sh
-          lipo -archs build/DiskPulse.app/Contents/MacOS/DiskPulse
-          plutil -extract CFBundleShortVersionString raw build/DiskPulse.app/Contents/Info.plist
+          lipo -archs build/One.app/Contents/MacOS/One
+          plutil -extract CFBundleShortVersionString raw build/One.app/Contents/Info.plist
 
       - name: Release tooling
         run: |

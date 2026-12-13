@@ -1,4 +1,4 @@
-# dmgbuild settings for the DiskPulse disk image (used by scripts/release.py).
+# dmgbuild settings for the One disk image (used by scripts/release.py).
 # Values come in through `dmgbuild -D key=value`: app, background, icon.
 # Layout must match scripts/make_dmg_background.swift (window 660×420, icons at y=215).
 import os.path
@@ -8,7 +8,7 @@ defines = globals().get("defines") or {}   # injected by dmgbuild
 application = defines["app"]          
 appname = os.path.basename(application)
 
-format = "ULFO"                          # LZFSE, opens on every macOS DiskPulse supports
+format = "ULFO"                          # LZFSE, opens on every macOS One supports
 filesystem = "HFS+"
 size = None                              # computed from the contents
 files = [application]
